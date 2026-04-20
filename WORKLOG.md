@@ -256,12 +256,12 @@ Nethermind's formula `UInt256.Min(gasAvailable - gasAvailable/64, gasLimit)` is 
 See [item29/README.md](item29/README.md).
 
 ### 30. revm-precompile v32.1.0 fixes
-**Status: Already applied in CTF version**
 
-Two fixes in revm-precompile v32.1.0:
-- ModExp output padding fix (`left_pad_vec_be`)
-- KZG/BLS decompression fix
-Both are already in the reth CTF version (v2.0.0-45).
+**Status:** no-divergence — audited 2026-04-20.
+revm-precompile v32.1.0 shipped two bug fixes (ModExp output padding, KZG/BLS decompression) that could affect reth's precompile correctness if not applied.
+Hypothesis: if the CTF reth version predates v32.1.0, it would have incorrect ModExp output padding or BLS decompression, diverging from other clients.
+Both fixes are already incorporated in the reth CTF version (v2.0.0-45) — no divergence.
+See [item30/README.md](item30/README.md).
 
 ### 31. Besu UInt256 arithmetic rewrite
 **Status: Under investigation — MOST PROMISING**
@@ -1318,7 +1318,7 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#30 revm-precompile v32.1.0 fixes** — reth-specific; not applicable.
+(all items migrated to per-item READMEs)
 
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
 
