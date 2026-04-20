@@ -184,16 +184,12 @@ ethrex explicitly validates coordinates < ALT_BN128_PRIME before the call; scala
 See [item20/README.md](item20/README.md).
 
 ### 21. KZG point evaluation precompile (0x0a)
-**Status: No divergence found**
 
-ethrex uses `kzg-rs` (pure Rust) by default; go-ethereum uses `go-kzg-4844` (gnark-crypto); reth/nethermind use `c-kzg` (C). All three paths:
-- Require exactly 192 bytes input
-- Verify versioned_hash = SHA256(commitment) with byte[0] = 0x01
-- Delegate z/y < BLS_MODULUS validation to the underlying library (none check at precompile level)
-- Return constant 64-byte output (FIELD_ELEMENTS_PER_BLOB || BLS_MODULUS)
-- Gas: 50000 (constant)
-
-kzg-rs uses `bls12_381::Scalar::from_bytes` which rejects z >= r. go-kzg-4844 uses gnark-crypto's `fr.Element.SetBytes` which also validates. Both reject the same inputs. No divergence path found.
+**Status:** no-divergence — audited 2026-04-20.
+Three independent KZG libraries (kzg-rs / go-kzg-4844 / c-kzg) are used across clients — each with its own z/y < BLS_MODULUS validation path.
+Hypothesis: one library might accept z >= r while another rejects it, or differ on input length / versioned-hash prefix checks.
+All paths enforce 192-byte input, SHA256 versioned-hash with 0x01 prefix, and reject z >= r — no divergence found.
+See [item21/README.md](item21/README.md).
 
 ### 22. ModExp precompile review
 **Status: No divergence found**
@@ -1318,7 +1314,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#21 KZG point evaluation (0x0a)** — `common/crypto/kzg/kzg.go:106`: `PointEvaluationPrecompile` via `github.com/crate-crypto/go-eth-kzg` (distinct library from geth's go-kzg-4844 and reth's c-kzg — three independent libraries). 192-byte length check, SHA256-based versioned-hash check with 0x01 prefix, 64-byte constant output.
 - **#22 ModExp review** — `contracts.go:573-638`: mod=0 fast-path returns `[]byte{}`; mod=1 or leading-bytes-zero with last byte ≤1 leaves result zero; base=1 shortcuts to result=1; large mod + small exp path uses Go `math/big.Int.Exp`; default path uses `evmone.ModExp`. All spec edge cases covered.
 - **#23 EIP-7702 + CALL gas accounting** — `txn_executor.go::verifyAuthorities` runs pre-execution; per-call delegation resolution handled by EVM's `ResolveCode` in `evm.go`. No refund double-counting observed.
 - **#24 Recent security fixes** — ethrex-specific (EIP-8141 frames); not applicable to erigon.
