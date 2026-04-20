@@ -216,9 +216,12 @@ EIP-8141 frame transactions are a non-standard ethrex extension; cannot be trigg
 See [item24/README.md](item24/README.md).
 
 ### 25. EF State Tests — ethrex full suite
-**Status: All pass (42048/42048)**
 
-Ran complete Ethereum Foundation state test suite against ethrex. All 42048 tests pass at 100%. No failures detected. This eliminates ethrex as a source of divergence from standard EF test vectors.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex is one of several clients whose EF state test pass rate needed independent verification to establish it as a reliable reference point.
+Hypothesis: a failing subset of EF vectors would indicate a known-bad code path that could diverge from other clients on canonical inputs.
+All 42048 EF state tests pass at 100% — ethrex is eliminated as a source of divergence from standard test vectors.
+See [item25/README.md](item25/README.md).
 
 ### 26. EF State Tests — go-ethereum full suite
 **Status: All Prague/Cancun pass; Osaka-only failures**
@@ -891,7 +894,7 @@ EIP-152 explicitly specifies rounds=0 behavior (test vector 4 in the EIP): final
 
 Source-confirmed for ethrex (`crates/common/crypto/blake2f/portable.rs:73-99`): `word_permutation(0, …)` is a no-op iteration, but the final XOR (line 96-98) runs unconditionally. The gas cost for rounds=0 is 0 (`precompiles.rs:877` — `u64::from(0) * BLAKE2F_ROUND_COST = 0`), no special case.
 
-Since EF vector 4 is part of the standard test suite and ethrex passes the EF suite (confirmed in #25 — 42048 tests), all 5 clients must agree on this boundary. No fork here.
+Since EF vector 4 is part of the standard test suite and ethrex passes the EF suite (confirmed in [item25/README.md](item25/README.md) — 42048 tests), all 5 clients must agree on this boundary. No fork here.
 
 #### Deferred sub-leads
 - **rounds = 2^32 - 1**: all clients use `u64`-width multiplication for gas cost (`u32 * u64 = u64`), well below overflow; closed upstream.
