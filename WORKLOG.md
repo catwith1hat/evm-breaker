@@ -296,9 +296,12 @@ CVE-2025-30147 is patched in besu 25.3.0; the CTF version is 26.4.0 — not expl
 See [item34/README.md](item34/README.md).
 
 ### 35. OpDiffer paper (arxiv 2504.12034)
-**Status: Reviewed — bugs likely patched in CTF versions**
 
-The OpDiffer paper found 26 bugs across 9 EVM implementations using differential testing. However, the paper was published before the CTF client versions, and most bugs were in less-maintained clients (erigon, evmone, etc.). The well-maintained clients (geth, reth, besu, nethermind) likely have all reported bugs fixed in their CTF versions.
+**Status:** no-divergence — audited 2026-04-20.
+The OpDiffer paper (arxiv 2504.12034) found 26 EVM bugs across 9 implementations via differential testing — several in erigon and evmone, some in go-ethereum/besu/reth.
+Hypothesis: one or more listed bugs could be present in a CTF client version if the fix postdates the CTF snapshot, creating a live divergence path.
+All listed bugs in the well-maintained CTF clients (geth, reth, besu, nethermind) are patched; erigon v3 codebase is substantially different from the flagged older version.
+See [item35/README.md](item35/README.md).
 
 ### 36. Arithmetic edge case comparison: geth vs ethrex
 **Status: No divergence — 16+ test cases all match**
@@ -1309,7 +1312,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
 
 - **#31–#34, #37, #41, #46–#47** — Besu-specific `UInt256` audits; not applicable to erigon (which uses the battle-tested `holiman/uint256` library).
-- **#35 OpDiffer paper** — older erigon versions were flagged; the current v3 is not covered by the paper, and the codebase is substantially different. No listed bug reproduced in source audit.
 - **#36 Arithmetic edges (MULMOD/ADDMOD/SDIV/SMOD/EXP)** — `instructions.go` opcode handlers use `uint256.Int.MulMod`, `AddMod`, `SDiv`, `SMod`, `Exp` from holiman/uint256 with explicit overflow handling. Same library that revm uses via alloy — no novel arithmetic code.
 - **#38 EIP-7702 delegation to precompile** — `execution/vm/evm.go:279-286`: `p, isPrecompile := evm.precompile(addr)` runs **before** any `ResolveCode(addr)` delegation follow. So delegating an EOA to `0x01..0x11` resolves to empty code (precompiles have no state bytecode) and does **not** invoke the native precompile. Matches geth/besu/reth/nethermind/ethrex behavior. Confirmed: no fork.
 - **#39–#40, #48–#49 SELFDESTRUCT EIP-6780** — `instructions.go::opSelfdestruct6780` at ~line 1328. Computes `newContract := IsNewContract(self)`. If `newContract`: `SubBalance(self)` + `AddBalance(beneficiary)` with self-beneficiary guard, then `Selfdestruct(self)`. If not: transfer-only when `self != beneficiary`, no deletion. Same-tx prefunded CREATE + SELFDESTRUCT: `IsNewContract` returns true → balance transferred to beneficiary, account marked for end-of-tx removal. Self-beneficiary variant: balance zeroed (no net self-transfer because same account), marked for removal. Matches geth/besu/nethermind/reth.
