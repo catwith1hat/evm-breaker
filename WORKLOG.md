@@ -127,9 +127,12 @@ All clients apply the correct swap (or no swap where the library already matches
 See [item13/README.md](item13/README.md).
 
 ### 14. Nethermind G1Add infinity shortcut
-**Status: No divergence found**
 
-Nethermind returns raw input bytes when one G1Add operand is infinity (`std/Bls12381G1AddPrecompile.cs:31-35`). This is correct because field elements are already in canonical form after `TryDecodeRaw` validation.
+**Status:** no-divergence — audited 2026-04-20.
+Nethermind has an early-return shortcut in G1Add that returns the other operand verbatim when one input is the infinity point, bypassing the library call.
+Hypothesis: if this shortcut skipped a validation step (e.g. canonical-form check) that other clients enforce via their library path, it would accept inputs others reject.
+The shortcut fires only after `TryDecodeRaw` validation; field elements are already canonical at that point — no validation is bypassed.
+See [item14/README.md](item14/README.md).
 
 ### 15. BLS12-381 `parse_coordinate` missing modulus validation (ethrex) — INFINITY FLAG BUG
 **Status: FIXED in latest ethrex (commit 28f3e58677)**
@@ -1346,7 +1349,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#14 G1Add infinity shortcut** — erigon relies on gnark's `Add` which handles identity internally; no early-return branch that could bypass validation.
 - **#15 `parse_coordinate` infinity-flag bug (ethrex)** — not applicable; erigon's `decodeBLS12381FieldElement` does strict `< p` via gnark `fp.BigEndian.Element`, no serialization-flag bits interpreted.
 - **#16 Scalar reduction in MSM** — `contracts.go:983,1087`: `scalars[i].SetBytes(...)` on gnark `fr.Element`. Mathematically equivalent across clients (`s*P = (s mod r)*P` on order-r groups).
 - **#17 Full BLS test vector suite** — erigon uses the same gnark-crypto library as go-ethereum; the 892-vector cross-check that passed for geth/ethrex also applies here transitively.
