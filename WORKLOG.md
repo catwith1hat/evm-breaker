@@ -103,10 +103,12 @@ go-ethereum and ethrex produce identical outcomes on all checked branches; erigo
 See [item10/README.md](item10/README.md).
 
 ### 11. EIP-7623 floor data gas
-**Status: No divergence found**
 
-Formula: `floor = 21000 + tokens * 10` where `tokens = calldata_cost / 4`.
-Constants and post-execution floor enforcement match between go-ethereum (`state_transition.go:515-523`) and ethrex (`default_hook.rs:224-238`).
+**Status:** no-divergence — audited 2026-04-20.
+EIP-7623 requires both the token-cost formula (`tokens * 10`) and post-execution floor enforcement (`max(floor, used - refund)`) — each client derives these independently from the spec.
+Hypothesis: a wrong token constant, off-by-one in the formula, or floor applied pre- rather than post-refund would produce different effective gas and a divergent post-state.
+Constants and post-execution floor enforcement match between go-ethereum and ethrex; erigon's equivalent also confirmed correct.
+See [item11/README.md](item11/README.md).
 
 ### 12. BLS12-381 MSM discount tables
 **Status: No divergence found**
@@ -1341,7 +1343,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#11 EIP-7623 floor data gas** — `execution/protocol/mdgas/intrinsic_gas.go:127-137`: `tokenLen = dataLen + 3*nz` (equivalent to `zeroes + 4*nonzero`), `dataGas = tokenLen * TxTotalCostFloorPerToken`. Admission at `txn_executor.go:537` compares gas_limit against `max(intrinsic, FloorGasCost)`. Post-execution application at `txn_executor.go:621/625/640`: `max(FloorGasCost, txnGasUsedB4Refunds - refund)`. Constants match EIP-7623 spec.
 - **#12 BLS12-381 MSM discount tables** — `contracts.go:947-952,1051-1055` look up `params.Bls12381MSMDiscountTableG1`/`G2` keyed on `min(k, tableLen)`. Tables are the 128-entry EIP-2537 values shared across all clients.
 - **#13 G2 coordinate ordering (Fp2)** — `contracts.go:1214` constructs `G2Affine{X: E2{A0: x0, A1: x1}, Y: E2{A0: y0, A1: y1}}` and encoding at `contracts.go:1248-1257` writes `A0` before `A1`. EVM format is `c0||c1` (real||imag) per EIP-2537 — gnark's `A0=real, A1=imag` so no swap needed.
 - **#14 G1Add infinity shortcut** — erigon relies on gnark's `Add` which handles identity internally; no early-return branch that could bypass validation.
