@@ -152,24 +152,12 @@ BLS12-381 G1 has order r so `s*P = (s mod r)*P` for all on-curve points — both
 See [item16/README.md](item16/README.md).
 
 ### 17. BLS12-381 refactored code — full go-ethereum test vector suite
-**Status: No divergence found — all 892 tests pass**
 
-After ethrex updated to commit `28f3e58677`, the BLS precompile code was significantly refactored:
-- `parse_coordinate` → `parse_bls12_padded_fp` (padding only) + `Fp::from_bytes` (modulus validation)
-- `from_uncompressed` replaced by `new_unchecked(x, y)` + explicit `is_on_curve()` checks
-- lambdaclass bls12_381 fork changed from `expose-fp-struct` to `expose-affine-constructors` branch
-- Crypto operations moved to `provider.rs` behind `Crypto` trait
-
-Ran all go-ethereum BLS12-381 test vectors through the bls12_381 crate (ethrex code path):
-- G1ADD: 112 success + 6 fail-rejection = all pass
-- G1MSM: 154 success + 7 fail-rejection = all pass
-- G2ADD: 112 success + 6 fail-rejection = all pass
-- G2MSM: 153 success + 7 fail-rejection = all pass
-- MAP_FP_TO_G1: 105 success + 5 fail-rejection = all pass
-- MAP_FP2_TO_G2: 105 success + 5 fail-rejection = all pass
-- PAIRING: 106 success + 9 fail-rejection = all pass
-
-Test harness at `test-vectors/`.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex rewrote its BLS12-381 precompile internals at commit `28f3e58677`, replacing `from_uncompressed` (flag-bit path) with explicit `Fp::from_bytes` + `is_on_curve()` checks.
+Hypothesis: the refactored ethrex code path might silently regress on edge-case inputs compared to go-ethereum's reference vectors.
+Ran all 892 go-ethereum BLS12-381 test vectors through the refactored ethrex code path — all pass across all 7 precompile types.
+See [item17/README.md](item17/README.md).
 
 ### 18. EVM opcode audit (ethrex)
 **Status: No divergence found**
@@ -186,7 +174,7 @@ Audited via code review:
 ### 19. BLS12-381 pairing identity handling
 **Status: No divergence (theoretical)**
 
-ethrex passes identity points to `multi_miller_loop` directly, while reth skips pairs with infinity points. Mathematically `e(O, Q) = 1` in Gt, so skipping is equivalent to including. Both produce correct results. All 106 go-ethereum pairing test vectors pass (see #17).
+ethrex passes identity points to `multi_miller_loop` directly, while reth skips pairs with infinity points. Mathematically `e(O, Q) = 1` in Gt, so skipping is equivalent to including. Both produce correct results. All 106 go-ethereum pairing test vectors pass (see [item17/README.md](item17/README.md)).
 
 ### 20. BN254 precompile review
 **Status: No divergence found**
@@ -1324,7 +1312,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#17 Full BLS test vector suite** — erigon uses the same gnark-crypto library as go-ethereum; the 892-vector cross-check that passed for geth/ethrex also applies here transitively.
 - **#18 EVM opcode audit** — items covered elsewhere (SELFDESTRUCT #39-40, MCOPY via instructions.go, SSTORE constants in `params/protocol_params.go` matching EIP-2929/3529).
 - **#19 BLS12-381 pairing identity** — `contracts.go` pairing path uses gnark's `bls12381.PairingCheck`; gnark handles identity points natively.
 - **#20 BN254 precompile review** — confirmed gnark-crypto path (see [item6/README.md](item6/README.md)); `IsInSubGroup()` applied in both ecMul and ecPairing.
