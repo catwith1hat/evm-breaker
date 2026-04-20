@@ -280,16 +280,12 @@ Deep analysis confirms the algorithm matches the GMP reference; no bug found yet
 See [item32/README.md](item32/README.md).
 
 ### 33. ECRECOVER edge case testing
-**Status: No divergence found**
 
-Tested ECRECOVER (precompile 0x01) with edge case inputs through geth:
-- `r = secp256k1_n` → empty return (correct, r must be < n)
-- `r = n - 1` → empty return (valid r but no valid curve point)
-- `s = n` → empty return (correct, s must be < n)
-- `v = 0` (not 27/28) → empty return
-- `hash = 0` → empty return or valid recovery depending on r,s
-
-All match expected behavior. No divergence vector.
+**Status:** no-divergence — audited 2026-04-20.
+ECRECOVER edge cases (r/s at curve order, v not 27/28, hash=0) are handled by independent secp256k1 libraries across clients — each could silently return different values for invalid inputs.
+Hypothesis: one client might return a valid recovery for an input where others return empty (e.g. r = n-1 which has no valid curve point).
+All tested edge cases return empty consistently across clients; no divergence vector found.
+See [item33/README.md](item33/README.md).
 
 ### 34. CVE-2025-30147 (besu bn254 subgroup check)
 **Status: Fixed in CTF version**
@@ -1310,7 +1306,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
 
 - **#31–#34, #37, #41, #46–#47** — Besu-specific `UInt256` audits; not applicable to erigon (which uses the battle-tested `holiman/uint256` library).
-- **#33 ECRECOVER edge cases** — erigon's predicates match geth (see [item4/README.md](item4/README.md)). Same empty-return behavior for invalid r/s/v.
 - **#35 OpDiffer paper** — older erigon versions were flagged; the current v3 is not covered by the paper, and the codebase is substantially different. No listed bug reproduced in source audit.
 - **#36 Arithmetic edges (MULMOD/ADDMOD/SDIV/SMOD/EXP)** — `instructions.go` opcode handlers use `uint256.Int.MulMod`, `AddMod`, `SDiv`, `SMod`, `Exp` from holiman/uint256 with explicit overflow handling. Same library that revm uses via alloy — no novel arithmetic code.
 - **#38 EIP-7702 delegation to precompile** — `execution/vm/evm.go:279-286`: `p, isPrecompile := evm.precompile(addr)` runs **before** any `ResolveCode(addr)` delegation follow. So delegating an EOA to `0x01..0x11` resolves to empty code (precompiles have no state bytecode) and does **not** invoke the native precompile. Matches geth/besu/reth/nethermind/ethrex behavior. Confirmed: no fork.
