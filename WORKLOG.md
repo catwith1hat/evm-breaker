@@ -119,12 +119,12 @@ All clients share the identical 128-entry EIP-2537 table with `min(k,128)` clamp
 See [item12/README.md](item12/README.md).
 
 ### 13. BLS12-381 G2 coordinate ordering (Fp2)
-**Status: No divergence found**
 
-EVM format: `c0(real) || c1(imaginary)` for each Fp2 element. Verified all clients handle the swap correctly:
-- bls12_381 crate `to_uncompressed()` outputs `c1||c0` — ethrex swaps in `parse_g2_point` and output encoding.
-- blst `Serialize()` outputs `c1||c0` — nethermind swaps in `EncodeRaw`. reth's `encode_g2_point` uses `fp[0]`=c0, `fp[1]`=c1 directly.
-- gnark-crypto uses `A0`=real, `A1`=imaginary — go-ethereum/besu encode in correct order natively.
+**Status:** no-divergence — audited 2026-04-20.
+Each BLS library serialises Fp2 elements differently: bls12_381/blst output `c1||c0` while gnark-crypto uses `A0=real`, requiring per-client swaps to match the EVM `c0||c1` wire format.
+Hypothesis: a missing or inverted swap in any client's encode/decode path would silently produce a different G2 point, causing wrong outputs on any G2ADD/G2MSM/pairing call.
+All clients apply the correct swap (or no swap where the library already matches); encoding and decoding verified against the EIP-2537 wire format.
+See [item13/README.md](item13/README.md).
 
 ### 14. Nethermind G1Add infinity shortcut
 **Status: No divergence found**
@@ -1346,7 +1346,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#13 G2 coordinate ordering (Fp2)** — `contracts.go:1214` constructs `G2Affine{X: E2{A0: x0, A1: x1}, Y: E2{A0: y0, A1: y1}}` and encoding at `contracts.go:1248-1257` writes `A0` before `A1`. EVM format is `c0||c1` (real||imag) per EIP-2537 — gnark's `A0=real, A1=imag` so no swap needed.
 - **#14 G1Add infinity shortcut** — erigon relies on gnark's `Add` which handles identity internally; no early-return branch that could bypass validation.
 - **#15 `parse_coordinate` infinity-flag bug (ethrex)** — not applicable; erigon's `decodeBLS12381FieldElement` does strict `< p` via gnark `fp.BigEndian.Element`, no serialization-flag bits interpreted.
 - **#16 Scalar reduction in MSM** — `contracts.go:983,1087`: `scalars[i].SetBytes(...)` on gnark `fr.Element`. Mathematically equivalent across clients (`s*P = (s mod r)*P` on order-r groups).
