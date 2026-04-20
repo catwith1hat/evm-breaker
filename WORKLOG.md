@@ -142,8 +142,6 @@ Hypothesis: an input with x-coordinate 0x40...0 would cause ethrex to return 128
 Bug confirmed via `verify_fork/` harness; fixed by replacing `from_uncompressed` with `Fp::from_bytes` (strict < p check) in ethrex commit 28f3e58677.
 See [item15/README.md](item15/README.md).
 
----
-
 ### 16. BLS12-381 scalar reduction in MSM (Scalar::from_raw mod r)
 **Status:** no-divergence — audited 2026-04-20.
 ethrex uses `Scalar::from_raw` (Montgomery reduction mod r) for MSM scalar encoding while blst uses standard 256-bit double-and-add.
@@ -404,7 +402,7 @@ See [item45b/README.md](item45b/README.md).
 **Status:** no-divergence — audited 2026-04-20.
 Empty `authorization_list`, `to = None`, and chain-ID mismatch are three type-4 tx rejection paths; each client uses a different code layer (decoder vs validator vs pool) to enforce them.
 Hypothesis: a client that decodes-then-executes an empty-list type-4 tx as a type-2 tx would admit it while others reject, diverging on the post-state.
-All 5 clients reject identically; only error-type strings differ (see D6).
+All 5 clients reject identically; only error-type strings differ (non-forking).
 See [item45c/README.md](item45c/README.md).
 
 ### 46. Besu MULMOD 512-bit intermediate
@@ -487,8 +485,6 @@ Hypothesis: nethermind's explicit `!substate.IsError` gate, revm's pre-floor rec
 All candidates closed as non-forking for Prague mainnet; four followup fuzzing candidates recorded (REVERT rollback, 7702 refund isolation, receipt metadata, SSTORE deep-nesting).
 See [item55/README.md](item55/README.md).
 
----
-
 ### 56. SSTORE refund rollback across call-frame REVERT boundaries
 
 **Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
@@ -496,8 +492,6 @@ Four distinct structural patterns (shared-counter+journal, per-frame+commit-on-s
 Hypothesis: divergence in per-frame refund isolation mechanism (e.g. besu's UndoScalar ordering, ethrex's deep Box chain, nethermind's not-committed vs rolled-back pattern) could leak reverted refunds into the parent frame.
 All patterns converge on correct isolation; five structural followup candidates recorded (besu exceptional-halt ordering, ethrex deep recursion, revm silent-discard perf, nethermind tracer risk, SubRefund underflow).
 See [item56/README.md](item56/README.md).
-
----
 
 ### 57. EIP-7702 EXTCODESIZE / EXTCODECOPY / EXTCODEHASH on delegated accounts
 
@@ -507,8 +501,6 @@ Hypothesis: a client that auto-resolves delegation for EXT* would return the tar
 No divergence found; nethermind's EXTCODESIZE peephole optimization also verified consensus-safe for delegated accounts. Four edge-case fuzzing candidates recorded.
 See [item57/README.md](item57/README.md).
 
----
-
 ### 58. EIP-1153 TLOAD/TSTORE transient storage rollback across REVERT and tx-end clearing
 
 **Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
@@ -516,8 +508,6 @@ Three implementation families (shared-map+journal, tx-level undo-log+per-frame m
 Hypothesis: divergence in rollback mechanism (besu's UndoTable same-slot overwrite, ethrex's HashMap extend order, nethermind's `_intraTxCache` rebuild) or missed tx-end clear could leak transient state.
 No forking divergence found; five fuzzing vectors flagged (besu nested TSTORE, ethrex extend order, nethermind cache rebuild, cross-tx bleed, EIP-7702+TSTORE interaction).
 See [item58/README.md](item58/README.md).
-
----
 
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
