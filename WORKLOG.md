@@ -352,28 +352,12 @@ All 64 shift values × full operand matrix pass vs Java `BigInteger` (`BUILD SUC
 See [item41/README.md](item41/README.md).
 
 ### 42. BLAKE2f malformed final-flag gas path
-**Status: No consensus divergence found**
 
-Investigated the EIP-152 edge case where the 213-byte input length is correct, but the final flag byte is neither `0` nor `1`.
-
-Initial implementation split:
-- **go-ethereum**, **reth/revm**, and **ethrex** all parse `rounds`, derive gas from `rounds`, and only then reject an invalid final flag.
-- **besu** and **nethermind** return precompile gas `0` at the precompile-interface layer when the final flag is invalid.
-
-Why this looked promising:
-- On its face, malformed BLAKE2f input appeared to produce different quoted gas costs before execution.
-- If one client charged only the quoted precompile gas and another burned the full forwarded call gas on failure, a malformed `CALL`/`STATICCALL` to `0x09` could fork execution.
-
-Call-site review closed the lead:
-- **go-ethereum**: `RunPrecompiledContract` deducts the quoted cost, but `EVM.Call` zeroes all remaining gas on any non-`ErrExecutionReverted` failure.
-- **reth/revm**: `blake2.rs` computes `gas_used` before final-flag validation, but `PrecompileError` becomes `InstructionResult::PrecompileError`, and frame unwinding does **not** return remaining gas for that result.
-- **ethrex**: the precompile charges `rounds * BLAKE2F_ROUND_COST` before final-flag validation, but `handle_precompile_result` treats any precompile error as an exceptional revert with `gas_used = gas_limit`, i.e. all forwarded gas is burned.
-- **nethermind**: even though `DataGasCost` is `0` for invalid final flags, `ExecutePrecompile` sets the child frame to out-of-gas-style failure for nested precompile errors, consuming the full forwarded gas.
-- **besu**: `gasRequirement()` returns `0`, but `computePrecompile()` halts with `PRECOMPILE_ERROR`, and `MessageCallProcessor` treats that as a failed precompile call with no gas refund.
-
-Conclusion:
-- The precompile-interface gas quote differs, but the observable EVM behavior converges: an invalid-final-flag BLAKE2f call fails and burns the full supplied call gas.
-- This is therefore **not** a live consensus fork candidate.
+**Status:** no-divergence — audited 2026-04-20.
+geth/reth/ethrex derive gas from `rounds` before rejecting an invalid final flag, while besu/nethermind return `0` gas at the precompile interface — two different quoted costs for the same invalid input.
+Hypothesis: if clients charge different gas amounts on failure, a malformed BLAKE2f CALL could leave different remaining gas in the frame, forking execution.
+Call-site review shows all clients burn the full forwarded call gas on any non-revert precompile failure regardless of the quoted cost — no observable fork.
+See [item42/README.md](item42/README.md).
 
 ### 43. EIP-7702 invalid authorization tuples are skipped, not transaction-invalid
 **Status: No divergence found**
@@ -806,7 +790,7 @@ Since EF vector 4 is part of the standard test suite and ethrex passes the EF su
 - **Hand-rolled compression divergence** (ethrex `blake2f/portable.rs`, nethermind `Blake2Compression.cs`): would require differential fuzzing of random (h, m, t, f) triples against a reference (e.g. `blake2b_simd`). Not pursued this pass — low yield given EF coverage.
 
 
-#42 closed the malformed-final-flag gas seam (all clients burn full forwarded gas on failure). Remaining sub-leads:
+[item42/README.md](item42/README.md) closed the malformed-final-flag gas seam (all clients burn full forwarded gas on failure). Remaining sub-leads:
 
 - **rounds = 0**: valid input, gas cost = `0 * BLAKE2F_ROUND_COST = 0`. Some clients may short-circuit to an identity compression (return `h` unchanged), others may enter the main loop with zero iterations.
 - **rounds = 2^32 - 1 (max uint32)**: valid input, gas cost = `~4.3B * GFROUND`. Any realistic call would OOG. But integer overflow in the gas calculation could produce a small gas charge on one client, letting the call succeed and take the client down the compression path. Each client's gas calculation:
@@ -1232,7 +1216,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #41–#50 (BLAKE2f, EIP-7702 auth tuples, 0xef01 bytecode, admission, blob fee, SELFDESTRUCT)
 
-- **#42 BLAKE2f malformed final flag** — `contracts.go:828-835` `RequiredGas` returns `0` for wrong length (not the rounds-derived cost); `Run` at `contracts.go:848-855` rejects invalid length with `errBlake2FInvalidInputLength` and invalid final flag byte (not 0 or 1) with `errBlake2FInvalidFinalFlag`. Call-site (`RunPrecompiledContract` / EVM.Call) burns all forwarded gas on any non-revert precompile error. Same observable behavior as all other clients.
 - **#43 EIP-7702 invalid auth tuples are skipped** — `verifyAuthorities` uses `continue` for each tuple-level invalidation (sig, nonce, chainID, code); the tx itself remains valid as long as `authorization_list` is non-empty.
 - **#44–#45 reth/revm `0xef01` prefix reservation** — reth-specific; erigon's delegation predicate matches the strict `len==23 && prefix==0xef0100` of geth/besu/ethrex/nethermind, so malformed `0xef01...` is treated as ordinary legacy code. Not affected.
 - **#45a Intrinsic vs EIP-7623 floor admission ordering** — `txn_executor.go:537` tests `st.msg.Gas() < intrinsicGas || st.msg.Gas() < intrinsicGasResult.FloorGasCost` (sequential order, both bounds enforced before tx runs). Error `ErrIntrinsicGas` / floor-specific error distinct; admission decision matches all other clients.
