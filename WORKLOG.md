@@ -160,16 +160,12 @@ Ran all 892 go-ethereum BLS12-381 test vectors through the refactored ethrex cod
 See [item17/README.md](item17/README.md).
 
 ### 18. EVM opcode audit (ethrex)
-**Status: No divergence found**
 
-Audited via code review:
-- **MCOPY**: Uses `buffer.copy_within()` (memmove semantics) — correct for overlapping regions.
-- **TSTORE/TLOAD**: Transient storage created fresh per tx via `Substate::from_accesses` → `TransientStorage::default()`. Reverts handled via `revert_backup` which restores full Substate. DELEGATECALL correctly uses `current_call_frame.to`. All correct.
-- **CREATE/CREATE2**: Address calculation standard. 63/64 gas rule via `max_message_call_gas()`. No issues.
-- **SELFDESTRUCT (EIP-6780)**: Correctly checks `fork >= Cancun` and `is_account_created`. Tracks created accounts properly.
-- **Memory expansion**: Uses `div_ceil()` for word count — no off-by-one.
-- **SSTORE gas/refund**: Constants match EIP-2929/EIP-3529 spec (REMOVE=4800, RESTORE_EMPTY=19900, RESTORE=2800).
-- **Precompile gas on failure**: Correctly consumed (no gas returned on failure), matching go-ethereum behavior.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex's implementations of MCOPY, TSTORE/TLOAD, CREATE/CREATE2, SELFDESTRUCT, memory expansion, and SSTORE gas/refund were audited against the EIP specs and go-ethereum behavior.
+Hypothesis: subtle implementation differences (e.g. off-by-one in memory expansion word count, wrong SSTORE constants, incorrect DELEGATECALL address for TSTORE) could cause silent divergence.
+All opcodes checked via code review — constants, semantics, and edge cases match spec; no divergence found.
+See [item18/README.md](item18/README.md).
 
 ### 19. BLS12-381 pairing identity handling
 **Status: No divergence (theoretical)**
@@ -1312,7 +1308,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#18 EVM opcode audit** — items covered elsewhere (SELFDESTRUCT #39-40, MCOPY via instructions.go, SSTORE constants in `params/protocol_params.go` matching EIP-2929/3529).
 - **#19 BLS12-381 pairing identity** — `contracts.go` pairing path uses gnark's `bls12381.PairingCheck`; gnark handles identity points natively.
 - **#20 BN254 precompile review** — confirmed gnark-crypto path (see [item6/README.md](item6/README.md)); `IsInSubGroup()` applied in both ecMul and ecPairing.
 
