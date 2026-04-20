@@ -168,9 +168,12 @@ All opcodes checked via code review — constants, semantics, and edge cases mat
 See [item18/README.md](item18/README.md).
 
 ### 19. BLS12-381 pairing identity handling
-**Status: No divergence (theoretical)**
 
-ethrex passes identity points to `multi_miller_loop` directly, while reth skips pairs with infinity points. Mathematically `e(O, Q) = 1` in Gt, so skipping is equivalent to including. Both produce correct results. All 106 go-ethereum pairing test vectors pass (see [item17/README.md](item17/README.md)).
+**Status:** no-divergence — audited 2026-04-20.
+ethrex includes identity points in `multi_miller_loop` directly while reth (blst) short-circuits and skips them — two structurally different code paths for the same pairing operation.
+Hypothesis: the skip vs. include difference could produce divergent pairing output if `e(O, Q) ≠ 1` in any client's library implementation.
+Mathematically `e(O, Q) = 1` in Gt; all 106 go-ethereum pairing vectors pass both paths — no divergence.
+See [item19/README.md](item19/README.md).
 
 ### 20. BN254 precompile review
 **Status: No divergence found**
@@ -1308,7 +1311,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#19 BLS12-381 pairing identity** — `contracts.go` pairing path uses gnark's `bls12381.PairingCheck`; gnark handles identity points natively.
 - **#20 BN254 precompile review** — confirmed gnark-crypto path (see [item6/README.md](item6/README.md)); `IsInSubGroup()` applied in both ecMul and ecPairing.
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
