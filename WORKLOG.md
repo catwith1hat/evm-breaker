@@ -224,17 +224,12 @@ All 42048 EF state tests pass at 100% — ethrex is eliminated as a source of di
 See [item25/README.md](item25/README.md).
 
 ### 26. EF State Tests — go-ethereum full suite
-**Status: All Prague/Cancun pass; Osaka-only failures**
 
-Ran all EF state tests through `geth evm statetest`. Zero failures on Prague and Cancun tests. Only failures are Osaka-specific:
-- `eip7594_peerdas` (blob count limits)
-- `eip7883_modexp_gas_increase` (ModExp gas changes)
-- `eip7825_transaction_gas_limit_cap`
-- `eip7823_modexp_upper_bounds`
-- `eip7939_count_leading_zeros`
-- `eip7951_p256verify_precompiles`
-
-None of these are relevant to Prague fork.
+**Status:** no-divergence — audited 2026-04-20.
+go-ethereum's EF state test pass rate for Prague/Cancun needed independent verification to confirm it as a reliable reference client.
+Hypothesis: failures on Prague-relevant tests would indicate go-ethereum diverges from the EF spec on inputs used as ground truth in this audit.
+Zero Prague/Cancun failures; all failures are Osaka-specific EIPs not relevant to Prague.
+See [item26/README.md](item26/README.md).
 
 ### 27. EIP-7702 spec change (PR #9710) — ethrex skipped test
 **Status: Non-issue**
