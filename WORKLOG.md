@@ -360,23 +360,12 @@ Call-site review shows all clients burn the full forwarded call gas on any non-r
 See [item42/README.md](item42/README.md).
 
 ### 43. EIP-7702 invalid authorization tuples are skipped, not transaction-invalid
-**Status: No divergence found**
 
-Reviewed the state-dependent authorization-processing rule from EIP-7702: malformed or state-invalid authorization tuples should be ignored individually, while the containing transaction still executes.
-
-All five clients follow the same model:
-- **go-ethereum**: `state_transition.go` validates each authorization in `applyAuthorization`, and explicitly ignores errors when iterating the auth list.
-- **besu**: `CodeDelegationProcessor.processCodeDelegation` returns early on invalid chain ID, nonce, signature, existing non-delegated code, or nonce mismatch, then continues with later tuples.
-- **reth/revm**: `revm-handler` `apply_auth_list` uses `continue` for wrong chain ID, nonce overflow, bad signature recovery, non-delegated code, and nonce mismatch.
-- **ethrex**: `VM::eip7702_set_access_code` uses `continue` for every invalid-tuple condition and documents the intended "stop processing that tuple and continue to the next" behavior inline.
-- **nethermind**: `TransactionProcessor.ProcessDelegations` calls `IsValidForExecution`, logs invalid tuples, and skips them without invalidating the transaction.
-
-Related sanity check:
-- The separate transaction-level rule that a **type-4 transaction must have a non-empty authorization list** is also enforced consistently in execution/well-formedness validation, not just txpool admission.
-
-Conclusion:
-- The "bad authorization tuple invalidates whole transaction" hypothesis is closed.
-- Any remaining EIP-7702 transaction-validation lead will have to be narrower than tuple-skip semantics.
+**Status:** no-divergence — audited 2026-04-20.
+EIP-7702 requires invalid/state-invalid authorization tuples to be silently skipped while the containing transaction proceeds — each client implements this skip logic independently in different languages.
+Hypothesis: one client might invalidate the entire transaction when encountering a bad tuple (wrong chain ID, bad signature, nonce mismatch), diverging from the skip semantics.
+All five clients use `continue`-style tuple skipping; non-empty `authorization_list` keeps the tx valid; no divergence.
+See [item43/README.md](item43/README.md).
 
 ### 44. reth/revm raw bytecode decoding reserves the full `0xef01` prefix family
 **Status: Confirmed divergence — Theoretical / Custom-prestate only**
@@ -1216,7 +1205,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #41–#50 (BLAKE2f, EIP-7702 auth tuples, 0xef01 bytecode, admission, blob fee, SELFDESTRUCT)
 
-- **#43 EIP-7702 invalid auth tuples are skipped** — `verifyAuthorities` uses `continue` for each tuple-level invalidation (sig, nonce, chainID, code); the tx itself remains valid as long as `authorization_list` is non-empty.
 - **#44–#45 reth/revm `0xef01` prefix reservation** — reth-specific; erigon's delegation predicate matches the strict `len==23 && prefix==0xef0100` of geth/besu/ethrex/nethermind, so malformed `0xef01...` is treated as ordinary legacy code. Not affected.
 - **#45a Intrinsic vs EIP-7623 floor admission ordering** — `txn_executor.go:537` tests `st.msg.Gas() < intrinsicGas || st.msg.Gas() < intrinsicGasResult.FloorGasCost` (sequential order, both bounds enforced before tx runs). Error `ErrIntrinsicGas` / floor-specific error distinct; admission decision matches all other clients.
 - **#45b `fake_exponential` overflow at `excess_blob_gas = 284,284,039`** — `execution/protocol/misc/eip4844.go:80-106` uses `uint256.Int` with `MulOverflow`, `AddOverflow`, `MulDivOverflow` guards returning errors on overflow. Previously confirmed empirically: erigon returns the truth value `0x3bbda7948f00dc18b8f7c = 4,513,890,120,847,598,646,169,468` at the threshold; reth wraps u128. Erigon is on the 5-client majority side of the D5 fork.
