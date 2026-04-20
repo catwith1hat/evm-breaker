@@ -111,9 +111,12 @@ Constants and post-execution floor enforcement match between go-ethereum and eth
 See [item11/README.md](item11/README.md).
 
 ### 12. BLS12-381 MSM discount tables
-**Status: No divergence found**
 
-All five clients use identical 128-entry discount tables for G1MSM and G2MSM gas calculation. Formula: `gas = k * mul_cost * discount[min(k,128)-1] / 1000`.
+**Status:** no-divergence — audited 2026-04-20.
+G1MSM and G2MSM gas uses a 128-entry discount table from EIP-2537; a client with a transcription error in the table would charge wrong gas for any multi-scalar-multiplication call.
+Hypothesis: any off-by-one in the table length or wrong values at specific entries would produce different gas costs, causing one client to OOG where others succeed.
+All clients share the identical 128-entry EIP-2537 table with `min(k,128)` clamping; no divergence.
+See [item12/README.md](item12/README.md).
 
 ### 13. BLS12-381 G2 coordinate ordering (Fp2)
 **Status: No divergence found**
@@ -1343,7 +1346,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#12 BLS12-381 MSM discount tables** — `contracts.go:947-952,1051-1055` look up `params.Bls12381MSMDiscountTableG1`/`G2` keyed on `min(k, tableLen)`. Tables are the 128-entry EIP-2537 values shared across all clients.
 - **#13 G2 coordinate ordering (Fp2)** — `contracts.go:1214` constructs `G2Affine{X: E2{A0: x0, A1: x1}, Y: E2{A0: y0, A1: y1}}` and encoding at `contracts.go:1248-1257` writes `A0` before `A1`. EVM format is `c0||c1` (real||imag) per EIP-2537 — gnark's `A0=real, A1=imag` so no swap needed.
 - **#14 G1Add infinity shortcut** — erigon relies on gnark's `Add` which handles identity internally; no early-return branch that could bypass validation.
 - **#15 `parse_coordinate` infinity-flag bug (ethrex)** — not applicable; erigon's `decodeBLS12381FieldElement` does strict `< p` via gnark `fp.BigEndian.Element`, no serialization-flag bits interpreted.
