@@ -79,9 +79,12 @@ All clients gate these changes behind an Osaka fork flag; Prague executes unaffe
 See [item7/README.md](item7/README.md).
 
 ### 8. Precompile input length handling
-**Status: No divergence found**
 
-All clients require exact input lengths for BLS12-381 precompiles (e.g., exactly 256 bytes for G1Add).
+**Status:** no-divergence — audited 2026-04-20.
+BLS12-381 precompiles require exact input lengths (e.g. G1Add=256 bytes); a client using `>=` instead of `==` would silently accept over-length inputs that others reject.
+Hypothesis: lenient length checking would let a padded input succeed on one client and fail with an error on another, producing a divergent receipt status.
+All clients use strict equality checks; no leniency found.
+See [item8/README.md](item8/README.md).
 
 ### 9. BLS12-381 G2ADD division-by-zero (ethrex affine y=0)
 **Status: No divergence — mathematically impossible**
@@ -1337,7 +1340,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#8 Precompile input lengths** — exact-equality checks across all BLS12-381 precompiles (`contracts.go:910,1013,1271,1304`) and P256 (`contracts.go:1365`). No `>=`/`<=` leniency.
 - **#9 BLS12-381 G2ADD y=0 trap** — gnark-crypto uses projective coordinates internally, never divides by y. Mathematically unreachable anyway (-4-4i is not a cube in Fp2).
 - **#10 EIP-7702 set-code tx** — `execution/types/authorization.go`: `RecoverSigner` guards `ath.Nonce == math.MaxUint64`; `RecoverSignerFromRLP` rejects `yParity > 1` and uses `TransactionSignatureIsValid(sig[64], &r, &s, false)` (allowPreEip2s=false, so s > N/2 rejected). `execution/protocol/txn_executor.go::verifyAuthorities` (lines ~720-817) validates chainID (0 = wildcard), recovers signer, checks empty-or-delegated code, nonce match, refunds `PerEmptyAccountCost - PerAuthBaseCost` on `Exist()`, SetCode (or reset), SetNonce(+1). Matches geth semantics.
 
