@@ -568,9 +568,12 @@ Standalone differential tester (`item46/TestMulMod.java`) ran 4,331 cases across
 See [item46/README.md](item46/README.md).
 
 ### 47. Besu ADDMOD overflow edge
-**Status: Closed — low yield. Covered by `item46/TestMulMod.java` (addMod cases (6) above).**
 
-All four worklog concerns were addressed: sum-crosses-2^256 with 64-bit and 128-bit moduli, both operands = 2^256 - 1, modulus = top bit of sum (`m = 2^255 ± k`), and modulus = 1 (62 mul + add tests). Zero failures.
+**Status:** no-divergence — audited 2026-04-20.
+Besu's `ADDMOD` handles sum-crosses-2^256 with its hand-rolled `UInt256` arithmetic; other clients use library types.
+Hypothesis: the carry/overflow path for `a + b ≥ 2^256` with narrow moduli could produce wrong results.
+All four concerns (64/128-bit modulus, both-max operands, `m = 2^255 ± k`, `m = 1`) covered by `item46/TestMulMod.java` — zero failures.
+See [item47/README.md](item47/README.md).
 
 ### 48. SELFDESTRUCT (EIP-6780) on prefunded future address — cross-client
 **Status: Closed — no fork. All 5 clients handle "CREATE at prefunded addr + SELFDESTRUCT in same tx" identically: the balance is transferred to the beneficiary and the created-in-tx account is removed end-of-tx.**
@@ -1046,7 +1049,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
 
-- **#31–#34, #37, #41, #46–#47** — Besu-specific `UInt256` audits; not applicable to erigon (which uses the battle-tested `holiman/uint256` library).
 - **#39–#40, #48–#49 SELFDESTRUCT EIP-6780** — `instructions.go::opSelfdestruct6780` at ~line 1328. Computes `newContract := IsNewContract(self)`. If `newContract`: `SubBalance(self)` + `AddBalance(beneficiary)` with self-beneficiary guard, then `Selfdestruct(self)`. If not: transfer-only when `self != beneficiary`, no deletion. Same-tx prefunded CREATE + SELFDESTRUCT: `IsNewContract` returns true → balance transferred to beneficiary, account marked for end-of-tx removal. Self-beneficiary variant: balance zeroed (no net self-transfer because same account), marked for removal. Matches geth/besu/nethermind/reth.
 
 ### Items #41–#50 (BLAKE2f, EIP-7702 auth tuples, 0xef01 bytecode, admission, blob fee, SELFDESTRUCT)
