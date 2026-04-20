@@ -232,9 +232,12 @@ Zero Prague/Cancun failures; all failures are Osaka-specific EIPs not relevant t
 See [item26/README.md](item26/README.md).
 
 ### 27. EIP-7702 spec change (PR #9710) — ethrex skipped test
-**Status: Non-issue**
 
-ethrex skips `test_set_code_to_non_empty_storage[fork_Prague-state_test-zero_nonce]` due to EIP-7702 spec change (PR #9710). However, this exact test variant does NOT exist in current fixtures — only `non_zero_nonce` variant exists. The skip is a no-op.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex marks `test_set_code_to_non_empty_storage[fork_Prague-state_test-zero_nonce]` as skipped due to an EIP-7702 spec change — a skip annotation that could hide a missing test case.
+Hypothesis: if the skipped test variant exists in the EF fixture set, ethrex silently avoids a known-failing behavior that other clients handle correctly.
+The skipped test variant (`zero_nonce`) does not exist in current EF fixtures (only `non_zero_nonce` does) — the skip is a no-op.
+See [item27/README.md](item27/README.md).
 
 ### 28. Nethermind EIP-7702 authorization processing
 **Status: No divergence found**
@@ -1313,7 +1316,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#25-27 EF state tests** — erigon `./build/bin/evm statetest` was used to verify #45b (BLOBBASEFEE) and #52 (empty-account) fixtures; both reproduced expected roots.
 - **#28 Nethermind EIP-7702 authorization** — nethermind-specific; for erigon the `verifyAuthorities` refund logic uses `state.Exist(authority)` to decide between crediting `PerEmptyAccountCost - PerAuthBaseCost` (existing) vs zero (fresh), matching geth.
 - **#29 CALL 63/64ths rule** — handled in `statelessGasCall` inside `execution/vm/gas_table.go`; standard `availableGas - availableGas/64`.
 - **#30 revm-precompile v32.1.0 fixes** — reth-specific; not applicable.
