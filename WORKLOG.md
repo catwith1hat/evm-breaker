@@ -344,32 +344,12 @@ Both Besu tests pass (`BUILD SUCCESSFUL`): account deleted, balance correctly tr
 See [item40/README.md](item40/README.md).
 
 ### 41. Besu structured 256-bit ADDMOD/MULMOD matrix
-**Status: No divergence found**
 
-Added two more focused Besu tests to move beyond random stress and cover a deterministic matrix of full-width 256-bit modulus shapes:
-- `addModStructuredFullWidth256Shapes`
-- `mulModStructuredFullWidth256Shapes`
-
-Test strategy:
-- Iterate all **leading-zero counts 0..63** in the top 64-bit limb, so every normalization shift used by the reducer is exercised explicitly.
-- Use two exact-width 256-bit modulus families for each shift:
-  - **sparse top limb**: a single high bit set in the top limb
-  - **dense top limb**: all available high bits in the top limb set
-- For each modulus, test a reproducible operand set containing:
-  - `0, 1, 2, 3`
-  - `2^256-2`, `2^256-1`
-  - `m-2`, `m-1`, `m`, `m+1`, `m+2`
-  - `2^256-m-1`, `2^256-m`, `2^256-m+1`
-  - one-hot values at bit positions `0, 1, 63, 64, 127, 128, 191, 192, 254, 255`
-- Compare every result against Java `BigInteger`.
-
-Execution:
-- `./gradlew :evm:test --tests org.hyperledger.besu.evm.UInt256Test.addModStructuredFullWidth256Shapes --tests org.hyperledger.besu.evm.UInt256Test.mulModStructuredFullWidth256Shapes`
-- Result: **BUILD SUCCESSFUL**
-
-Conclusion:
-- This further weakens the generic Besu `UInt256` fork hypothesis.
-- If there is still a Besu arithmetic issue here, it is likely in a much narrower internal branch than broad full-width 256-bit normalization and boundary handling.
+**Status:** no-divergence — audited 2026-04-20.
+Following random stress tests in [item37/README.md](item37/README.md), a deterministic structured matrix was constructed: all 64 normalization-shift values (0–63) × sparse/dense top-limb families × boundary operands.
+Hypothesis: a specific normalization shift value could trigger a reducer error not caught by random testing, producing wrong ADDMOD/MULMOD results.
+All 64 shift values × full operand matrix pass vs Java `BigInteger` (`BUILD SUCCESSFUL`); Besu UInt256 fork hypothesis substantially weakened.
+See [item41/README.md](item41/README.md).
 
 ### 42. BLAKE2f malformed final-flag gas path
 **Status: No consensus divergence found**
