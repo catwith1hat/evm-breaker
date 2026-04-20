@@ -1,0 +1,8 @@
+[package]
+name = "item45b"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+revm-context-interface = "16.0.0"
+num-bigint = "0.4"
