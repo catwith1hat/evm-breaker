@@ -264,21 +264,12 @@ Both fixes are already incorporated in the reth CTF version (v2.0.0-45) — no d
 See [item30/README.md](item30/README.md).
 
 ### 31. Besu UInt256 arithmetic rewrite
-**Status: Under investigation — MOST PROMISING**
 
-Besu 26.4.0 has a completely new hand-rolled UInt256 implementation (1918 lines in `UInt256.java`) replacing Java BigInteger. Multiple recent bug fixes indicate ongoing edge cases:
-- MOD edge case (#9934)
-- addMod 256-bit (#10001)
-- MULMOD worst cases (#10088)
-- addBack fix (#10078)
-- Blob fee bug (#9868)
-
-All known fixes ARE in the CTF version. However, the pattern of finding multiple bugs in fresh arithmetic code suggests more edge cases may exist. Key areas to test:
-- `modReduce` / `divReduce` width-based dispatch (128/192/256-bit paths)
-- `mulSubOverflow` / `addBack` in division
-- Signed operations (`signedDiv`, `signedMod`) using `abs()`/`neg()`
-- ADDMOD with carry across 256-bit boundary
-- MULMOD with 256-bit modulus near 2^255
+**Status:** open — audited 2026-04-20.
+Besu 26.4.0 replaced Java BigInteger with a hand-rolled 1918-line UInt256 implementation; the pattern of recent bug fixes (MOD, addMod, MULMOD, addBack) suggests more edge cases likely remain.
+Hypothesis: untested paths in width-based dispatch (128/192/256-bit), signed ops (`signedDiv`/`signedMod`), or boundary MULMOD could produce results diverging from all other clients.
+All known fixes are present in the CTF version, but further testing of high-risk paths is warranted.
+See [item31/README.md](item31/README.md).
 
 ### 32. Besu UInt256 reciprocal/div2by1 deep analysis
 **Status: No bug found yet — analysis ongoing**
