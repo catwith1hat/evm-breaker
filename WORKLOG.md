@@ -39,11 +39,12 @@ Verified the constant against blst `blst_map_to_g2(zero)` — exact match, no di
 See [item2/README.md](item2/README.md).
 
 ### 3. ModExp gas calculation — exponent=0 / BitLen underflow (Nethermind)
-**Status: No divergence found**
 
-Nethermind line: `iterationCount = (uint)Math.Max(1, exponent.BitLen - 1);`
-- `UInt256.BitLen` returns `int`, so `0 - 1 = -1`, `Math.Max(1, -1) = 1`. Correct per spec.
-- All clients produce iteration_count=1 for exponent=0 (spec: `max(0, 1) = 1`).
+**Status:** no-divergence — audited 2026-04-20.
+Nethermind's `UInt256.BitLen` returns a signed `int`, so `BitLen(0) - 1 = -1` before a `Math.Max` guard rescues it.
+Hypothesis: if the guard were absent or used unsigned comparison, `iterationCount` would underflow, producing a wildly wrong gas cost diverging from all other clients.
+Source inspection confirms `Math.Max(1, -1) = 1` — correct output matching spec's `max(0,1)=1`; no divergence.
+See [item3/README.md](item3/README.md).
 
 ### 4. ECRecover v-validation
 **Status: No divergence found**
@@ -1330,7 +1331,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#3 ModExp exp=0 (EIP-2565)** — `contracts.go:480-565`. With `expLen=0 → expHeadExplicitBytes=[]`, `expBitWidth=0`, then `expHeadBits = max(0,1) - 1 = 0`, `adjExpLen = max(8*0 + 0, 1) = 1`. Correctly yields iteration_count=1, matching spec.
 - **#4 ECRECOVER v-validation** — `contracts.go:325-354`. `bitutil.TestBytes(input[32:63])` rejects any high-byte in v; `TransactionSignatureIsValid(v, r, s, true)` validates `v ∈ {0,1}` (after `-27` offset) and r,s ∈ (0, N). Identical behavior to geth.
 - **#5 P256VERIFY** — `contracts.go:190-208` (`PrecompiledContractsPrague`) contains **no `p256Verify` entry**. P256VERIFY lives only in `PrecompiledContractsNapoli`/`Bhilai`/`Osaka` (addresses 0x01,0x00). Not a Prague-fork divergence vector.
 - **#6 BN254** — `common/crypto/bn254/gnark_bn254.go` `UnmarshalCurvePointG1` uses gnark `SetBytesCanonical` (rejects ≥ p) + `IsInSubGroup()`. `UnmarshalCurvePointG2` unpacks EIP-197 order (X.A1 | X.A0 | Y.A1 | Y.A0). Pairing via gnark-crypto. No silent modular reduction.
