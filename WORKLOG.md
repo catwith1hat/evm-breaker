@@ -288,9 +288,12 @@ All tested edge cases return empty consistently across clients; no divergence ve
 See [item33/README.md](item33/README.md).
 
 ### 34. CVE-2025-30147 (besu bn254 subgroup check)
-**Status: Fixed in CTF version**
 
-CVE-2025-30147: besu bn254 ecAdd/ecMul accepted G2 points not in the correct subgroup. Fixed in besu 25.3.0. Since CTF version is 26.4.0, this is already patched. Not exploitable.
+**Status:** no-divergence — audited 2026-04-20.
+Besu's bn254 ecAdd/ecMul previously accepted G2 points outside the correct subgroup — a known CVE that other clients (using libsecp256k1 / Go crypto) would reject.
+Hypothesis: if the CVE fix is absent from the CTF version, besu would accept crafted inputs that all other clients reject, producing a consensus fork.
+CVE-2025-30147 is patched in besu 25.3.0; the CTF version is 26.4.0 — not exploitable.
+See [item34/README.md](item34/README.md).
 
 ### 35. OpDiffer paper (arxiv 2504.12034)
 **Status: Reviewed — bugs likely patched in CTF versions**
