@@ -192,13 +192,12 @@ All paths enforce 192-byte input, SHA256 versioned-hash with 0x01 prefix, and re
 See [item21/README.md](item21/README.md).
 
 ### 22. ModExp precompile review
-**Status: No divergence found**
 
-ethrex uses malachite `Natural::mod_pow`, go-ethereum uses Go's `big.Int.Exp`, others use GMP. Gas calculation matches EIP-2565 spec: `max(200, words² × iterationCount / 3)`. Key edge cases verified:
-- mod=0 → result=0 (all clients)
-- exp=0 → result = 1 % mod (all clients)
-- base_size=0 && mod_size=0 → empty output (all clients)
-- Short calldata → zero-padded correctly via `get_slice_or_default`
+**Status:** no-divergence — audited 2026-04-20.
+Three independent arbitrary-precision backends (malachite / big.Int / GMP) compute modular exponentiation — each with its own edge-case handling for mod=0, exp=0, and empty inputs.
+Hypothesis: edge cases like mod=0 or zero-length calldata could be handled differently across backends, producing divergent output or gas costs.
+All backends agree on every edge case; gas calculation matches EIP-2565 spec across all clients.
+See [item22/README.md](item22/README.md).
 
 ### 23. EIP-7702 gas accounting review
 **Status: No divergence found (Prague)**
@@ -1314,7 +1313,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#22 ModExp review** — `contracts.go:573-638`: mod=0 fast-path returns `[]byte{}`; mod=1 or leading-bytes-zero with last byte ≤1 leaves result zero; base=1 shortcuts to result=1; large mod + small exp path uses Go `math/big.Int.Exp`; default path uses `evmone.ModExp`. All spec edge cases covered.
 - **#23 EIP-7702 + CALL gas accounting** — `txn_executor.go::verifyAuthorities` runs pre-execution; per-call delegation resolution handled by EVM's `ResolveCode` in `evm.go`. No refund double-counting observed.
 - **#24 Recent security fixes** — ethrex-specific (EIP-8141 frames); not applicable to erigon.
 - **#25-27 EF state tests** — erigon `./build/bin/evm statetest` was used to verify #45b (BLOBBASEFEE) and #52 (empty-account) fixtures; both reproduced expected roots.
