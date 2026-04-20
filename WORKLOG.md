@@ -208,9 +208,12 @@ ethrex correctly sequences all costs before 63/64 and refund accumulation is pat
 See [item23/README.md](item23/README.md).
 
 ### 24. Recent security fixes review
-**Status: Not applicable to Prague**
 
-Commit 1858fece94 fixes 4 vulnerabilities in atomic batch/APPROVE opcodes — these are ethrex-specific features (EIP-8141 frame transactions), not standard Prague EVM opcodes. Cannot trigger via standard transactions.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex commit 1858fece94 patches 4 vulnerabilities in atomic batch/APPROVE opcodes introduced by EIP-8141 frame transactions — an ethrex-specific extension absent from other clients.
+Hypothesis: the patched vulnerabilities could be reachable via standard Prague transactions if the opcodes overlap with standard opcode space.
+EIP-8141 frame transactions are a non-standard ethrex extension; cannot be triggered by standard Prague transactions — not applicable.
+See [item24/README.md](item24/README.md).
 
 ### 25. EF State Tests — ethrex full suite
 **Status: All pass (42048/42048)**
@@ -1312,7 +1315,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#24 Recent security fixes** — ethrex-specific (EIP-8141 frames); not applicable to erigon.
 - **#25-27 EF state tests** — erigon `./build/bin/evm statetest` was used to verify #45b (BLOBBASEFEE) and #52 (empty-account) fixtures; both reproduced expected roots.
 - **#28 Nethermind EIP-7702 authorization** — nethermind-specific; for erigon the `verifyAuthorities` refund logic uses `state.Exist(authority)` to decide between crediting `PerEmptyAccountCost - PerAuthBaseCost` (existing) vs zero (fresh), matching geth.
 - **#29 CALL 63/64ths rule** — handled in `statelessGasCall` inside `execution/vm/gas_table.go`; standard `availableGas - availableGas/64`.
