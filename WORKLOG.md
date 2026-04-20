@@ -28,10 +28,9 @@ Prague (BLS12-381 precompiles 0x0b–0x11 are active).
 See [item1/README.md](item1/README.md).
 
 ### 2. BLS12-381 MAP_FP2_TO_G2 with zero input (ethrex hardcoded constant)
-**Status: No divergence found**
 
-ethrex hardcodes `FP2_ZERO_MAPPED_TO_G2` (precompiles.rs:74-87) for the zero-input case.
-Verified against blst `blst_map_to_g2` with zero Fp2 input: **exact match**.
+**Status:** no-divergence — audited 2026-04-20.
+See [item2/README.md](item2/README.md).
 
 ### 3. ModExp gas calculation — exponent=0 / BitLen underflow (Nethermind)
 **Status: No divergence found**
@@ -1325,7 +1324,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#2 MAP_FP2_TO_G2 with zero input** — `contracts.go:1300-1327`. Uses `bls12381.MapToG2(E2{A0: c0, A1: c1})` directly — no hardcoded constant. Library output matches blst/gnark reference.
 - **#3 ModExp exp=0 (EIP-2565)** — `contracts.go:480-565`. With `expLen=0 → expHeadExplicitBytes=[]`, `expBitWidth=0`, then `expHeadBits = max(0,1) - 1 = 0`, `adjExpLen = max(8*0 + 0, 1) = 1`. Correctly yields iteration_count=1, matching spec.
 - **#4 ECRECOVER v-validation** — `contracts.go:325-354`. `bitutil.TestBytes(input[32:63])` rejects any high-byte in v; `TransactionSignatureIsValid(v, r, s, true)` validates `v ∈ {0,1}` (after `-27` offset) and r,s ∈ (0, N). Identical behavior to geth.
 - **#5 P256VERIFY** — `contracts.go:190-208` (`PrecompiledContractsPrague`) contains **no `p256Verify` entry**. P256VERIFY lives only in `PrecompiledContractsNapoli`/`Bhilai`/`Osaka` (addresses 0x01,0x00). Not a Prague-fork divergence vector.
