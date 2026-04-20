@@ -304,16 +304,12 @@ All listed bugs in the well-maintained CTF clients (geth, reth, besu, nethermind
 See [item35/README.md](item35/README.md).
 
 ### 36. Arithmetic edge case comparison: geth vs ethrex
-**Status: No divergence — 16+ test cases all match**
 
-Ran comprehensive arithmetic tests through both geth `evm run` and ethrex `runner`:
-- MULMOD: all width paths (64-bit, 128-bit, 192-bit, 256-bit moduli), including modulus = MAX_U256
-- ADDMOD: same width paths
-- SDIV: -2^255 / -1 = -2^255 (truncated), operands near min/max signed values
-- SMOD: similar edge cases
-- EXP: boundary exponents
-
-All produced identical storage results between geth and ethrex. Test files at `ethrex_test.json`, `ethrex_test2.json`, `ethrex_test3.json`.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex uses malachite arbitrary-precision arithmetic for MULMOD/ADDMOD/SDIV/SMOD/EXP while geth uses holiman/uint256 — independent implementations of the same opcode semantics.
+Hypothesis: width-dispatch differences or signed-operation edge cases (e.g. -2^255 / -1) could produce divergent storage values between the two clients.
+16+ test cases covering all width paths and signed boundary values produced identical results in both clients.
+See [item36/README.md](item36/README.md).
 
 ### 37. Besu UInt256 full-width 256-bit stress tests
 **Status: No divergence found**
@@ -1312,7 +1308,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
 
 - **#31–#34, #37, #41, #46–#47** — Besu-specific `UInt256` audits; not applicable to erigon (which uses the battle-tested `holiman/uint256` library).
-- **#36 Arithmetic edges (MULMOD/ADDMOD/SDIV/SMOD/EXP)** — `instructions.go` opcode handlers use `uint256.Int.MulMod`, `AddMod`, `SDiv`, `SMod`, `Exp` from holiman/uint256 with explicit overflow handling. Same library that revm uses via alloy — no novel arithmetic code.
 - **#38 EIP-7702 delegation to precompile** — `execution/vm/evm.go:279-286`: `p, isPrecompile := evm.precompile(addr)` runs **before** any `ResolveCode(addr)` delegation follow. So delegating an EOA to `0x01..0x11` resolves to empty code (precompiles have no state bytecode) and does **not** invoke the native precompile. Matches geth/besu/reth/nethermind/ethrex behavior. Confirmed: no fork.
 - **#39–#40, #48–#49 SELFDESTRUCT EIP-6780** — `instructions.go::opSelfdestruct6780` at ~line 1328. Computes `newContract := IsNewContract(self)`. If `newContract`: `SubBalance(self)` + `AddBalance(beneficiary)` with self-beneficiary guard, then `Selfdestruct(self)`. If not: transfer-only when `self != beneficiary`, no deletion. Same-tx prefunded CREATE + SELFDESTRUCT: `IsNewContract` returns true → balance transferred to beneficiary, account marked for end-of-tx removal. Self-beneficiary variant: balance zeroed (no net self-transfer because same account), marked for removal. Matches geth/besu/nethermind/reth.
 
