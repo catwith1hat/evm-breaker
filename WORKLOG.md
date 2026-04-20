@@ -320,20 +320,12 @@ Randomized full-width 256-bit boundary stress test (`BUILD SUCCESSFUL`) — no d
 See [item37/README.md](item37/README.md).
 
 ### 38. EIP-7702 delegation to precompile address
-**Status: No divergence found**
 
-Investigated whether delegating an EOA to a precompile address (e.g. `0x01`..`0x11`) causes any client to execute the native precompile through delegation instead of treating it as ordinary code lookup.
-
-All five clients align on the same effective behavior: **delegation does NOT turn the target into a precompile call**. Instead, the delegation mechanism resolves code from state, and precompile targets have no state bytecode, so execution behaves like an empty-code call.
-
-Per-client notes:
-- **go-ethereum**: `EVM.Call` checks `precompile(addr)` on the original call target before delegation resolution. `resolveCode` follows one level of delegation via `StateDB.GetCode(target)`, so delegating to a precompile address yields empty code, not native precompile execution.
-- **besu**: `CodeDelegationHelper.processTargetCode` explicitly returns `EMPTY_CODE` when the delegation target is a precompile.
-- **reth / revm**: `load_account_delegated` loads delegated bytecode into `known_bytecode`, but precompile dispatch in `PrecompileProvider::run` keys on `inputs.bytecode_address`, which remains the original call target, not the delegated address.
-- **ethrex**: `eip7702_get_code` fetches delegated account code from the database. Precompile execution is only entered when `current_call_frame.to` is itself a precompile address, so delegating to a precompile does not invoke native precompile handling.
-- **nethermind**: `PrecompileCachedCodeInfoRepository` only returns precompile code when the original `codeSource` is a precompile. Delegation-following goes through world-state code lookup, so a delegated precompile target resolves to empty code.
-
-Conclusion: **no fork here**. A delegated account pointing at a precompile address does not execute the precompile on any of the five clients reviewed.
+**Status:** no-divergence — audited 2026-04-20.
+Each client has a different code path for resolving EIP-7702 delegations — go-ethereum checks `precompile(addr)` before delegation, besu returns `EMPTY_CODE` explicitly, reth keys dispatch on `bytecode_address` not the delegated target.
+Hypothesis: one client might follow the delegation and dispatch natively to the precompile while others treat it as empty code, causing divergent execution results.
+All six clients independently confirm: delegating to a precompile address resolves to empty code (no native precompile execution); no fork.
+See [item38/README.md](item38/README.md).
 
 ### 39. EIP-6780 same-tx SELFDESTRUCT on a prefunded future contract address
 **Status: Narrowed candidate — semantics appear aligned, but this is still worth an explicit cross-client test**
@@ -1189,7 +1181,7 @@ Optimization remains consensus-safe under EIP-7702 only because `IsContract` is 
 
 #### Follow-up candidates (for later fuzzing / revisit)
 
-1. **Delegated-to-precompile address EXT* semantics** — If an authorization installs a delegation pointing to a precompile (e.g., `0x01` ECRECOVER), the authority's stored code is still the 23-byte designator `0xef 0x01 0x00 || 0x0000...0001`. EXTCODESIZE returns 23, EXTCODEHASH returns `keccak256(designator)`, EXTCODECOPY copies the designator. Delegation target being a precompile doesn't change these. However, CALL semantics do change (precompile check happens on resolved target). Worth a targeted differential test: `EXTCODESIZE(delegated_to_precompile)` must equal 23 across all 6 clients, and `CALL(delegated_to_precompile)` must invoke the precompile (per #38). Not yet audited as a dedicated test vector.
+1. **Delegated-to-precompile address EXT* semantics** — If an authorization installs a delegation pointing to a precompile (e.g., `0x01` ECRECOVER), the authority's stored code is still the 23-byte designator `0xef 0x01 0x00 || 0x0000...0001`. EXTCODESIZE returns 23, EXTCODEHASH returns `keccak256(designator)`, EXTCODECOPY copies the designator. Delegation target being a precompile doesn't change these. However, CALL semantics do change (precompile check happens on resolved target). Worth a targeted differential test: `EXTCODESIZE(delegated_to_precompile)` must equal 23 across all 6 clients, and `CALL(delegated_to_precompile)` must invoke the precompile (per [item38/README.md](item38/README.md)). Not yet audited as a dedicated test vector.
 
 2. **Nethermind EXTCODESIZE peephole interaction with tracing** — `EvmInstructions.CodeCopy.cs:295` gates the optimization on `!TTracingInst.IsActive`. When instruction tracing is on, the optimization is bypassed and the literal code-length read runs. If any tracer consumer relies on seeing the fused sequence (EXTCODESIZE + ISZERO) as two separate step events, they will see them as two steps in traced mode but as one merged step in non-traced consensus mode. This is a non-consensus divergence (tracing output only), but could cause fuzzing harnesses that compare traces across clients to flag a false positive. Flag for revisit if the CTF harness uses tracer-based comparison.
 
@@ -1297,7 +1289,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
 
 - **#31–#34, #37, #41, #46–#47** — Besu-specific `UInt256` audits; not applicable to erigon (which uses the battle-tested `holiman/uint256` library).
-- **#38 EIP-7702 delegation to precompile** — `execution/vm/evm.go:279-286`: `p, isPrecompile := evm.precompile(addr)` runs **before** any `ResolveCode(addr)` delegation follow. So delegating an EOA to `0x01..0x11` resolves to empty code (precompiles have no state bytecode) and does **not** invoke the native precompile. Matches geth/besu/reth/nethermind/ethrex behavior. Confirmed: no fork.
 - **#39–#40, #48–#49 SELFDESTRUCT EIP-6780** — `instructions.go::opSelfdestruct6780` at ~line 1328. Computes `newContract := IsNewContract(self)`. If `newContract`: `SubBalance(self)` + `AddBalance(beneficiary)` with self-beneficiary guard, then `Selfdestruct(self)`. If not: transfer-only when `self != beneficiary`, no deletion. Same-tx prefunded CREATE + SELFDESTRUCT: `IsNewContract` returns true → balance transferred to beneficiary, account marked for end-of-tx removal. Self-beneficiary variant: balance zeroed (no net self-transfer because same account), marked for removal. Matches geth/besu/nethermind/reth.
 
 ### Items #41–#50 (BLAKE2f, EIP-7702 auth tuples, 0xef01 bytecode, admission, blob fee, SELFDESTRUCT)
