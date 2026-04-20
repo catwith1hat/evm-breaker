@@ -1,7 +1,7 @@
 ---
 item: 57
 title: EIP-7702 EXTCODESIZE / EXTCODECOPY / EXTCODEHASH on delegated accounts
-status: no-divergence
+status: no-divergence-pending-fuzzing
 date_audited: 2026-04-20
 clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
 ---

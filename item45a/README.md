@@ -1,7 +1,7 @@
 ---
 item: 45a
 title: Intrinsic gas vs EIP-7623 floor cost ordering
-status: no-divergence
+status: no-divergence-pending-fuzzing
 date_audited: original (reconfirmed 2026-04-20 via Erigon re-audit)
 clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
 ---

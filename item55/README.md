@@ -1,7 +1,7 @@
 ---
 item: 55
 title: EIP-3529 gas refund cap (post-execution refund application)
-status: no-divergence
+status: no-divergence-pending-fuzzing
 date_audited: 2026-04-20
 clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
 ---

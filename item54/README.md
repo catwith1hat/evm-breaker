@@ -1,7 +1,7 @@
 ---
 item: 54
 title: Precompile gas on OOG
-status: no-divergence
+status: no-divergence-pending-fuzzing
 date_audited: 2026-04-20
 clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
 ---

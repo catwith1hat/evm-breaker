@@ -1,7 +1,7 @@
 ---
 item: 58
 title: EIP-1153 TLOAD/TSTORE transient storage rollback across REVERT and tx-end clearing
-status: no-divergence
+status: no-divergence-pending-fuzzing
 date_audited: 2026-04-20
 clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
 ---

@@ -385,7 +385,7 @@ See [item45/README.md](item45/README.md).
 
 ### 45a. Intrinsic gas vs EIP-7623 floor cost ordering
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 geth/reth/ethrex check intrinsic then floor sequentially; besu/nethermind combine them into a single `Math.max` check — producing 4 different error taxonomies for the same reject condition.
 Hypothesis: a client testing `gas_limit >= intrinsic` before `max(intrinsic, floor)` could admit a tx that others reject, or vice versa.
 All 5 admit/reject at the same threshold `gas_limit < max(intrinsic, floor)`; error-type divergence is non-forking under EF state-test post-state comparator.
@@ -473,7 +473,7 @@ See [item53/README.md](item53/README.md).
 
 ### 54. Precompile gas on OOG
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 All six clients share the invariant: any precompile failure (OOG, run-error, calldata parse failure) burns the full supplied gas at the call frame; no remaining gas is refunded.
 Hypothesis: MODEXP size-check ordering (Osaka EIP-7823), gas-cap overflow on extreme inputs, or reth/revm internal wrapping could produce a different post-state.
 Candidate (3) reth/revm resolved via external source fetch; candidates (1) and (2) are Osaka/extreme-input concerns not reachable on Prague mainnet.
@@ -481,7 +481,7 @@ See [item54/README.md](item54/README.md).
 
 ### 55. EIP-3529 gas refund cap (post-execution refund application)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 All six clients apply the same cap formula `min(refundCounter, gasUsed/5)` then enforce the Prague floor gas; differences are internal field names and expression ordering, not observable consensus output.
 Hypothesis: nethermind's explicit `!substate.IsError` gate, revm's pre-floor receipt capture, or SSTORE refund rollback across nested REVERTs could diverge from the other clients.
 All candidates closed as non-forking for Prague mainnet; four followup fuzzing candidates recorded (REVERT rollback, 7702 refund isolation, receipt metadata, SSTORE deep-nesting).
@@ -491,7 +491,7 @@ See [item55/README.md](item55/README.md).
 
 ### 56. SSTORE refund rollback across call-frame REVERT boundaries
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Four distinct structural patterns (shared-counter+journal, per-frame+commit-on-success, hybrid UndoScalar, linked-list substate) all produce identical consensus output: only un-reverted SSTORE clears count toward the tx-end refund cap.
 Hypothesis: divergence in per-frame refund isolation mechanism (e.g. besu's UndoScalar ordering, ethrex's deep Box chain, nethermind's not-committed vs rolled-back pattern) could leak reverted refunds into the parent frame.
 All patterns converge on correct isolation; five structural followup candidates recorded (besu exceptional-halt ordering, ethrex deep recursion, revm silent-discard perf, nethermind tracer risk, SubRefund underflow).
@@ -501,7 +501,7 @@ See [item56/README.md](item56/README.md).
 
 ### 57. EIP-7702 EXTCODESIZE / EXTCODECOPY / EXTCODEHASH on delegated accounts
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 All six clients store the 23-byte `0xef0100||target` designator verbatim; EXT* opcodes read the raw stored code without resolving the delegation (nethermind enforces this explicitly via `followDelegation: false`; others implicitly).
 Hypothesis: a client that auto-resolves delegation for EXT* would return the target's code length/hash/bytes instead of 23/keccak(designator)/designator, producing different stack values and post-state.
 No divergence found; nethermind's EXTCODESIZE peephole optimization also verified consensus-safe for delegated accounts. Four edge-case fuzzing candidates recorded.
@@ -511,7 +511,7 @@ See [item57/README.md](item57/README.md).
 
 ### 58. EIP-1153 TLOAD/TSTORE transient storage rollback across REVERT and tx-end clearing
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Three implementation families (shared-map+journal, tx-level undo-log+per-frame marks, linked-list substate) all implement the same three invariants: STATICCALL write-protection halt, REVERT rollback, and tx-end clearing.
 Hypothesis: divergence in rollback mechanism (besu's UndoTable same-slot overwrite, ethrex's HashMap extend order, nethermind's `_intraTxCache` rebuild) or missed tx-end clear could leak transient state.
 No forking divergence found; five fuzzing vectors flagged (besu nested TSTORE, ethrex extend order, nethermind cache rebuild, cross-tx bleed, EIP-7702+TSTORE interaction).

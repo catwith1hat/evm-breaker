@@ -1,7 +1,7 @@
 ---
 item: 56
 title: SSTORE refund rollback across call-frame REVERT boundaries
-status: no-divergence
+status: no-divergence-pending-fuzzing
 date_audited: 2026-04-20
 clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
 ---
