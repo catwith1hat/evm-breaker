@@ -312,23 +312,12 @@ Hypothesis: width-dispatch differences or signed-operation edge cases (e.g. -2^2
 See [item36/README.md](item36/README.md).
 
 ### 37. Besu UInt256 full-width 256-bit stress tests
-**Status: No divergence found**
 
-Added two focused Besu tests to target the least-covered part of the new `UInt256` implementation:
-- `addModRandomFullWidth256Boundary`
-- `mulModRandomFullWidth256Boundary`
-
-Test strategy:
-- Force **full-width 256-bit moduli** (`u3 != 0`) so execution stays on the `UInt256` reducer path.
-- Randomize top-limb leading zeros from **0 to 63** to stress normalization shifts in `modReduceNormalised`.
-- Bias operands toward boundary values: `m-1`, `m`, `m+1`, `2^256-1`, `2^256-m`, one-hot values, and random 256-bit values.
-- Compare against Java `BigInteger`.
-
-Execution:
-- `./gradlew :evm:test --tests org.hyperledger.besu.evm.UInt256Test.addModRandomFullWidth256Boundary --tests org.hyperledger.besu.evm.UInt256Test.mulModRandomFullWidth256Boundary`
-- Result: **BUILD SUCCESSFUL**
-
-This substantially reduces confidence in the remaining generic "fresh Besu UInt256 bug" hypothesis. Any remaining arithmetic divergence is likely narrower than broad MULMOD/ADDMOD reducer breakage.
+**Status:** no-divergence — audited 2026-04-20.
+Besu's new UInt256 `modReduceNormalised` is the least-covered path: it requires a full-width 256-bit modulus (`u3 != 0`) with varying top-limb normalization shifts.
+Hypothesis: normalization shift errors in `modReduceNormalised` for 256-bit moduli could produce wrong ADDMOD/MULMOD results undetected by narrower tests.
+Randomized full-width 256-bit boundary stress test (`BUILD SUCCESSFUL`) — no divergence; substantially lowers likelihood of broad reducer breakage.
+See [item37/README.md](item37/README.md).
 
 ### 38. EIP-7702 delegation to precompile address
 **Status: No divergence found**
