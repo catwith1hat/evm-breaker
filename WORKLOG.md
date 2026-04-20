@@ -176,9 +176,12 @@ Mathematically `e(O, Q) = 1` in Gt; all 106 go-ethereum pairing vectors pass bot
 See [item19/README.md](item19/README.md).
 
 ### 20. BN254 precompile review
-**Status: No divergence found**
 
-ethrex validates coordinates < ALT_BN128_PRIME before `Fq::from_be_bytes_mod_order`, so no silent reduction. ecMul scalar uses `FrArk::from_be_bytes_mod_order` (reduces mod r) but BN254 G1 has cofactor 1, so all on-curve points have order r — reduction is mathematically correct. G2 coordinate ordering in pairing matches EIP-197 (x_im, x_re, y_im, y_re → QuadExtField::new(re, im)).
+**Status:** no-divergence — audited 2026-04-20.
+ethrex uses `Fq::from_be_bytes_mod_order` for BN254 field elements — the question is whether it silently reduces values ≥ prime instead of rejecting them, as other clients do.
+Hypothesis: silent mod-reduction on ecMul/ecPairing inputs could accept inputs other clients reject, producing a fork on out-of-range coordinates.
+ethrex explicitly validates coordinates < ALT_BN128_PRIME before the call; scalar reduction is mathematically safe due to BN254 G1 cofactor 1; G2 ordering matches EIP-197.
+See [item20/README.md](item20/README.md).
 
 ### 21. KZG point evaluation precompile (0x0a)
 **Status: No divergence found**
@@ -1311,7 +1314,7 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#20 BN254 precompile review** — confirmed gnark-crypto path (see [item6/README.md](item6/README.md)); `IsInSubGroup()` applied in both ecMul and ecPairing.
+(all items migrated to per-item READMEs)
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
