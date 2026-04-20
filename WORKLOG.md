@@ -25,11 +25,17 @@ Prague (BLS12-381 precompiles 0x0b–0x11 are active).
 ### 1. BLS12-381 G1Add / G2Add (ethrex manual implementation)
 
 **Status:** no-divergence — audited 2026-04-20.
+ethrex hand-rolls G1Add/G2Add using lambdaworks field arithmetic; all other clients delegate to gnark-crypto or blst.
+Hypothesis: a bug in the manual affine-addition formula (e.g. wrong Fp2 coordinate order or missing infinity check) would produce a different output point.
+All 112 go-ethereum G1Add and G2Add test vectors pass through lambdaworks — no divergence.
 See [item1/README.md](item1/README.md).
 
 ### 2. BLS12-381 MAP_FP2_TO_G2 with zero input (ethrex hardcoded constant)
 
 **Status:** no-divergence — audited 2026-04-20.
+ethrex short-circuits MAP_FP2_TO_G2 on zero input by returning a hardcoded constant instead of calling the library.
+Hypothesis: the hardcoded point could differ from the true blst/gnark output if copied from the wrong source or with swapped coordinates.
+Verified the constant against blst `blst_map_to_g2(zero)` — exact match, no divergence.
 See [item2/README.md](item2/README.md).
 
 ### 3. ModExp gas calculation — exponent=0 / BitLen underflow (Nethermind)
