@@ -95,13 +95,12 @@ Algebraic proof: -4-4i is not a cube in Fp2, so no on-curve G2 point has y=0; th
 See [item9/README.md](item9/README.md).
 
 ### 10. EIP-7702 set-code transaction handling
-**Status: No divergence found**
 
-Compared go-ethereum and ethrex implementations in detail:
-- Intrinsic gas: both charge `len(authList) * 25000` (PER_AUTH_BASE_COST).
-- Authorization processing: both validate chain_id, nonce overflow, ecrecover, empty/delegated code check, nonce match, then set code and increment nonce.
-- Refund for existing accounts: go-ethereum uses `Exist()` (true if account in trie), ethrex uses `!is_empty()` (true if nonce>0 or balance>0 or code). Both give same result for practical cases (non-existent = no refund, existing = refund).
-- 63/64ths gas rule: both subtract total call costs (including cold access + delegation target cold) before applying the rule. Order of operations matches.
+**Status:** no-divergence — audited 2026-04-20.
+EIP-7702 auth-list processing has many ordered steps (intrinsic gas, chainID check, ecrecover, `Exist()` vs `!is_empty()` refund, nonce bump) that could diverge between independent implementations.
+Hypothesis: a difference in the `Exist()`/`!is_empty()` refund predicate or nonce-overflow guard could cause one client to grant a refund or skip an auth entry that another processes.
+go-ethereum and ethrex produce identical outcomes on all checked branches; erigon also confirmed matching geth semantics.
+See [item10/README.md](item10/README.md).
 
 ### 11. EIP-7623 floor data gas
 **Status: No divergence found**
@@ -1338,7 +1337,7 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#10 EIP-7702 set-code tx** — `execution/types/authorization.go`: `RecoverSigner` guards `ath.Nonce == math.MaxUint64`; `RecoverSignerFromRLP` rejects `yParity > 1` and uses `TransactionSignatureIsValid(sig[64], &r, &s, false)` (allowPreEip2s=false, so s > N/2 rejected). `execution/protocol/txn_executor.go::verifyAuthorities` (lines ~720-817) validates chainID (0 = wildcard), recovers signer, checks empty-or-delegated code, nonce match, refunds `PerEmptyAccountCost - PerAuthBaseCost` on `Exist()`, SetCode (or reset), SetNonce(+1). Matches geth semantics.
+(all items migrated to per-item READMEs)
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
