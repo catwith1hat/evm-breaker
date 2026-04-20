@@ -87,14 +87,12 @@ All clients use strict equality checks; no leniency found.
 See [item8/README.md](item8/README.md).
 
 ### 9. BLS12-381 G2ADD division-by-zero (ethrex affine y=0)
-**Status: No divergence — mathematically impossible**
 
-ethrex uses manual affine arithmetic for G2ADD and divides by `2*y` during point doubling. If a valid on-curve point had y=Fp2(0,0), ethrex would hit `DivisionByZero` while other clients (using projective coordinates) would correctly return the identity point.
-
-However, y=0 requires x³ = -b' = -(4+4i) in Fp2. Algebraic analysis:
-- If x = a(1-i) with a³=2 in Fp, then x³ = 2(-2-2i) = -4-4i. But 2^((p-1)/3) ≠ 1 mod p, so 2 is NOT a cube in Fp.
-- More generally, (-4-4i)^((p²-1)/3) ≠ 1 in Fp2 (computed numerically), so **-4-4i is not a cube in Fp2 at all**.
-- Therefore no y=0 points exist on E': y² = x³ + (4+4i). The division-by-zero cannot be triggered.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex's manual affine G2ADD divides by `2*y` during doubling; all other clients use projective coordinates and never divide by y.
+Hypothesis: a valid on-curve G2 point with y=Fp2(0,0) would trigger DivisionByZero in ethrex while others return the identity — a divergent output.
+Algebraic proof: -4-4i is not a cube in Fp2, so no on-curve G2 point has y=0; the division-by-zero is mathematically unreachable.
+See [item9/README.md](item9/README.md).
 
 ### 10. EIP-7702 set-code transaction handling
 **Status: No divergence found**
@@ -1340,7 +1338,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#9 BLS12-381 G2ADD y=0 trap** — gnark-crypto uses projective coordinates internally, never divides by y. Mathematically unreachable anyway (-4-4i is not a cube in Fp2).
 - **#10 EIP-7702 set-code tx** — `execution/types/authorization.go`: `RecoverSigner` guards `ath.Nonce == math.MaxUint64`; `RecoverSignerFromRLP` rejects `yParity > 1` and uses `TransactionSignatureIsValid(sig[64], &r, &s, false)` (allowPreEip2s=false, so s > N/2 rejected). `execution/protocol/txn_executor.go::verifyAuthorities` (lines ~720-817) validates chainID (0 = wildcard), recovers signer, checks empty-or-delegated code, nonce match, refunds `PerEmptyAccountCost - PerAuthBaseCost` on `Exist()`, SetCode (or reset), SetNonce(+1). Matches geth semantics.
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
