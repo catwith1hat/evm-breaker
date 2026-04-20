@@ -1,0 +1,13 @@
+[package]
+name = "verify_fork"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+blst = "0.3"
+bls12_381 = { git = "https://github.com/lambdaclass/bls12_381", branch = "expose-fp-struct", features = [
+  "groups", "bits", "pairings", "alloc", "experimental",
+] }
+hex = "0.4"
+revm-bytecode = "9.0.0"
+revm-primitives = "22.1.0"
