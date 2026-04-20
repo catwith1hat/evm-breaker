@@ -336,29 +336,12 @@ Code review shows all five clients appear aligned; reth has strongest explicit t
 See [item39/README.md](item39/README.md).
 
 ### 40. Besu explicit test: prefunded address + same-tx create+selfdestruct
-**Status: No divergence found in Besu**
 
-Turned the narrowed EIP-6780 hypothesis into two concrete Besu tests in `EVMExecutorTest`:
-- prefunded future contract address, initcode immediately `SELFDESTRUCT`s to an **external beneficiary**
-- prefunded future contract address, initcode immediately `SELFDESTRUCT`s to **itself**
-
-Test setup:
-- start from a `SimpleWorld`
-- pre-create the future contract address with a nonzero balance and zero nonce/code/storage
-- execute a top-level `CONTRACT_CREATION` frame at that address under **Prague**
-- commit end-of-tx world state and inspect the resulting account set
-
-Observed behavior:
-- **external beneficiary case**: Besu deletes the created contract account and transfers the prefunded balance to the beneficiary
-- **self-beneficiary case**: Besu deletes the created contract account and burns the prefunded balance (no balance remains at the address, deployer balance unchanged)
-
-Execution:
-- `./gradlew :evm:test --tests org.hyperledger.besu.evm.fluent.EVMExecutorTest.sameTxSelfDestructDeletesPrefundedContractAndTransfersBalance --tests org.hyperledger.besu.evm.fluent.EVMExecutorTest.sameTxSelfDestructToSelfBurnsPrefundedBalanceAndDeletesContract`
-- Result: **BUILD SUCCESSFUL**
-
-Conclusion:
-- Besu matches the expected post-Cancun semantics for this edge case.
-- This weakens the prefunded-address `SELFDESTRUCT` lead substantially. The area is still worth keeping in mind for cross-client confirmation, but it is no longer the strongest active hypothesis.
+**Status:** no-divergence — audited 2026-04-20.
+Following the narrowed EIP-6780 hypothesis from [item39/README.md](item39/README.md), Besu was tested with explicit unit tests for the prefunded-address CREATE+SELFDESTRUCT case (external beneficiary and self-beneficiary variants).
+Hypothesis: Besu might fail to delete the contract account or mishandle the prefunded balance in one of the two variants, diverging from go-ethereum's behavior.
+Both Besu tests pass (`BUILD SUCCESSFUL`): account deleted, balance correctly transferred or burned in each case.
+See [item40/README.md](item40/README.md).
 
 ### 41. Besu structured 256-bit ADDMOD/MULMOD matrix
 **Status: No divergence found**
