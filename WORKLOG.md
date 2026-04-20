@@ -200,13 +200,12 @@ All backends agree on every edge case; gas calculation matches EIP-2565 spec acr
 See [item22/README.md](item22/README.md).
 
 ### 23. EIP-7702 gas accounting review
-**Status: No divergence found (Prague)**
 
-Reviewed ethrex's EIP-7702 + CALL interaction (`system.rs`, `utils.rs`):
-- `eip7702_get_code` correctly charges cold/warm access for delegation target
-- `calculate_cost_and_gas_limit_call` correctly applies 63/64 rule after subtracting all costs including delegation access
-- EIP-7702 refund accumulation fixed (commit 6fa776f4e7, #6037)
-- Recent EIP-8037 state gas ordering fixes (#6389, #6447) are Amsterdam-only, not applicable to Prague
+**Status:** no-divergence — audited 2026-04-20.
+EIP-7702 introduces delegation-target cold/warm access charges and refund accumulation that interact with the 63/64 gas rule in CALL — ordering matters and differs across clients.
+Hypothesis: incorrect ordering (e.g. applying 63/64 before subtracting delegation access cost, or double-counting refunds) could produce divergent gas consumption.
+ethrex correctly sequences all costs before 63/64 and refund accumulation is patched (commit 6fa776f4e7); no divergence found at Prague.
+See [item23/README.md](item23/README.md).
 
 ### 24. Recent security fixes review
 **Status: Not applicable to Prague**
@@ -1313,7 +1312,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#23 EIP-7702 + CALL gas accounting** — `txn_executor.go::verifyAuthorities` runs pre-execution; per-call delegation resolution handled by EVM's `ResolveCode` in `evm.go`. No refund double-counting observed.
 - **#24 Recent security fixes** — ethrex-specific (EIP-8141 frames); not applicable to erigon.
 - **#25-27 EF state tests** — erigon `./build/bin/evm statetest` was used to verify #45b (BLOBBASEFEE) and #52 (empty-account) fixtures; both reproduced expected roots.
 - **#28 Nethermind EIP-7702 authorization** — nethermind-specific; for erigon the `verifyAuthorities` refund logic uses `state.Exist(authority)` to decide between crediting `PerEmptyAccountCost - PerAuthBaseCost` (existing) vs zero (fresh), matching geth.
