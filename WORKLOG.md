@@ -47,13 +47,12 @@ Source inspection confirms `Math.Max(1, -1) = 1` — correct output matching spe
 See [item3/README.md](item3/README.md).
 
 ### 4. ECRecover v-validation
-**Status: No divergence found**
 
-All clients correctly validate v ∈ {27, 28} (or recId ∈ {0, 1}):
-- go-ethereum: `allZero(input[32:63]) || !crypto.ValidateSignatureValues(v, r, s, false)`
-- besu: `SECPSignature.create()` throws on invalid recId, caught → empty return
-- nethermind: explicit `v == 27 || v == 28` check
-- ethrex: secp256k1 `RecoveryId::try_from()` validation
+**Status:** no-divergence — audited 2026-04-20.
+Each client uses a different mechanism to validate the v parameter: geth uses bit-level byte checks, besu throws on bad recId, nethermind does explicit equality, ethrex uses a typed enum.
+Hypothesis: a client accepting v outside {27, 28} would recover a garbage address, silently diverging from clients that return empty bytes.
+All four approaches converge on rejecting v ∉ {27, 28} and returning empty; no divergence.
+See [item4/README.md](item4/README.md).
 
 ### 5. P256VERIFY (EIP-7212 / RIP-7212)
 **Status: Not applicable**
@@ -1331,7 +1330,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#4 ECRECOVER v-validation** — `contracts.go:325-354`. `bitutil.TestBytes(input[32:63])` rejects any high-byte in v; `TransactionSignatureIsValid(v, r, s, true)` validates `v ∈ {0,1}` (after `-27` offset) and r,s ∈ (0, N). Identical behavior to geth.
 - **#5 P256VERIFY** — `contracts.go:190-208` (`PrecompiledContractsPrague`) contains **no `p256Verify` entry**. P256VERIFY lives only in `PrecompiledContractsNapoli`/`Bhilai`/`Osaka` (addresses 0x01,0x00). Not a Prague-fork divergence vector.
 - **#6 BN254** — `common/crypto/bn254/gnark_bn254.go` `UnmarshalCurvePointG1` uses gnark `SetBytesCanonical` (rejects ≥ p) + `IsInSubGroup()`. `UnmarshalCurvePointG2` unpacks EIP-197 order (X.A1 | X.A0 | Y.A1 | Y.A0). Pairing via gnark-crypto. No silent modular reduction.
 - **#7 EIP-7883 / EIP-7823** — `contracts.go:487-491,586-597` are gated by `c.osaka`. Prague uses `&bigModExp{eip2565: true}` (line 195), so the Osaka-only upper bounds (`base/exp/mod ≤ 1024`) and the 16× adjExpFactor do **not** apply at Prague.
@@ -1366,7 +1364,7 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
 
 - **#31–#34, #37, #41, #46–#47** — Besu-specific `UInt256` audits; not applicable to erigon (which uses the battle-tested `holiman/uint256` library).
-- **#33 ECRECOVER edge cases** — erigon's predicates match geth (see #4). Same empty-return behavior for invalid r/s/v.
+- **#33 ECRECOVER edge cases** — erigon's predicates match geth (see [item4/README.md](item4/README.md)). Same empty-return behavior for invalid r/s/v.
 - **#35 OpDiffer paper** — older erigon versions were flagged; the current v3 is not covered by the paper, and the codebase is substantially different. No listed bug reproduced in source audit.
 - **#36 Arithmetic edges (MULMOD/ADDMOD/SDIV/SMOD/EXP)** — `instructions.go` opcode handlers use `uint256.Int.MulMod`, `AddMod`, `SDiv`, `SMod`, `Exp` from holiman/uint256 with explicit overflow handling. Same library that revm uses via alloy — no novel arithmetic code.
 - **#38 EIP-7702 delegation to precompile** — `execution/vm/evm.go:279-286`: `p, isPrecompile := evm.precompile(addr)` runs **before** any `ResolveCode(addr)` delegation follow. So delegating an EOA to `0x01..0x11` resolves to empty code (precompiles have no state bytecode) and does **not** invoke the native precompile. Matches geth/besu/reth/nethermind/ethrex behavior. Confirmed: no fork.
