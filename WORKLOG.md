@@ -560,21 +560,12 @@ Test plan:
 The hypothesis "one client decodes-then-executes empty-list type-4 tx as a type-2 tx" is falsified on all 5 clients.
 
 ### 46. Besu MULMOD 512-bit intermediate
-**Status: Closed — low yield. Besu's `UInt256.mulMod` matches `BigInteger.multiply(a,b).mod(m)` on every targeted edge case.**
 
-#### Harness (`item46/TestMulMod.java`)
-Compiled `besu/evm/src/main/java/org/hyperledger/besu/evm/UInt256.java` standalone (self-contained, java-stdlib only). Wrote a differential tester covering the worklog's six unexplored sub-paths plus random fuzz — 4,331 `mulMod` + `addMod` checks, **zero failures**:
-- `max*max mod (2^255+1)` + 16 perturbations (quotient estimate = 2^64-1 on first iteration)
-- 64-value sweep around dense max values with 192-bit modulus (addBack depth-2 probe)
-- 31 tests with `m = 2^255+k` (normalization shift 0)
-- 16 asymmetric-width tests (64-bit × 256-bit, 320-bit product)
-- 31 tests with `m = 2^256 - k` (Newton-Raphson reciprocal worst-case)
-- `m = 1` fast-path (64 seeds for mul + add)
-- 2,000 random-fuzz 256-bit triples for each of mulMod and addMod
-- 62 ADDMOD tests with 257-bit dividend + narrow (64/128-bit) modulus
-- 15 both-operands-max ADDMOD tests (`a + b = 2^257 - 2`)
-
-Conclusion: Besu's hand-rolled Knuth `modReduceNormalised` + `mulSubOverflow` + `addBack` behave correctly on the edge cases that would most likely hide a bug. The #10078 `addBack` regression was apparently a one-off; today's implementation is robust. No action.
+**Status:** no-divergence — audited 2026-04-20.
+Besu hand-rolls 512-bit intermediate arithmetic for `MULMOD` (Knuth `modReduceNormalised` + `mulSubOverflow` + `addBack`); other clients use library `BigInteger`/`uint256`.
+Hypothesis: a latent bug in the `addBack` correction step (similar to the #10078 regression) could produce wrong `MULMOD` results on specific 256-bit edge cases.
+Standalone differential tester (`item46/TestMulMod.java`) ran 4,331 cases across six targeted sub-paths plus random fuzz — zero failures.
+See [item46/README.md](item46/README.md).
 
 ### 47. Besu ADDMOD overflow edge
 **Status: Closed — low yield. Covered by `item46/TestMulMod.java` (addMod cases (6) above).**
