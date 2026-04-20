@@ -23,15 +23,9 @@ Prague (BLS12-381 precompiles 0x0b–0x11 are active).
 ## Areas Investigated
 
 ### 1. BLS12-381 G1Add / G2Add (ethrex manual implementation)
-**Status: No divergence found**
 
-ethrex manually implements G1Add (0x0b) and G2Add (0x0d) using lambdaworks field arithmetic instead of a library. All other clients use gnark-crypto or blst.
-
-- Ran all 112 go-ethereum G1Add test vectors through lambdaworks: **all pass**.
-- Ran all 112 go-ethereum G2Add test vectors through lambdaworks: **all pass**.
-- Fp2 representation ordering verified: lambdaworks uses `[c0, c1]` matching EVM encoding.
-- Point-at-infinity, doubling, negation cases all handled correctly.
-- Affine addition formula is standard and correct.
+**Status:** no-divergence — audited 2026-04-20.
+See [item1/README.md](item1/README.md).
 
 ### 2. BLS12-381 MAP_FP2_TO_G2 with zero input (ethrex hardcoded constant)
 **Status: No divergence found**
@@ -1331,7 +1325,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#1 G1Add / G2Add** — `execution/vm/contracts.go:906-933,1009-1037`. Uses gnark-crypto `bls12381.G1Affine.Add` / `G2Affine.Add` (projective internally). Exact input length enforced (`len(input) != 256` / `!= 512`). Field decoding via `decodeBLS12381FieldElement` (`contracts.go:1223-1237`): checks top 16 bytes = 0, then `fp.BigEndian.Element` rejects values ≥ p. Same library path as go-ethereum/besu. No manual affine arithmetic, so ethrex-style y=0 division-by-zero is unreachable.
 - **#2 MAP_FP2_TO_G2 with zero input** — `contracts.go:1300-1327`. Uses `bls12381.MapToG2(E2{A0: c0, A1: c1})` directly — no hardcoded constant. Library output matches blst/gnark reference.
 - **#3 ModExp exp=0 (EIP-2565)** — `contracts.go:480-565`. With `expLen=0 → expHeadExplicitBytes=[]`, `expBitWidth=0`, then `expHeadBits = max(0,1) - 1 = 0`, `adjExpLen = max(8*0 + 0, 1) = 1`. Correctly yields iteration_count=1, matching spec.
 - **#4 ECRECOVER v-validation** — `contracts.go:325-354`. `bitutil.TestBytes(input[32:63])` rejects any high-byte in v; `TransactionSignatureIsValid(v, r, s, true)` validates `v ∈ {0,1}` (after `-27` offset) and r,s ∈ (0, N). Identical behavior to geth.
