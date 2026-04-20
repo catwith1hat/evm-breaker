@@ -145,9 +145,11 @@ See [item15/README.md](item15/README.md).
 ---
 
 ### 16. BLS12-381 scalar reduction in MSM (Scalar::from_raw mod r)
-**Status: No divergence**
-
-Investigated whether `Scalar::from_raw` (Montgomery reduction mod r) produces different results from blst's 256-bit double-and-add. Since BLS12-381 G1 has order r, `scalar * P = (scalar mod r) * P` for all on-curve points. Both paths produce identical results mathematically. No divergence possible.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex uses `Scalar::from_raw` (Montgomery reduction mod r) for MSM scalar encoding while blst uses standard 256-bit double-and-add.
+Different scalar reduction methods could produce different scalar values for inputs ≥ r, causing divergent MSM output.
+BLS12-381 G1 has order r so `s*P = (s mod r)*P` for all on-curve points — both paths are mathematically identical.
+See [item16/README.md](item16/README.md).
 
 ### 17. BLS12-381 refactored code — full go-ethereum test vector suite
 **Status: No divergence found — all 892 tests pass**
@@ -1322,7 +1324,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #11–#20 (EIP-7623 floor, BLS MSM, scalar/subgroup, EVM audit)
 
-- **#16 Scalar reduction in MSM** — `contracts.go:983,1087`: `scalars[i].SetBytes(...)` on gnark `fr.Element`. Mathematically equivalent across clients (`s*P = (s mod r)*P` on order-r groups).
 - **#17 Full BLS test vector suite** — erigon uses the same gnark-crypto library as go-ethereum; the 892-vector cross-check that passed for geth/ethrex also applies here transitively.
 - **#18 EVM opcode audit** — items covered elsewhere (SELFDESTRUCT #39-40, MCOPY via instructions.go, SSTORE constants in `params/protocol_params.go` matching EIP-2929/3529).
 - **#19 BLS12-381 pairing identity** — `contracts.go` pairing path uses gnark's `bls12381.PairingCheck`; gnark handles identity points natively.
