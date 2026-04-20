@@ -55,9 +55,12 @@ All four approaches converge on rejecting v ∉ {27, 28} and returning empty; no
 See [item4/README.md](item4/README.md).
 
 ### 5. P256VERIFY (EIP-7212 / RIP-7212)
-**Status: Not applicable**
 
-P256VERIFY (0x100) is L2-only in ethrex and absent from go-ethereum/reth Prague precompile sets. Not a divergence vector for L1.
+**Status:** no-divergence — audited 2026-04-20.
+ethrex exposes P256VERIFY at 0x100 for L2 use; all L1 clients (go-ethereum, reth, erigon) omit it from their Prague precompile maps entirely.
+Hypothesis: if one L1 client silently treated 0x100 as an identity/no-op while another returned empty, any call to that address would fork.
+P256VERIFY is absent from all L1 Prague precompile sets surveyed — address 0x100 is not a divergence vector at L1.
+See [item5/README.md](item5/README.md).
 
 ### 6. BN254 ecAdd/ecMul/ecPairing
 **Status: Partially investigated**
@@ -1330,7 +1333,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#5 P256VERIFY** — `contracts.go:190-208` (`PrecompiledContractsPrague`) contains **no `p256Verify` entry**. P256VERIFY lives only in `PrecompiledContractsNapoli`/`Bhilai`/`Osaka` (addresses 0x01,0x00). Not a Prague-fork divergence vector.
 - **#6 BN254** — `common/crypto/bn254/gnark_bn254.go` `UnmarshalCurvePointG1` uses gnark `SetBytesCanonical` (rejects ≥ p) + `IsInSubGroup()`. `UnmarshalCurvePointG2` unpacks EIP-197 order (X.A1 | X.A0 | Y.A1 | Y.A0). Pairing via gnark-crypto. No silent modular reduction.
 - **#7 EIP-7883 / EIP-7823** — `contracts.go:487-491,586-597` are gated by `c.osaka`. Prague uses `&bigModExp{eip2565: true}` (line 195), so the Osaka-only upper bounds (`base/exp/mod ≤ 1024`) and the 16× adjExpFactor do **not** apply at Prague.
 - **#8 Precompile input lengths** — exact-equality checks across all BLS12-381 precompiles (`contracts.go:910,1013,1271,1304`) and P256 (`contracts.go:1365`). No `>=`/`<=` leniency.
