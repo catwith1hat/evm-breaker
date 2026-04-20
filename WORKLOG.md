@@ -248,9 +248,12 @@ All refund values, nonce handling, and EXTCODESIZE delegation behavior match go-
 See [item28/README.md](item28/README.md).
 
 ### 29. Nethermind CALL 63/64 gas rule
-**Status: No divergence found**
 
-Nethermind `EvmInstructions.Call.cs:210`: `gasLimit = UInt256.Min((UInt256)(gasAvailable - gasAvailable / 64), gasLimit)`. Matches go-ethereum.
+**Status:** no-divergence — audited 2026-04-20.
+Nethermind implements the 63/64 gas forwarding rule in C# independently from go-ethereum's Go implementation — integer arithmetic details could differ (e.g. truncation order, UInt256 vs uint64).
+Hypothesis: a subtle difference in when `gasAvailable / 64` is computed relative to gas deductions could forward more or less gas than go-ethereum, diverging on deep call chains.
+Nethermind's formula `UInt256.Min(gasAvailable - gasAvailable/64, gasLimit)` is identical in semantics to go-ethereum.
+See [item29/README.md](item29/README.md).
 
 ### 30. revm-precompile v32.1.0 fixes
 **Status: Already applied in CTF version**
@@ -1315,7 +1318,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#29 CALL 63/64ths rule** — handled in `statelessGasCall` inside `execution/vm/gas_table.go`; standard `availableGas - availableGas/64`.
 - **#30 revm-precompile v32.1.0 fixes** — reth-specific; not applicable.
 
 ### Items #31–#40 (Besu arithmetic, arithmetic edges, EIP-7702 delegation, SELFDESTRUCT)
