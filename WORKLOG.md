@@ -400,24 +400,12 @@ Empirically verified: geth/ethrex/nethermind/erigon return `0x3bbda7948f00dc18b8
 See [item45b/README.md](item45b/README.md).
 
 ### 45c. Chain-ID mismatch and type-4 tx validation ordering
-**Status: Closed — no fork. Admit/reject decision is identical across all 5 clients for every sub-case. Only error-type string differs (logged as D6 below).**
 
-#### Source-level audit (see `item45c/src/main.rs`)
-- **Empty `authorization_list`** — universally rejected:
-  - geth: `core/state_transition.go:392` → `ErrEmptyAuthList`.
-  - besu: `SetCodeTransactionDecoder` enforces ≥1 entry at decode; validator also checks.
-  - reth/revm: `crates/transaction-pool/src/validate/eth.rs:545` (`authorization_list().is_none_or(|l| l.is_empty())`) + `revm InvalidTransaction::EmptyAuthorizationList`.
-  - ethrex: `crates/vm/levm/src/hooks/default_hook.rs:555` → `TxValidationError::Type4TxAuthorizationListIsEmpty`.
-  - nethermind: `TxValidator.IsWellFormed` fails (test `IsWellFormed_EmptyAuthorizationList_ReturnsFalse`).
-  - Empirical: `item45c/empty_authlist_type4.json` run through geth `evm statetest` — pass (expected exception `TR_EmptyAuthorizationList`).
-- **Type-4 tx with `to = None` (CREATE)** — universally rejected at the decoder layer:
-  - geth `SetCodeTx.To` is value-typed `common.Address` (not `*common.Address`); RLP decode into a fixed 20-byte slot fails on empty bytes (`tx_setcode.go:57`).
-  - ethrex `EIP7702Transaction.to: Address` (H160); same structural constraint. Belt-and-suspenders `validate_type_4_tx` has an `is_create` guard at `default_hook.rs:549`.
-  - reth/revm alloy `TxEip7702.to: Address` (non-Optional `TxKind`). RLP-level rejection before validator runs.
-  - besu/nethermind decoders require a 20-byte `to` field.
-- **Outer `tx.chain_id` mismatch** — standard 1559-family validation, pre-dates 7702, identical across clients. Not 7702-specific.
-
-The hypothesis "one client decodes-then-executes empty-list type-4 tx as a type-2 tx" is falsified on all 5 clients.
+**Status:** no-divergence — audited 2026-04-20.
+Empty `authorization_list`, `to = None`, and chain-ID mismatch are three type-4 tx rejection paths; each client uses a different code layer (decoder vs validator vs pool) to enforce them.
+Hypothesis: a client that decodes-then-executes an empty-list type-4 tx as a type-2 tx would admit it while others reject, diverging on the post-state.
+All 5 clients reject identically; only error-type strings differ (see D6).
+See [item45c/README.md](item45c/README.md).
 
 ### 46. Besu MULMOD 512-bit intermediate
 
@@ -823,7 +811,7 @@ revm's `fake_exponential` operates on raw `u128`; reth release profile has `over
 - Type-3 tx admission with `max_fee_per_blob_gas` between wrapped and true values: reth admits, others reject.
 - Secondary asymmetry in how each client handles U256 overflow around `excess_blob_gas ≈ 9e8`: nethermind saturates to MaxValue, ethrex errors, besu/geth continue in BigInt, reth continues in wrapped u128. Potentially a 3- or 4-way split near the u256 boundary.
 
-### D6. EIP-7702 type-4 validation error-type divergence (from #45c)
+### D6. EIP-7702 type-4 validation error-type divergence (from [item45c/README.md](item45c/README.md))
 All 5 clients reject empty `authorization_list`, `to = None`, and outer chain-ID mismatch — but with different error identifiers: geth `ErrEmptyAuthList` vs reth `EmptyAuthorizationList` vs ethrex `Type4TxAuthorizationListIsEmpty` vs besu (decoder-level RLPException) vs nethermind `IsWellFormed`-false. Non-forking (post-state identical: no state change). Noted for completeness alongside D1 (analogous error-type divergence for EIP-7623).
 
 ### D7. ethrex skips EIP-161 removal for pre-existing empty accounts (from #52) — **CONFIRMED FORKING**
@@ -864,7 +852,7 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #41–#50 (BLAKE2f, EIP-7702 auth tuples, 0xef01 bytecode, admission, blob fee, SELFDESTRUCT)
 
-- **#45c Type-4 validation (chain-ID/empty-list)** — erigon's type-4 RLP decoder in `execution/types/set_code_tx.go` enforces non-empty auth list and fixed 20-byte `to`. Matches all other clients.
+(all items migrated to per-item READMEs)
 
 ### Items #51–#54 (EXP gas, empty account, access list, precompile OOG)
 
