@@ -519,52 +519,6 @@ See [item58/README.md](item58/README.md).
 
 ---
 
-## Divergences Observed (non-forking)
-
-Logged here for future revisit if the CTF harness turns out to be more sensitive than post-state root comparison, or as cheap seed material for fuzzing.
-
-### D1. EIP-7623 intrinsic/floor admission error-type divergence (from [item45a/README.md](item45a/README.md))
-- geth → `ErrIntrinsicGas` vs `ErrFloorDataGas` (distinct)
-- reth/revm → `CallGasCostMoreThanGasLimit` vs `GasFloorMoreThanGasLimit` (distinct)
-- ethrex → `IntrinsicGasTooLow` vs `IntrinsicGasBelowFloorGasCost` (distinct)
-- besu → `INTRINSIC_GAS_EXCEEDS_GAS_LIMIT` (collapsed)
-- nethermind → `IntrinsicGasTooLow` (collapsed)
-
-All 5 correctly reject `gas_limit < max(intrinsic, floor)`. Divergence is strictly in the reported error type/string. Revisit if harness inspects tx `exception` field.
-
-### D2. EIP-7623 admission ordering on double-straddle (from [item45a/README.md](item45a/README.md))
-When `intrinsic > gas_limit` AND `floor > gas_limit`, geth/reth/ethrex surface the intrinsic-family error first; besu/nethermind surface a single combined error. Only relevant if one client has an arithmetic bug in one of the two calculators but not the other.
-
-### D3. ethrex Amsterdam-only `TX_MAX_GAS_LIMIT` check (from [item45a/README.md](item45a/README.md))
-ethrex's `validate_min_gas_limit` also enforces an Amsterdam-only `TX_MAX_GAS_LIMIT` cap. Not active on Prague, but a forward-looking divergence risk.
-
-### D4. reth/revm malformed `0xef01*` bytecode rejection (from [item44/README.md](item44/README.md)/[item45/README.md](item45/README.md))
-reth/revm's `Bytecode::new_raw_checked` rejects any non-valid-delegation `0xef01*`-prefixed code at genesis/state load; other 4 clients accept the state and only reject delegation when the tx tries to use it. Admission shape: reth fails to even load the state; others load then reject the tx. This is a genesis-load divergence — requires the test vector to seed such bytecode.
-
-### D5. reth/revm `fake_exponential` u128 silent overflow (from [item45b/README.md](item45b/README.md)) — **CONFIRMED FORKING**
-revm's `fake_exponential` operates on raw `u128`; reth release profile has `overflow-checks = false`. Other 4 clients use BigInteger / UInt256-with-checks. Divergence begins at `excess_blob_gas = 284,284,039`. Empirically verified: geth stores `0x03bbda7948f00dc18b8f7c` (truth) and ethrex LEVM stores the same; revm returns `0x1d8c0441779f6484bb28a` (u128-wrapped). besu (BigInteger) and nethermind (UInt256 with explicit overflow guards) can only produce the truth value at this input. See [item45b/README.md](item45b/README.md) empirical table.
-- Type-3 tx admission with `max_fee_per_blob_gas` between wrapped and true values: reth admits, others reject.
-- Secondary asymmetry in how each client handles U256 overflow around `excess_blob_gas ≈ 9e8`: nethermind saturates to MaxValue, ethrex errors, besu/geth continue in BigInt, reth continues in wrapped u128. Potentially a 3- or 4-way split near the u256 boundary.
-
-### D6. EIP-7702 type-4 validation error-type divergence (from [item45c/README.md](item45c/README.md))
-All 5 clients reject empty `authorization_list`, `to = None`, and outer chain-ID mismatch — but with different error identifiers: geth `ErrEmptyAuthList` vs reth `EmptyAuthorizationList` vs ethrex `Type4TxAuthorizationListIsEmpty` vs besu (decoder-level RLPException) vs nethermind `IsWellFormed`-false. Non-forking (post-state identical: no state change). Noted for completeness alongside D1 (analogous error-type divergence for EIP-7623).
-
-### D7. ethrex skips EIP-161 removal for pre-existing empty accounts (from [item52/README.md](item52/README.md)) — **CONFIRMED FORKING**
-ethrex's post-execution account-update pass at `crates/vm/levm/src/db/gen_db.rs:386-387` uses `let removed = new_state_account.is_empty() && !was_empty`. The `!was_empty` guard means any account that was **already empty in the pre-state** and is merely touched during the tx (e.g. by a value=0 transfer) is never marked for removal. The other 5 clients (geth `Finalise`, besu `clearAccountsThatAreEmpty`, revm `touch()`/`state_clear_aware_is_empty()`, nethermind `StateProvider.Commit`, erigon) gate removal only on "touched AND currently empty", without reference to initial state.
-
-Empirical split (test vector `item52/empty_account_touch.json`):
-- geth/erigon/nethermind root: `0x8c9eb0b457d44b7746245dd619f16c11719f9ab463319f9690e03b431af47b21` (empty account removed)
-- ethrex LEVM root: `0xc357e0ffec0c4533d3e38de5dc04dc914d3be32ed53546389247941cdb0e2c04` (empty account persists)
-
-Erigon verified 2026-04-20 via `erigon/build/bin/evm statetest`: both fixtures produce roots identical to geth.
-Nethermind verified 2026-04-20 via `nethtest.dll`: both fixtures PASS with roots identical to geth — **5 vs 1 split**, ethrex is the sole outlier.
-
-Same-tx divergence vector: any state that contains an empty account will produce different post-roots between ethrex and the other 5 on value=0 touch. Mainnet never has empty accounts in state (pruned at Spurious Dragon), so no production impact — but custom chains, testnets, or fuzz fixtures will fork ethrex against everyone else.
-
-Three reachable code sites in ethrex all share the pattern (`gen_db.rs:386-387`, `gen_db.rs:488-489`, `backends/levm/mod.rs:685-689`). The bug is in state-diff emission, not execution — any touch path (tx target, inner CALL, SELFDESTRUCT beneficiary, withdrawal) that leaves the account empty at end-of-tx triggers it. Verified via both `item52/empty_account_touch.json` (tx-target) and `item52/empty_account_touch_via_call.json` (inner CALL from contract).
-
----
-
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
 Re-ran the complete items #1–#54 audit against the updated erigon tree at commit `c17602c77175ad4c2ac0143761f74d86448be03d` by reading the current source (not by diffing against prior revisions). All prior erigon findings are reconfirmed; no regressions found.
