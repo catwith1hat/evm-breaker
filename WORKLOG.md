@@ -456,59 +456,12 @@ All 5 use equivalent zero-safe paths; empirically verified via `exp_gas_zero_exp
 See [item51/README.md](item51/README.md).
 
 ### 52. Empty account handling (EIP-161) — **CONFIRMED FORK (ethrex)**
-**Status: Forking divergence found**
 
-EIP-161 defines an "empty" account as `balance == 0 && nonce == 0 && codeHash == keccak(empty)`. Post-Spurious Dragon, touching an empty account must delete it at end-of-tx.
-
-Test fixture: `item52/empty_account_touch.json`. Pre-state seeds a fully empty account at `0x1111111111111111111111111111111111111111` (balance=0, nonce=0, code=empty). Tx: simple value=0 transfer from EOA to `0x1111...`.
-
-Per EIP-161, the empty account must be deleted at end-of-tx.
-
-Cross-client source audit of the "touched empty account is removed" path:
-
-| Client | Code path | Behavior |
-|---|---|---|
-| geth | `statedb.go:741` `deleteEmptyObjects && obj.empty()` | ✓ removes touched + empty account regardless of initial state |
-| besu | `WorldUpdater.java:150–153` `getTouchedAccounts().filter(Account::isEmpty).deleteAccount` | ✓ removes touched + empty account |
-| reth/revm | `revm-context journal/inner.rs` `touch()` + `state_clear_aware_is_empty()` | ✓ removes touched + empty account |
-| nethermind | `StateProvider.cs:544` `change.Account.IsEmpty && !isGenesis → SetState(..., null)`; empirical: root `0x8c9eb0b4…af47b21` (tx-target) and `0x0722ed2e…3d813f` (inner-CALL) both match geth exactly | ✓ removes empty account — same root as geth on both fixtures |
-| erigon | `evm statetest` empirical: root `0x8c9eb0b4…af47b21` (tx-target) and `0x0722ed2e…3d813f` (inner-CALL) both match geth exactly | ✓ removes empty account — same root as geth on both fixtures |
-| **ethrex** | `crates/vm/levm/src/db/gen_db.rs:386-387` `let removed = new_state_account.is_empty() && !was_empty` | **✗ DOES NOT remove pre-existing empty accounts** |
-
-**Bug mechanism**: ethrex's `!was_empty` guard means if the pre-state already has an empty account (`was_empty=true`), touching it will NEVER mark `removed=true`. The comment at `gen_db.rs:384-385` explains the intent: "ethrex is a post-Merge client, empty accounts have already been pruned from the trie on Mainnet by the Merge (see EIP-161), so we won't have any empty accounts in the trie." The devs *assumed* the input state never contains empty accounts — a fixture that seeds one breaks this invariant, and the corresponding EIP-161 pass becomes a no-op.
-
-**Empirical verification (2026-04-20)**:
-- geth via `evm statetest --dump`: post-root `0x8c9eb0b457d44b7746245dd619f16c11719f9ab463319f9690e03b431af47b21`, 2 accounts in dump (coinbase + sender). The 0x1111... account is deleted.
-- ethrex via LEVM `all` test runner (with a debug-print patch that was reverted): post-root `0xc357e0ffec0c4533d3e38de5dc04dc914d3be32ed53546389247941cdb0e2c04`. `levm_account_updates` contained ONLY the coinbase and sender — no AccountUpdate for 0x1111... so the pre-state entry persisted in the trie.
-- nethermind via `nethtest.dll`: `emptyAccountTouch_d0g0v0_` PASS, root `0x8c9eb0b457d44b7746245dd619f16c11719f9ab463319f9690e03b431af47b21`; `emptyAccountTouchViaCall_d0g0v0_` PASS, root `0x0722ed2e4b0d0524f990e97b93e142ec6a775ca91a31ea8f9d639cee363d813f` — both match geth exactly.
-- Roots differ → forking divergence between ethrex and the other 5.
-
-**Real-world trigger path**: mainnet Prague state has no empty accounts (pruned at Spurious Dragon / Merge), so this bug never fires in current production. It would surface in:
-1. A custom chain that starts post-Merge but has EIP-161-compliant empty-account quirks in genesis;
-2. A fresh devnet / testnet where genesis includes balance-zero pre-funded placeholders (e.g., a deployment tool seeds accounts, later cancels, leaves empty);
-3. Any state-test fixture (which is exactly what the CTF harness would use).
-
-Logged as divergence D7. Fixture committed to `item52/empty_account_touch.json`.
-
-**Extended audit (2026-04-20)**:
-
-*Three code sites in ethrex share the same broken pattern* (all compute `removed = is_empty_now && !was_empty_before`):
-- `crates/vm/levm/src/db/gen_db.rs:386-387` — `get_state_transitions` (block-level LEVM path)
-- `crates/vm/levm/src/db/gen_db.rs:488-489` — `get_state_transitions_tx` (per-tx LEVM path)
-- `crates/vm/backends/levm/mod.rs:685-689` — BAL-replay path (`post_empty && !pre_empty`)
-
-All three sites would need to be fixed — a single-site patch would still leave the bug reachable through either of the other two paths.
-
-*Second fixture `item52/empty_account_touch_via_call.json`* confirms the bug generalizes beyond the tx-target case. A contract at `0xc0de` with bytecode `6000600060006000600073<addr>612710f15000` (inner `CALL` to `0x1111...` with value=0, gas=10000) fires the same divergence:
-- geth post-root: `0x0722ed2e4b0d0524f990e97b93e142ec6a775ca91a31ea8f9d639cee363d813f` (3 accounts — `0xc0de` contract, coinbase, sender; 0x1111 removed).
-- ethrex LEVM: test fails (root mismatch), empty account persists.
-
-The bug is in the state-diff *emission* phase, independent of how the account gets touched during execution (tx target, inner CALL, inner STATICCALL-then-write, SELFDESTRUCT beneficiary when self-inherits into empty target, withdrawals, etc.). Any path that calls `load_account` + `mark_modified` on a pre-existing empty account will be affected.
-
-*Cases that do NOT trigger the bug* (confirmed by reading `gen_db.rs:326-347`, `389`):
-- Empty account + CALL with value > 0 → `balance` changes → `acc_info_updated=true` → AccountUpdate emitted with `removed=false` (account is no longer empty, correctly stays in trie).
-- Non-existent account touched → `initial_accounts_state` synthesizes an empty "zero" account; `was_empty=true`; same `continue` path — but since the account was not in the trie to begin with, the absence of emission is *correct* here (no spurious account added). Bug surfaces only when the initial trie actually contains the empty account.
-- Touching a non-empty account that becomes empty (balance drained to 0) → `was_empty=false`, `is_empty_now=true` → `removed=true` (correct).
+**Status:** confirmed-forking — audited 2026-04-20.
+ethrex's `gen_db.rs` uses `removed = is_empty_now && !was_empty` — the `!was_empty` guard prevents removal of pre-existing empty accounts; all 5 other clients remove any touched+empty account regardless of initial state.
+Hypothesis: a state test that pre-seeds an empty account and touches it (value=0 transfer or inner CALL) produces different post-state roots between ethrex and the other 5.
+Empirically confirmed (5-vs-1 split): geth/besu/reth/nethermind/erigon delete the account; ethrex leaves it (root `0xc357e0ff...` vs `0x8c9eb0b4...`).
+See [item52/README.md](item52/README.md).
 
 ### 53. Access list gas (EIP-2929/EIP-2930)
 **Status: Closed (2026-04-20) — no consensus fork found on standard inputs. Several non-forking prewarm-scope and error-type candidates recorded for followup.**
@@ -587,7 +540,7 @@ All six clients converge on the consensus-level invariant *"any precompile failu
    - (c) Osaka MODEXP 1024-byte cap: `revm-precompile/src/modexp.rs:174-234` `run_inner` performs Berlin min-gas check (line 185), then EIP-7823 size check at lines 208-214 **before** EIP-7883 gas computation, then gas-cost check at lines 231-234. Ordering matches ethrex (size-before-gas); diverges from besu ordering but converges on post-state since both paths consume full frame gas. geth tree still lacks Osaka EIP-7823/EIP-7883 (noted under candidate 1). No consensus fork for Prague mainnet; Osaka ordering divergence remains under candidate 1.
 4. **besu `isRefundGas=true` dead path** — The `PrecompileContractResult` record admits an `isRefundGas` flag that `executePrecompile` checks at line 195-197 and will refund `gasRequirement` if set. No constructor in-tree ever sets it to true. If a future EIP introduces "parse-validation with gas refund on fail" semantics (hypothetical), besu could diverge. Not a current concern.
 5. **nethermind `_parityTouchBugAccount` special case** — `VirtualMachine.cs:892-898` marks a specific address for deletion on zero-value touch from a precompile OOG context, handling an old Parity bug. Pre-Byzantium only; not in scope for Prague. Forward-looking note only.
-6. **nethermind account-create-then-OOG ordering** — `AddToBalanceAndCreateIfNotExists(ExecutingAccount, transferValue, spec)` at `VirtualMachine.cs:882` runs BEFORE the gas-sufficiency check at line 900. On OOG rollback via snapshot, the created account should be reverted — but if snapshot ordering diverges from geth/erigon (which charge gas first then enter frame), an empty-account artifact could remain. Worth cross-check with the #52 EIP-161 empty-account audit once revisited.
+6. **nethermind account-create-then-OOG ordering** — `AddToBalanceAndCreateIfNotExists(ExecutingAccount, transferValue, spec)` at `VirtualMachine.cs:882` runs BEFORE the gas-sufficiency check at line 900. On OOG rollback via snapshot, the created account should be reverted — but if snapshot ordering diverges from geth/erigon (which charge gas first then enter frame), an empty-account artifact could remain. Worth cross-check with the [item52/README.md](item52/README.md) EIP-161 empty-account audit once revisited.
 
 Net result: consensus post-state converges across all six clients on both OOG and Run-error paths. Candidate (3) is now closed via external revm fetch. Remaining followup candidates (1, 2, 4, 5, 6) are ordering/overflow concerns not reachable under Prague mainnet semantics.
 
@@ -795,7 +748,7 @@ revm's `fake_exponential` operates on raw `u128`; reth release profile has `over
 ### D6. EIP-7702 type-4 validation error-type divergence (from [item45c/README.md](item45c/README.md))
 All 5 clients reject empty `authorization_list`, `to = None`, and outer chain-ID mismatch — but with different error identifiers: geth `ErrEmptyAuthList` vs reth `EmptyAuthorizationList` vs ethrex `Type4TxAuthorizationListIsEmpty` vs besu (decoder-level RLPException) vs nethermind `IsWellFormed`-false. Non-forking (post-state identical: no state change). Noted for completeness alongside D1 (analogous error-type divergence for EIP-7623).
 
-### D7. ethrex skips EIP-161 removal for pre-existing empty accounts (from #52) — **CONFIRMED FORKING**
+### D7. ethrex skips EIP-161 removal for pre-existing empty accounts (from [item52/README.md](item52/README.md)) — **CONFIRMED FORKING**
 ethrex's post-execution account-update pass at `crates/vm/levm/src/db/gen_db.rs:386-387` uses `let removed = new_state_account.is_empty() && !was_empty`. The `!was_empty` guard means any account that was **already empty in the pre-state** and is merely touched during the tx (e.g. by a value=0 transfer) is never marked for removal. The other 5 clients (geth `Finalise`, besu `clearAccountsThatAreEmpty`, revm `touch()`/`state_clear_aware_is_empty()`, nethermind `StateProvider.Commit`, erigon) gate removal only on "touched AND currently empty", without reference to initial state.
 
 Empirical split (test vector `item52/empty_account_touch.json`):
@@ -837,7 +790,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #51–#54 (EXP gas, empty account, access list, precompile OOG)
 
-- **#52 Empty account removal (EIP-161)** — confirmed via `erigon/build/bin/evm statetest` on both `item52/empty_account_touch.json` and `item52/empty_account_touch_via_call.json`: post-roots `0x8c9eb0b4…af47b21` and `0x0722ed2e…3d813f`, matching geth and nethermind. Erigon removes the touched empty account at end-of-tx. Part of the 5-way majority against ethrex (D7).
 - **#53 Access list gas (EIP-2929/2930)** — `execution/protocol/mdgas/intrinsic_gas.go` iterates access list and charges `AccessListAddressCost = 2400` per address + `AccessListStorageKeyCost = 1900` per slot without dedup (spec: per-entry, not per-unique). Matches all 5 other clients.
 - **#54 Precompile OOG** — `contracts.go:302-316` `RunPrecompiledContract`: if `suppliedGas < gasCost` returns `(nil, 0, ErrOutOfGas)`, and the EVM.Call unwinder zeroes remaining gas for non-revert errors. Full gas burn on any precompile failure, matching all clients.
 
