@@ -448,31 +448,12 @@ rounds=0 sub-lead ruled out (EF test vector 4 enforces conformance); gas overflo
 See [item50/README.md](item50/README.md).
 
 ### 51. EXP opcode gas calculation
-**Status: Closed — no fork. All 5 clients compute `byte_length(0) = 0` → EXP gas = 10 for zero exponent; leading-zero handling converges via `bitLen/8` (or the `log2floor/8+1` equivalent for non-zero).**
 
-#### Source-level audit — zero-exponent edge
-- **go-ethereum** `core/vm/gas_table.go:361`: `expByteLen = (stack.BitLen() + 7) / 8`. `big.Int.BitLen()` returns 0 for zero → expByteLen=0 → gas=10.
-- **besu** `evm/.../operation/ExpOperation.java:57`: `numBytes = (power.bitLength() + 7) / 8`. Tuweni `Bytes.bitLength()` returns 0 for all-zero → numBytes=0 → gas = `50 * 0 + 10 = 10`.
-- **reth/revm** `revm-interpreter/src/gas/calc.rs:91-93`: explicit `if power.is_zero() { Some(EXP) }` → gas=10 directly, no byte_length computed for zero case.
-- **ethrex** `crates/vm/levm/src/gas_cost.rs:250-263`: `exponent.bits()` (primitive_types `U256::bits()` returns 0 for zero) `+ 7 / 8 = 0`. Gas = `EXP_STATIC + 50*0 = 10`.
-- **nethermind** `Nethermind.Evm/Instructions/EvmInstructions.Math2Param.cs:289-294`: `CountLeadingZeros() >> 3 == 32` for zero exponent — short-circuits to `PushOne` without charging the byte-multiplied cost; only the fixed 10-gas `GasCostOf.Exp` (line 279) applies.
-
-#### Empirical verification — state test `item51/exp_gas_zero_exponent.json`
-Contract `0x...c0de` with bytecode `6000 600b 0a 5f 55 00` (PUSH1 0, PUSH1 11, EXP, PUSH0, SSTORE, STOP). Simple tx calls it.
-
-geth result: gas used = 43,118 = 21,000 (intrinsic) + 3+3+10+2+22,100+0 (PUSH1, PUSH1, EXP=10 ✓, PUSH0, SSTORE, STOP). Post-state root `0x06d79f85…b7eb3`, storage[0] = 1 (= 11^0).
-
-The `EXP=10` charge is directly observable in the gas accounting: any client charging 60 for the zero-exponent case would fail the post-state root match because the coinbase fee balance (= gasUsed × priority_fee) would be 150 units larger.
-
-Source audits show all 5 clients cannot reach the `byte_length=1` branch for zero input; therefore the state root will match. Not pursued further.
-
-#### Non-zero edge equivalence
-Each client uses one of the equivalent formulas:
-- `(bitLen + 7) / 8` (geth, besu, ethrex)
-- `log2floor(power) / 8 + 1` (revm) — equivalent for non-zero
-- `32 - (CountLeadingZeros / 8)` (nethermind) — also equivalent
-
-For any given `power != 0`, all three produce the same byte count. No fork.
+**Status:** no-divergence — audited 2026-04-20.
+Each client computes EXP gas via a different formula (`bitLen/8`, `log2floor/8+1`, `32-LeadingZeros/8`), any of which could diverge for zero exponent if it reaches the byte-length=1 branch instead of 0.
+Hypothesis: a client that treats exponent=0 as having 1 byte would charge 60 gas instead of 10, producing a different coinbase balance and state root.
+All 5 use equivalent zero-safe paths; empirically verified via `exp_gas_zero_exponent.json` on geth (gas=10 ✓).
+See [item51/README.md](item51/README.md).
 
 ### 52. Empty account handling (EIP-161) — **CONFIRMED FORK (ethrex)**
 **Status: Forking divergence found**
@@ -856,7 +837,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #51–#54 (EXP gas, empty account, access list, precompile OOG)
 
-- **#51 EXP zero-exponent gas** — `gas_table.go:411-422` (frontier) and `:424-435` (EIP-160 / current): `expByteLen = BitLenToByteLen(exponent.BitLen())`. For zero, `BitLen()=0 → byteLen=0 → gas = params.ExpGas + 0 = 10`. Matches the other 5 clients.
 - **#52 Empty account removal (EIP-161)** — confirmed via `erigon/build/bin/evm statetest` on both `item52/empty_account_touch.json` and `item52/empty_account_touch_via_call.json`: post-roots `0x8c9eb0b4…af47b21` and `0x0722ed2e…3d813f`, matching geth and nethermind. Erigon removes the touched empty account at end-of-tx. Part of the 5-way majority against ethrex (D7).
 - **#53 Access list gas (EIP-2929/2930)** — `execution/protocol/mdgas/intrinsic_gas.go` iterates access list and charges `AccessListAddressCost = 2400` per address + `AccessListStorageKeyCost = 1900` per slot without dedup (spec: per-entry, not per-unique). Matches all 5 other clients.
 - **#54 Precompile OOG** — `contracts.go:302-316` `RunPrecompiledContract`: if `suppliedGas < gasCost` returns `(nil, 0, ErrOutOfGas)`, and the EVM.Call unwinder zeroes remaining gas for non-revert errors. Full gas burn on any precompile failure, matching all clients.
