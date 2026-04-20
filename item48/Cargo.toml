@@ -1,0 +1,9 @@
+[package]
+name = "item48"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alloy-primitives = "1"
+alloy-rlp = { version = "0.3", features = ["derive"] }
+hex = "0.4"
