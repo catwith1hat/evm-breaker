@@ -71,9 +71,12 @@ ethrex validates coordinates < p and has explicit subgroup checks — no silent 
 See [item6/README.md](item6/README.md).
 
 ### 7. EIP-7883 / EIP-7823 (Osaka ModExp changes)
-**Status: Not applicable**
 
-These EIPs are Osaka-only (not yet live). Prague fork does not enable them.
+**Status:** no-divergence — audited 2026-04-20.
+EIP-7883/7823 introduce a 1024-byte size cap and a 16× adjExpFactor for ModExp, but these changes are Osaka-only and gated out at Prague.
+Hypothesis: a client that accidentally enabled Osaka ModExp changes at Prague would compute wildly different gas costs, blocking or mis-pricing legitimate calls.
+All clients gate these changes behind an Osaka fork flag; Prague executes unaffected EIP-2565 ModExp.
+See [item7/README.md](item7/README.md).
 
 ### 8. Precompile input length handling
 **Status: No divergence found**
@@ -1334,7 +1337,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#7 EIP-7883 / EIP-7823** — `contracts.go:487-491,586-597` are gated by `c.osaka`. Prague uses `&bigModExp{eip2565: true}` (line 195), so the Osaka-only upper bounds (`base/exp/mod ≤ 1024`) and the 16× adjExpFactor do **not** apply at Prague.
 - **#8 Precompile input lengths** — exact-equality checks across all BLS12-381 precompiles (`contracts.go:910,1013,1271,1304`) and P256 (`contracts.go:1365`). No `>=`/`<=` leniency.
 - **#9 BLS12-381 G2ADD y=0 trap** — gnark-crypto uses projective coordinates internally, never divides by y. Mathematically unreachable anyway (-4-4i is not a cube in Fp2).
 - **#10 EIP-7702 set-code tx** — `execution/types/authorization.go`: `RecoverSigner` guards `ath.Nonce == math.MaxUint64`; `RecoverSignerFromRLP` rejects `yParity > 1` and uses `TransactionSignatureIsValid(sig[64], &r, &s, false)` (allowPreEip2s=false, so s > N/2 rejected). `execution/protocol/txn_executor.go::verifyAuthorities` (lines ~720-817) validates chainID (0 = wildcard), recovers signer, checks empty-or-delegated code, nonce match, refunds `PerEmptyAccountCost - PerAuthBaseCost` on `Exist()`, SetCode (or reset), SetNonce(+1). Matches geth semantics.
