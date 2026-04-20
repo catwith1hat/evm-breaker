@@ -240,13 +240,12 @@ The skipped test variant (`zero_nonce`) does not exist in current EF fixtures (o
 See [item27/README.md](item27/README.md).
 
 ### 28. Nethermind EIP-7702 authorization processing
-**Status: No divergence found**
 
-Nethermind's `TransactionProcessor.cs:328-339` matches go-ethereum's `state_transition.go:590-615`:
-- Both use account existence check for refund (`AccountExists` / `Exist`)
-- Both set nonce correctly (Nethermind: `IncrementNonce` for existing, `CreateAccount(0, 1)` for new)
-- Refund value: `CallNewAccountGas - TxAuthTupleGas = 25000 - 12500 = 12500`
-- Nethermind EXTCODESIZE does NOT follow delegation (`followDelegation: false`), consistent with spec
+**Status:** no-divergence — audited 2026-04-20.
+Nethermind's EIP-7702 authorization refund and nonce logic is implemented independently from go-ethereum — different code paths for the same spec requirements.
+Hypothesis: Nethermind could use a different account-existence check or refund constant, or incorrectly follow delegation in EXTCODESIZE, diverging from go-ethereum.
+All refund values, nonce handling, and EXTCODESIZE delegation behavior match go-ethereum and the spec exactly.
+See [item28/README.md](item28/README.md).
 
 ### 29. Nethermind CALL 63/64 gas rule
 **Status: No divergence found**
@@ -1316,7 +1315,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
-- **#28 Nethermind EIP-7702 authorization** — nethermind-specific; for erigon the `verifyAuthorities` refund logic uses `state.Exist(authority)` to decide between crediting `PerEmptyAccountCost - PerAuthBaseCost` (existing) vs zero (fresh), matching geth.
 - **#29 CALL 63/64ths rule** — handled in `statelessGasCall` inside `execution/vm/gas_table.go`; standard `availableGas - availableGas/64`.
 - **#30 revm-precompile v32.1.0 fixes** — reth-specific; not applicable.
 
