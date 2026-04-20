@@ -63,11 +63,12 @@ P256VERIFY is absent from all L1 Prague precompile sets surveyed — address 0x1
 See [item5/README.md](item5/README.md).
 
 ### 6. BN254 ecAdd/ecMul/ecPairing
-**Status: Partially investigated**
 
-- ethrex uses `ark_bn254::Fq::from_be_bytes_mod_order()` but validates coordinates < p first via `validate_bn254_g1_coords()`, so no silent reduction occurs.
-- Subgroup checks in ecPairing are present in both go-ethereum and ethrex.
-- No divergence identified yet.
+**Status:** open — audited 2026-04-20.
+ethrex uses `ark_bn254` (Rust) while go-ethereum/erigon use gnark-crypto (Go); different libraries could behave differently on adversarial inputs such as points not on the curve.
+Hypothesis: silent modular reduction or missing subgroup checks in one library could yield a different ecPairing result for carefully crafted inputs.
+ethrex validates coordinates < p and has explicit subgroup checks — no silent reduction found; partial review, not exhaustively fuzzed.
+See [item6/README.md](item6/README.md).
 
 ### 7. EIP-7883 / EIP-7823 (Osaka ModExp changes)
 **Status: Not applicable**
@@ -1333,7 +1334,6 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 
 ### Items #1–#10 (precompile correctness, EIP-7702 baseline)
 
-- **#6 BN254** — `common/crypto/bn254/gnark_bn254.go` `UnmarshalCurvePointG1` uses gnark `SetBytesCanonical` (rejects ≥ p) + `IsInSubGroup()`. `UnmarshalCurvePointG2` unpacks EIP-197 order (X.A1 | X.A0 | Y.A1 | Y.A0). Pairing via gnark-crypto. No silent modular reduction.
 - **#7 EIP-7883 / EIP-7823** — `contracts.go:487-491,586-597` are gated by `c.osaka`. Prague uses `&bigModExp{eip2565: true}` (line 195), so the Osaka-only upper bounds (`base/exp/mod ≤ 1024`) and the 16× adjExpFactor do **not** apply at Prague.
 - **#8 Precompile input lengths** — exact-equality checks across all BLS12-381 precompiles (`contracts.go:910,1013,1271,1304`) and P256 (`contracts.go:1365`). No `>=`/`<=` leniency.
 - **#9 BLS12-381 G2ADD y=0 trap** — gnark-crypto uses projective coordinates internally, never divides by y. Mathematically unreachable anyway (-4-4i is not a cube in Fp2).
@@ -1350,7 +1350,7 @@ Re-ran the complete items #1–#54 audit against the updated erigon tree at comm
 - **#17 Full BLS test vector suite** — erigon uses the same gnark-crypto library as go-ethereum; the 892-vector cross-check that passed for geth/ethrex also applies here transitively.
 - **#18 EVM opcode audit** — items covered elsewhere (SELFDESTRUCT #39-40, MCOPY via instructions.go, SSTORE constants in `params/protocol_params.go` matching EIP-2929/3529).
 - **#19 BLS12-381 pairing identity** — `contracts.go` pairing path uses gnark's `bls12381.PairingCheck`; gnark handles identity points natively.
-- **#20 BN254 precompile review** — confirmed gnark-crypto path (see #6); `IsInSubGroup()` applied in both ecMul and ecPairing.
+- **#20 BN254 precompile review** — confirmed gnark-crypto path (see [item6/README.md](item6/README.md)); `IsInSubGroup()` applied in both ecMul and ecPairing.
 
 ### Items #21–#30 (KZG, ModExp, EIP-7702 gas, EF state tests, reviews)
 
