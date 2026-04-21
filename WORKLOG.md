@@ -633,6 +633,15 @@ Finding: all six clients agree on semantics across all four opcodes. The bounds-
 Twenty-eight fuzzing vectors recorded (C1-C8 CALLDATACOPY paths including DELEGATECALL calldata forwarding and u256::MAX saturation; K1-K5 CODECOPY paths including CREATE init-code and EIP-7702 designator; R1-R10 RETURNDATACOPY including the zero-len-bounds-check subtlety and REVERT-populated buffer; M1-M7 MCOPY with forward/backward overlap and source-dominant expansion; G1-G4 gas-exact boundaries; P1-P4 priority probes). Priority vectors: **P1** (RETURNDATACOPY bounds-before-gas surface), **P2** (MCOPY overlap memmove correctness), **P3** (source-offset saturation on u256::MAX), **P4** (EIP-7702 delegation non-follow for CODECOPY).
 See [item72/README.md](item72/README.md).
 
+### 73. MLOAD / MSTORE / MSTORE8 at Prague
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+Eleven-surface audit of the three memory-primitive opcodes across six clients at Prague. All three share gas formula `3 + memory_expansion`; MLOAD/MSTORE access 32 bytes, MSTORE8 accesses 1 byte (the LSB of the 256-bit stack value). MSTORE8 expansion uses +1 byte but rounds up to 32-byte word boundaries.
+Hypothesis: The narrowest audited opcode family so far — three opcodes, no host interaction, no state. Primary divergence surfaces: (a) u256→u64 offset decoding (same five-way variety as BLOCKHASH #71), (b) MSTORE8 LSB extraction (five different byte-access idioms), (c) memory-expansion ceiling-word rounding must be +1-byte width for MSTORE8, +32-byte width for MLOAD/MSTORE.
+Finding: all six clients agree on semantics. Five MSTORE8 LSB-extraction encodings confirmed observationally equivalent: geth/erigon `byte(val.Uint64())`, besu `value.get(value.size()-1)` with size-guard, nethermind `PopByte()` via `Unsafe.Add(ref bytes, 31)`, revm/ethrex `value.byte(0)` (alloy LE convention). Memory-expansion ceiling-word table verified for MSTORE8 (offset 0→mem 32, offset 32→mem 64, offset 63→mem 64, offset 64→mem 96). Offset-overflow handling uniform (halt for u256 > u64::MAX via memory-expansion gas path).
+Twenty-five fuzzing vectors recorded (L1-L8 MLOAD including straddled-word and post-MSTORE reads; S1-S7 MSTORE aligned/unaligned/overflow; B1-B10 MSTORE8 LSB edge cases including 2^256-1 and PUSH2 stack values; P1-P5 priority probes). Priority vectors: **P1** (MSTORE8 LSB on value with distinct high/low bytes), **P2** (MSTORE8 on zero-padded Bytes — besu size-guard path), **P4** (MLOAD after MSTORE at non-overlapping offset).
+See [item73/README.md](item73/README.md).
+
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
 Re-ran the complete items #1–#54 audit against the updated erigon tree at commit `c17602c77175ad4c2ac0143761f74d86448be03d` by reading the current source (not by diffing against prior revisions). All prior erigon findings are reconfirmed; no regressions found.
