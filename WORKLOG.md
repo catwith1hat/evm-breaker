@@ -642,6 +642,15 @@ Finding: all six clients agree on semantics. Five MSTORE8 LSB-extraction encodin
 Twenty-five fuzzing vectors recorded (L1-L8 MLOAD including straddled-word and post-MSTORE reads; S1-S7 MSTORE aligned/unaligned/overflow; B1-B10 MSTORE8 LSB edge cases including 2^256-1 and PUSH2 stack values; P1-P5 priority probes). Priority vectors: **P1** (MSTORE8 LSB on value with distinct high/low bytes), **P2** (MSTORE8 on zero-padded Bytes — besu size-guard path), **P4** (MLOAD after MSTORE at non-overlapping offset).
 See [item73/README.md](item73/README.md).
 
+### 74. JUMP / JUMPI / JUMPDEST / PC / GAS at Prague
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+Eleven-surface audit of the control-flow primitive opcodes (0x56-0x5B band minus MSIZE) across six clients at Prague. All five opcodes share uniform gas costs (JUMP=8, JUMPI=10, PC=2, GAS=2, JUMPDEST=1). EOF control flow (JUMPF/RJUMP/RJUMPI) is Osaka+, out of scope. No Pectra EIP touches this opcode family.
+Hypothesis: three primary divergence surfaces — (a) u256→code-index decoding (five distinct idioms, same variety as BLOCKHASH #71), (b) jumpdest analysis algorithm (six different data structures: geth/erigon bitvec, besu/nethermind long[], revm BitVec<u8>, ethrex sorted Vec<u32> with binary search), (c) interpreter-loop PC convention (pre-increment vs post-fetch) affecting where "-1" arithmetic lives in the handler.
+Finding: all six clients agree on semantics. Five u256-decoding encodings verified observationally equivalent: geth/erigon `Uint64WithOverflow`, besu `trimLeadingZeros().toInt()` with try/catch, nethermind `> int.MaxValue` then cast, revm `as_usize_saturated!`, ethrex `try_into().unwrap_or(usize::MAX)`. ethrex has a gas-accounting fusion (charges JUMP+JUMPDEST together, skips past JUMPDEST byte); converges to the same 9-gas total and target+1 PC. PC opcode pushes the PC of the PC opcode byte itself in all six (two idioms: pre-increment pc, post-fetch pc-1). GAS opcode pushes remaining-after-2-gas-base in all six. Jumpdest analysis end-of-code padding handled differently (geth +4 byte bitvec pad, revm +1 STOP + push_overflow, nethermind SIMD with scalar tail, ethrex Vec<u32> with no pad needed) but produces same verdict.
+Twenty-five fuzzing vectors recorded (J1-J6 JUMP including u256::MAX target and 0x5B-inside-PUSH-immediate; I1-I6 JUMPI including condition=u256::MAX; D1-D3 JUMPDEST analysis traps; P1-P4 PC at various offsets; G1-G5 GAS including back-to-back and post-memory-expansion; X1-X5 priority probes). Priority vectors: **X1** (PUSH-immediate masking), **X2** (u256::MAX target exercising five decoding idioms), **X3** (end-of-code padding), **X4** (JUMPI overflow target with non-zero condition), **X5** (GAS + memory expansion interleaving).
+See [item74/README.md](item74/README.md).
+
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
 Re-ran the complete items #1–#54 audit against the updated erigon tree at commit `c17602c77175ad4c2ac0143761f74d86448be03d` by reading the current source (not by diffing against prior revisions). All prior erigon findings are reconfirmed; no regressions found.
