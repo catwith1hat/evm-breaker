@@ -24,7 +24,7 @@ Prague (BLS12-381 precompiles 0x0b–0x11 are active).
 
 ### 1. BLS12-381 G1Add / G2Add (ethrex manual implementation)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex hand-rolls G1Add/G2Add using lambdaworks field arithmetic; all other clients delegate to gnark-crypto or blst.
 Hypothesis: a bug in the manual affine-addition formula (e.g. wrong Fp2 coordinate order or missing infinity check) would produce a different output point.
 All 112 go-ethereum G1Add and G2Add test vectors pass through lambdaworks — no divergence.
@@ -32,7 +32,7 @@ See [item1/README.md](item1/README.md).
 
 ### 2. BLS12-381 MAP_FP2_TO_G2 with zero input (ethrex hardcoded constant)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex short-circuits MAP_FP2_TO_G2 on zero input by returning a hardcoded constant instead of calling the library.
 Hypothesis: the hardcoded point could differ from the true blst/gnark output if copied from the wrong source or with swapped coordinates.
 Verified the constant against blst `blst_map_to_g2(zero)` — exact match, no divergence.
@@ -40,7 +40,7 @@ See [item2/README.md](item2/README.md).
 
 ### 3. ModExp gas calculation — exponent=0 / BitLen underflow (Nethermind)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Nethermind's `UInt256.BitLen` returns a signed `int`, so `BitLen(0) - 1 = -1` before a `Math.Max` guard rescues it.
 Hypothesis: if the guard were absent or used unsigned comparison, `iterationCount` would underflow, producing a wildly wrong gas cost diverging from all other clients.
 Source inspection confirms `Math.Max(1, -1) = 1` — correct output matching spec's `max(0,1)=1`; no divergence.
@@ -48,7 +48,7 @@ See [item3/README.md](item3/README.md).
 
 ### 4. ECRecover v-validation
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Each client uses a different mechanism to validate the v parameter: geth uses bit-level byte checks, besu throws on bad recId, nethermind does explicit equality, ethrex uses a typed enum.
 Hypothesis: a client accepting v outside {27, 28} would recover a garbage address, silently diverging from clients that return empty bytes.
 All four approaches converge on rejecting v ∉ {27, 28} and returning empty; no divergence.
@@ -56,7 +56,7 @@ See [item4/README.md](item4/README.md).
 
 ### 5. P256VERIFY (EIP-7212 / RIP-7212)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex exposes P256VERIFY at 0x100 for L2 use; all L1 clients (go-ethereum, reth, erigon) omit it from their Prague precompile maps entirely.
 Hypothesis: if one L1 client silently treated 0x100 as an identity/no-op while another returned empty, any call to that address would fork.
 P256VERIFY is absent from all L1 Prague precompile sets surveyed — address 0x100 is not a divergence vector at L1.
@@ -64,15 +64,15 @@ See [item5/README.md](item5/README.md).
 
 ### 6. BN254 ecAdd/ecMul/ecPairing
 
-**Status:** open — audited 2026-04-20.
-ethrex uses `ark_bn254` (Rust) while go-ethereum/erigon use gnark-crypto (Go); different libraries could behave differently on adversarial inputs such as points not on the curve.
-Hypothesis: silent modular reduction or missing subgroup checks in one library could yield a different ecPairing result for carefully crafted inputs.
-ethrex validates coordinates < p and has explicit subgroup checks — no silent reduction found; partial review, not exhaustively fuzzed.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
+Six independent libraries implement alt_bn128: cloudflare/bn256 (geth), gnark-crypto (erigon + besu-native), ark_bn254 (revm-default + ethrex), substrate-bn (revm-optional), besu-Java altbn128, MCL (nethermind).
+Hypothesis: missing G2 subgroup check (the CVE-2024-25108 / CVE-2025-30147 class) or silent modular reduction of coords ≥ p would let a forged pairing input succeed on one client and fail on others.
+All six enforce G2 r-torsion (explicit in erigon/besu-Java/revm-arkworks/ethrex/nethermind; implicit in cloudflare's `twistPoint.IsOnCurve` via `Mul(Order)`) and reject coords ≥ p (explicit or library-canonical). Five follow-ups flagged: substrate-bn subgroup check uncertainty, besu Java-fallback `Fq.create` silent reduction, and cross-library Miller-loop differential fuzzing.
 See [item6/README.md](item6/README.md).
 
 ### 7. EIP-7883 / EIP-7823 (Osaka ModExp changes)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 EIP-7883/7823 introduce a 1024-byte size cap and a 16× adjExpFactor for ModExp, but these changes are Osaka-only and gated out at Prague.
 Hypothesis: a client that accidentally enabled Osaka ModExp changes at Prague would compute wildly different gas costs, blocking or mis-pricing legitimate calls.
 All clients gate these changes behind an Osaka fork flag; Prague executes unaffected EIP-2565 ModExp.
@@ -80,7 +80,7 @@ See [item7/README.md](item7/README.md).
 
 ### 8. Precompile input length handling
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 BLS12-381 precompiles require exact input lengths (e.g. G1Add=256 bytes); a client using `>=` instead of `==` would silently accept over-length inputs that others reject.
 Hypothesis: lenient length checking would let a padded input succeed on one client and fail with an error on another, producing a divergent receipt status.
 All clients use strict equality checks; no leniency found.
@@ -88,7 +88,7 @@ See [item8/README.md](item8/README.md).
 
 ### 9. BLS12-381 G2ADD division-by-zero (ethrex affine y=0)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex's manual affine G2ADD divides by `2*y` during doubling; all other clients use projective coordinates and never divide by y.
 Hypothesis: a valid on-curve G2 point with y=Fp2(0,0) would trigger DivisionByZero in ethrex while others return the identity — a divergent output.
 Algebraic proof: -4-4i is not a cube in Fp2, so no on-curve G2 point has y=0; the division-by-zero is mathematically unreachable.
@@ -96,7 +96,7 @@ See [item9/README.md](item9/README.md).
 
 ### 10. EIP-7702 set-code transaction handling
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 EIP-7702 auth-list processing has many ordered steps (intrinsic gas, chainID check, ecrecover, `Exist()` vs `!is_empty()` refund, nonce bump) that could diverge between independent implementations.
 Hypothesis: a difference in the `Exist()`/`!is_empty()` refund predicate or nonce-overflow guard could cause one client to grant a refund or skip an auth entry that another processes.
 go-ethereum and ethrex produce identical outcomes on all checked branches; erigon also confirmed matching geth semantics.
@@ -104,7 +104,7 @@ See [item10/README.md](item10/README.md).
 
 ### 11. EIP-7623 floor data gas
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 EIP-7623 requires both the token-cost formula (`tokens * 10`) and post-execution floor enforcement (`max(floor, used - refund)`) — each client derives these independently from the spec.
 Hypothesis: a wrong token constant, off-by-one in the formula, or floor applied pre- rather than post-refund would produce different effective gas and a divergent post-state.
 Constants and post-execution floor enforcement match between go-ethereum and ethrex; erigon's equivalent also confirmed correct.
@@ -112,7 +112,7 @@ See [item11/README.md](item11/README.md).
 
 ### 12. BLS12-381 MSM discount tables
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 G1MSM and G2MSM gas uses a 128-entry discount table from EIP-2537; a client with a transcription error in the table would charge wrong gas for any multi-scalar-multiplication call.
 Hypothesis: any off-by-one in the table length or wrong values at specific entries would produce different gas costs, causing one client to OOG where others succeed.
 All clients share the identical 128-entry EIP-2537 table with `min(k,128)` clamping; no divergence.
@@ -120,7 +120,7 @@ See [item12/README.md](item12/README.md).
 
 ### 13. BLS12-381 G2 coordinate ordering (Fp2)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Each BLS library serialises Fp2 elements differently: bls12_381/blst output `c1||c0` while gnark-crypto uses `A0=real`, requiring per-client swaps to match the EVM `c0||c1` wire format.
 Hypothesis: a missing or inverted swap in any client's encode/decode path would silently produce a different G2 point, causing wrong outputs on any G2ADD/G2MSM/pairing call.
 All clients apply the correct swap (or no swap where the library already matches); encoding and decoding verified against the EIP-2537 wire format.
@@ -128,7 +128,7 @@ See [item13/README.md](item13/README.md).
 
 ### 14. Nethermind G1Add infinity shortcut
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Nethermind has an early-return shortcut in G1Add that returns the other operand verbatim when one input is the infinity point, bypassing the library call.
 Hypothesis: if this shortcut skipped a validation step (e.g. canonical-form check) that other clients enforce via their library path, it would accept inputs others reject.
 The shortcut fires only after `TryDecodeRaw` validation; field elements are already canonical at that point — no validation is bypassed.
@@ -136,14 +136,14 @@ See [item14/README.md](item14/README.md).
 
 ### 15. BLS12-381 `parse_coordinate` missing modulus validation (ethrex) — INFINITY FLAG BUG
 
-**Status:** no-divergence — fixed in ethrex commit 28f3e58677; audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — fixed in ethrex commit 28f3e58677; audited 2026-04-20.
 ethrex passed raw field bytes to `bls12_381::G1Affine::from_uncompressed`, which interprets bit 6 of byte[0] as an "infinity" flag; a coordinate with byte[0]=0x40 (value > p) silently returned the identity instead of erroring.
 Hypothesis: an input with x-coordinate 0x40...0 would cause ethrex to return 128 zero bytes (success) while all other clients rejected it, producing a 1-vs-5 fork on G1MSM/G2MSM/PAIRING.
 Bug confirmed via `verify_fork/` harness; fixed by replacing `from_uncompressed` with `Fp::from_bytes` (strict < p check) in ethrex commit 28f3e58677.
 See [item15/README.md](item15/README.md).
 
 ### 16. BLS12-381 scalar reduction in MSM (Scalar::from_raw mod r)
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex uses `Scalar::from_raw` (Montgomery reduction mod r) for MSM scalar encoding while blst uses standard 256-bit double-and-add.
 Different scalar reduction methods could produce different scalar values for inputs ≥ r, causing divergent MSM output.
 BLS12-381 G1 has order r so `s*P = (s mod r)*P` for all on-curve points — both paths are mathematically identical.
@@ -151,7 +151,7 @@ See [item16/README.md](item16/README.md).
 
 ### 17. BLS12-381 refactored code — full go-ethereum test vector suite
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex rewrote its BLS12-381 precompile internals at commit `28f3e58677`, replacing `from_uncompressed` (flag-bit path) with explicit `Fp::from_bytes` + `is_on_curve()` checks.
 Hypothesis: the refactored ethrex code path might silently regress on edge-case inputs compared to go-ethereum's reference vectors.
 Ran all 892 go-ethereum BLS12-381 test vectors through the refactored ethrex code path — all pass across all 7 precompile types.
@@ -159,7 +159,7 @@ See [item17/README.md](item17/README.md).
 
 ### 18. EVM opcode audit (ethrex)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex's implementations of MCOPY, TSTORE/TLOAD, CREATE/CREATE2, SELFDESTRUCT, memory expansion, and SSTORE gas/refund were audited against the EIP specs and go-ethereum behavior.
 Hypothesis: subtle implementation differences (e.g. off-by-one in memory expansion word count, wrong SSTORE constants, incorrect DELEGATECALL address for TSTORE) could cause silent divergence.
 All opcodes checked via code review — constants, semantics, and edge cases match spec; no divergence found.
@@ -167,7 +167,7 @@ See [item18/README.md](item18/README.md).
 
 ### 19. BLS12-381 pairing identity handling
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex includes identity points in `multi_miller_loop` directly while reth (blst) short-circuits and skips them — two structurally different code paths for the same pairing operation.
 Hypothesis: the skip vs. include difference could produce divergent pairing output if `e(O, Q) ≠ 1` in any client's library implementation.
 Mathematically `e(O, Q) = 1` in Gt; all 106 go-ethereum pairing vectors pass both paths — no divergence.
@@ -175,7 +175,7 @@ See [item19/README.md](item19/README.md).
 
 ### 20. BN254 precompile review
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex uses `Fq::from_be_bytes_mod_order` for BN254 field elements — the question is whether it silently reduces values ≥ prime instead of rejecting them, as other clients do.
 Hypothesis: silent mod-reduction on ecMul/ecPairing inputs could accept inputs other clients reject, producing a fork on out-of-range coordinates.
 ethrex explicitly validates coordinates < ALT_BN128_PRIME before the call; scalar reduction is mathematically safe due to BN254 G1 cofactor 1; G2 ordering matches EIP-197.
@@ -183,7 +183,7 @@ See [item20/README.md](item20/README.md).
 
 ### 21. KZG point evaluation precompile (0x0a)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Three independent KZG libraries (kzg-rs / go-kzg-4844 / c-kzg) are used across clients — each with its own z/y < BLS_MODULUS validation path.
 Hypothesis: one library might accept z >= r while another rejects it, or differ on input length / versioned-hash prefix checks.
 All paths enforce 192-byte input, SHA256 versioned-hash with 0x01 prefix, and reject z >= r — no divergence found.
@@ -191,7 +191,7 @@ See [item21/README.md](item21/README.md).
 
 ### 22. ModExp precompile review
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Three independent arbitrary-precision backends (malachite / big.Int / GMP) compute modular exponentiation — each with its own edge-case handling for mod=0, exp=0, and empty inputs.
 Hypothesis: edge cases like mod=0 or zero-length calldata could be handled differently across backends, producing divergent output or gas costs.
 All backends agree on every edge case; gas calculation matches EIP-2565 spec across all clients.
@@ -199,7 +199,7 @@ See [item22/README.md](item22/README.md).
 
 ### 23. EIP-7702 gas accounting review
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 EIP-7702 introduces delegation-target cold/warm access charges and refund accumulation that interact with the 63/64 gas rule in CALL — ordering matters and differs across clients.
 Hypothesis: incorrect ordering (e.g. applying 63/64 before subtracting delegation access cost, or double-counting refunds) could produce divergent gas consumption.
 ethrex correctly sequences all costs before 63/64 and refund accumulation is patched (commit 6fa776f4e7); no divergence found at Prague.
@@ -207,7 +207,7 @@ See [item23/README.md](item23/README.md).
 
 ### 24. Recent security fixes review
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex commit 1858fece94 patches 4 vulnerabilities in atomic batch/APPROVE opcodes introduced by EIP-8141 frame transactions — an ethrex-specific extension absent from other clients.
 Hypothesis: the patched vulnerabilities could be reachable via standard Prague transactions if the opcodes overlap with standard opcode space.
 EIP-8141 frame transactions are a non-standard ethrex extension; cannot be triggered by standard Prague transactions — not applicable.
@@ -215,7 +215,7 @@ See [item24/README.md](item24/README.md).
 
 ### 25. EF State Tests — ethrex full suite
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex is one of several clients whose EF state test pass rate needed independent verification to establish it as a reliable reference point.
 Hypothesis: a failing subset of EF vectors would indicate a known-bad code path that could diverge from other clients on canonical inputs.
 All 42048 EF state tests pass at 100% — ethrex is eliminated as a source of divergence from standard test vectors.
@@ -223,7 +223,7 @@ See [item25/README.md](item25/README.md).
 
 ### 26. EF State Tests — go-ethereum full suite
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 go-ethereum's EF state test pass rate for Prague/Cancun needed independent verification to confirm it as a reliable reference client.
 Hypothesis: failures on Prague-relevant tests would indicate go-ethereum diverges from the EF spec on inputs used as ground truth in this audit.
 Zero Prague/Cancun failures; all failures are Osaka-specific EIPs not relevant to Prague.
@@ -231,7 +231,7 @@ See [item26/README.md](item26/README.md).
 
 ### 27. EIP-7702 spec change (PR #9710) — ethrex skipped test
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex marks `test_set_code_to_non_empty_storage[fork_Prague-state_test-zero_nonce]` as skipped due to an EIP-7702 spec change — a skip annotation that could hide a missing test case.
 Hypothesis: if the skipped test variant exists in the EF fixture set, ethrex silently avoids a known-failing behavior that other clients handle correctly.
 The skipped test variant (`zero_nonce`) does not exist in current EF fixtures (only `non_zero_nonce` does) — the skip is a no-op.
@@ -239,7 +239,7 @@ See [item27/README.md](item27/README.md).
 
 ### 28. Nethermind EIP-7702 authorization processing
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Nethermind's EIP-7702 authorization refund and nonce logic is implemented independently from go-ethereum — different code paths for the same spec requirements.
 Hypothesis: Nethermind could use a different account-existence check or refund constant, or incorrectly follow delegation in EXTCODESIZE, diverging from go-ethereum.
 All refund values, nonce handling, and EXTCODESIZE delegation behavior match go-ethereum and the spec exactly.
@@ -247,7 +247,7 @@ See [item28/README.md](item28/README.md).
 
 ### 29. Nethermind CALL 63/64 gas rule
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Nethermind implements the 63/64 gas forwarding rule in C# independently from go-ethereum's Go implementation — integer arithmetic details could differ (e.g. truncation order, UInt256 vs uint64).
 Hypothesis: a subtle difference in when `gasAvailable / 64` is computed relative to gas deductions could forward more or less gas than go-ethereum, diverging on deep call chains.
 Nethermind's formula `UInt256.Min(gasAvailable - gasAvailable/64, gasLimit)` is identical in semantics to go-ethereum.
@@ -255,7 +255,7 @@ See [item29/README.md](item29/README.md).
 
 ### 30. revm-precompile v32.1.0 fixes
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 revm-precompile v32.1.0 shipped two bug fixes (ModExp output padding, KZG/BLS decompression) that could affect reth's precompile correctness if not applied.
 Hypothesis: if the CTF reth version predates v32.1.0, it would have incorrect ModExp output padding or BLS decompression, diverging from other clients.
 Both fixes are already incorporated in the reth CTF version (v2.0.0-45) — no divergence.
@@ -263,23 +263,23 @@ See [item30/README.md](item30/README.md).
 
 ### 31. Besu UInt256 arithmetic rewrite
 
-**Status:** open — audited 2026-04-20.
-Besu 26.4.0 replaced Java BigInteger with a hand-rolled 1918-line UInt256 implementation; the pattern of recent bug fixes (MOD, addMod, MULMOD, addBack) suggests more edge cases likely remain.
-Hypothesis: untested paths in width-based dispatch (128/192/256-bit), signed ops (`signedDiv`/`signedMod`), or boundary MULMOD could produce results diverging from all other clients.
-All known fixes are present in the CTF version, but further testing of high-risk paths is warranted.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
+Besu 26.4.0 replaced Java BigInteger with a hand-rolled 1918-line UInt256; items #37/#41/#46/#47 closed ADDMOD/MULMOD with ~4,331 cases, item #32 closed DIV/MOD/SDIV/SMOD with 20,793 cases — combined ≈25,000 `BigInteger` differential checks, zero mismatches.
+Hypothesis: untested paths in width-based dispatch (64/128/192/256-bit), signed ops (`signedDiv`/`signedMod`), or boundary DIV/MOD could produce results diverging from all other clients.
+Every width-dispatch branch, every normalization shift 0..63, all Knuth division edge cases (reciprocal worst-case, `div2by1` overestimate/underestimate, `mulSubOverflow`, `addBack` depth 2), and every EVM saturation/short-circuit (MIN/-1, x%-1, x/0, 0/x, x/x) verified against `BigInteger`.
 See [item31/README.md](item31/README.md).
 
-### 32. Besu UInt256 reciprocal/div2by1 deep analysis
+### 32. Besu UInt256 reciprocal/div2by1 deep analysis (DIV/MOD/SDIV/SMOD)
 
-**Status:** open — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Besu's Knuth division uses Newton-Raphson reciprocal (`div2by1`) with width-dispatch paths (64/128/192/256-bit) — each independently implemented, so a bug in one width won't surface when testing another.
 Hypothesis: subtle carry/borrow errors in `mulSub`/`addBack` at a specific width boundary could produce wrong DIV/MOD results for inputs in that range.
-Deep analysis confirms the algorithm matches the GMP reference; no bug found yet, but width-specific paths remain under-tested.
+Standalone differential harness `item32/TestDivMod.java` runs 20,793 cases across 10 sections (trivial edges, signed saturation, 4-width dispatch, 64-shift sweep, q̂=2^64-1 corner, power-of-two, signed sign-quadrants, 4K fuzz, self-divide, dividend-less-than-divisor); zero `BigInteger` mismatches.
 See [item32/README.md](item32/README.md).
 
 ### 33. ECRECOVER edge case testing
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ECRECOVER edge cases (r/s at curve order, v not 27/28, hash=0) are handled by independent secp256k1 libraries across clients — each could silently return different values for invalid inputs.
 Hypothesis: one client might return a valid recovery for an input where others return empty (e.g. r = n-1 which has no valid curve point).
 All tested edge cases return empty consistently across clients; no divergence vector found.
@@ -287,7 +287,7 @@ See [item33/README.md](item33/README.md).
 
 ### 34. CVE-2025-30147 (besu bn254 subgroup check)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Besu's bn254 ecAdd/ecMul previously accepted G2 points outside the correct subgroup — a known CVE that other clients (using libsecp256k1 / Go crypto) would reject.
 Hypothesis: if the CVE fix is absent from the CTF version, besu would accept crafted inputs that all other clients reject, producing a consensus fork.
 CVE-2025-30147 is patched in besu 25.3.0; the CTF version is 26.4.0 — not exploitable.
@@ -295,7 +295,7 @@ See [item34/README.md](item34/README.md).
 
 ### 35. OpDiffer paper (arxiv 2504.12034)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 The OpDiffer paper (arxiv 2504.12034) found 26 EVM bugs across 9 implementations via differential testing — several in erigon and evmone, some in go-ethereum/besu/reth.
 Hypothesis: one or more listed bugs could be present in a CTF client version if the fix postdates the CTF snapshot, creating a live divergence path.
 All listed bugs in the well-maintained CTF clients (geth, reth, besu, nethermind) are patched; erigon v3 codebase is substantially different from the flagged older version.
@@ -303,7 +303,7 @@ See [item35/README.md](item35/README.md).
 
 ### 36. Arithmetic edge case comparison: geth vs ethrex
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 ethrex uses malachite arbitrary-precision arithmetic for MULMOD/ADDMOD/SDIV/SMOD/EXP while geth uses holiman/uint256 — independent implementations of the same opcode semantics.
 Hypothesis: width-dispatch differences or signed-operation edge cases (e.g. -2^255 / -1) could produce divergent storage values between the two clients.
 16+ test cases covering all width paths and signed boundary values produced identical results in both clients.
@@ -311,7 +311,7 @@ See [item36/README.md](item36/README.md).
 
 ### 37. Besu UInt256 full-width 256-bit stress tests
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Besu's new UInt256 `modReduceNormalised` is the least-covered path: it requires a full-width 256-bit modulus (`u3 != 0`) with varying top-limb normalization shifts.
 Hypothesis: normalization shift errors in `modReduceNormalised` for 256-bit moduli could produce wrong ADDMOD/MULMOD results undetected by narrower tests.
 Randomized full-width 256-bit boundary stress test (`BUILD SUCCESSFUL`) — no divergence; substantially lowers likelihood of broad reducer breakage.
@@ -319,7 +319,7 @@ See [item37/README.md](item37/README.md).
 
 ### 38. EIP-7702 delegation to precompile address
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Each client has a different code path for resolving EIP-7702 delegations — go-ethereum checks `precompile(addr)` before delegation, besu returns `EMPTY_CODE` explicitly, reth keys dispatch on `bytecode_address` not the delegated target.
 Hypothesis: one client might follow the delegation and dispatch natively to the precompile while others treat it as empty code, causing divergent execution results.
 All six clients independently confirm: delegating to a precompile address resolves to empty code (no native precompile execution); no fork.
@@ -327,15 +327,15 @@ See [item38/README.md](item38/README.md).
 
 ### 39. EIP-6780 same-tx SELFDESTRUCT on a prefunded future contract address
 
-**Status:** open — audited 2026-04-20.
-EIP-6780 requires tracking whether a contract was created in the same transaction to decide if SELFDESTRUCT deletes it — different clients implement "created in same tx" tracking differently (reth has a dedicated regression test; besu/nethermind lack it for the prefunded-address variant).
-Hypothesis: a client without explicit coverage for prefunded future-address CREATE+SELFDESTRUCT might leave a spurious account or balance instead of deleting cleanly.
-Code review shows all five clients appear aligned; reth has strongest explicit test coverage; ethrex had a nearby prior bug; no cross-client test run yet.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
+All six clients skip balance in their CREATE-collision check (geth `!Exist`, erigon same, besu `accountExists` checks nonce/code/storage only, revm `code_hash != KECCAK_EMPTY || nonce != 0`, ethrex `create_would_collide`, nethermind same semantic), preserve the prefunded balance into the CREATE frame, and set a "created-in-same-tx" marker that survives initcode and makes SELFDESTRUCT delete the account.
+Hypothesis: a client without explicit coverage for prefunded future-address CREATE+SELFDESTRUCT might fail to mark the account "created," leave the flag un-rolled-back on a child revert, or double-count on nested CREATE.
+No consensus divergence. Five follow-up vectors flagged: (1) nethermind's non-journaled `CreateList` under CREATE2 revert→retry, (2) erigon's `IsNewContract` 7702-delegation guard, (3) besu `AbstractCreateOperation.complete` unconditional child-creates merge, (4) tx-boundary reset sanity, (5) EIP-7708 burn-log parity for self-beneficiary.
 See [item39/README.md](item39/README.md).
 
 ### 40. Besu explicit test: prefunded address + same-tx create+selfdestruct
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Following the narrowed EIP-6780 hypothesis from [item39/README.md](item39/README.md), Besu was tested with explicit unit tests for the prefunded-address CREATE+SELFDESTRUCT case (external beneficiary and self-beneficiary variants).
 Hypothesis: Besu might fail to delete the contract account or mishandle the prefunded balance in one of the two variants, diverging from go-ethereum's behavior.
 Both Besu tests pass (`BUILD SUCCESSFUL`): account deleted, balance correctly transferred or burned in each case.
@@ -343,7 +343,7 @@ See [item40/README.md](item40/README.md).
 
 ### 41. Besu structured 256-bit ADDMOD/MULMOD matrix
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Following random stress tests in [item37/README.md](item37/README.md), a deterministic structured matrix was constructed: all 64 normalization-shift values (0–63) × sparse/dense top-limb families × boundary operands.
 Hypothesis: a specific normalization shift value could trigger a reducer error not caught by random testing, producing wrong ADDMOD/MULMOD results.
 All 64 shift values × full operand matrix pass vs Java `BigInteger` (`BUILD SUCCESSFUL`); Besu UInt256 fork hypothesis substantially weakened.
@@ -351,7 +351,7 @@ See [item41/README.md](item41/README.md).
 
 ### 42. BLAKE2f malformed final-flag gas path
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 geth/reth/ethrex derive gas from `rounds` before rejecting an invalid final flag, while besu/nethermind return `0` gas at the precompile interface — two different quoted costs for the same invalid input.
 Hypothesis: if clients charge different gas amounts on failure, a malformed BLAKE2f CALL could leave different remaining gas in the frame, forking execution.
 Call-site review shows all clients burn the full forwarded call gas on any non-revert precompile failure regardless of the quoted cost — no observable fork.
@@ -359,7 +359,7 @@ See [item42/README.md](item42/README.md).
 
 ### 43. EIP-7702 invalid authorization tuples are skipped, not transaction-invalid
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 EIP-7702 requires invalid/state-invalid authorization tuples to be silently skipped while the containing transaction proceeds — each client implements this skip logic independently in different languages.
 Hypothesis: one client might invalidate the entire transaction when encountering a bad tuple (wrong chain ID, bad signature, nonce mismatch), diverging from the skip semantics.
 All five clients use `continue`-style tuple skipping; non-empty `authorization_list` keeps the tx valid; no divergence.
@@ -367,7 +367,7 @@ See [item43/README.md](item43/README.md).
 
 ### 44. reth/revm raw bytecode decoding reserves the full `0xef01` prefix family
 
-**Status:** confirmed-forking — audited 2026-04-20.
+**Status:** divergence-confirmed — audited 2026-04-20.
 reth/revm `Bytecode::new_raw_checked` rejects any `0xef01`-prefixed bytecode that is not exactly 23 bytes with `0xef0100` prefix; other four clients treat non-23-byte `0xef01...` as ordinary legacy code.
 Reachable via custom genesis/prestate injection; EIP-3541 blocks new deployments; mainnet scan of 2,301,834 contracts found 0 candidates.
 Reproducer: `item15/verify_fork/src/bin/eip7702_prefix.rs`; mainnet scanner: `item44/scan_mdbx`.
@@ -375,7 +375,7 @@ See [item44/README.md](item44/README.md).
 
 ### 45. Transaction validation differences — sender-bytecode allowance with malformed `0xef01...` code
 
-**Status:** confirmed-forking — audited 2026-04-20.
+**Status:** divergence-confirmed — audited 2026-04-20.
 reth/revm rejects any `0xef01...` sender code that isn't exactly a valid 23-byte delegation designator at state-load time (`Bytecode::new_raw_checked`); other four clients accept the state and reject only the transaction.
 Fork shape: other four → post-tx state = prestate (tx rejected); reth → state load fails (client refuses to run the test or block).
 Reproducer: `item15/verify_fork/src/bin/eip7702_prefix.rs`; reachable only via custom prestate injection (EIP-3541 blocks live deployment).
@@ -386,12 +386,12 @@ See [item45/README.md](item45/README.md).
 **Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 geth/reth/ethrex check intrinsic then floor sequentially; besu/nethermind combine them into a single `Math.max` check — producing 4 different error taxonomies for the same reject condition.
 Hypothesis: a client testing `gas_limit >= intrinsic` before `max(intrinsic, floor)` could admit a tx that others reject, or vice versa.
-All 5 admit/reject at the same threshold `gas_limit < max(intrinsic, floor)`; error-type divergence is non-forking under EF state-test post-state comparator.
+Source-reviewed revm `GasParams::initial_tx_gas` (`gas_params.rs:748-783`), besu `transactionIntrinsicGasCost + baselineGas + transactionFloorCost` (`FrontierGasCalculator.java:133-180` + `PragueGasCalculator.java:59-109` + `MainnetTransactionValidator.java:257-273`), and ethrex `get_intrinsic_gas + get_min_gas_used` (`utils.rs:444-562`): all three compute `intrinsic = 21000 + 4*zero + 16*nonzero + 2400*addr + 1900*storage + 25000*authList + [create:32000+2*words]` and `floor = 21000 + 10*(zero + 4*nonzero)` — algebraically identical. EIP-7702 per-auth refund also uniform (12500). Overflow handling via `clampedAdd`/`checked_add`/bounded u64 in all clients; unreachable on mainnet gas ranges. Error-type divergence remains non-forking under EF state-test post-state comparator.
 See [item45a/README.md](item45a/README.md).
 
 ### 45b. Blob tx (type-3) base-fee interaction
 
-**Status:** confirmed-forking — audited 2026-04-20.
+**Status:** divergence-confirmed — audited 2026-04-20.
 reth/revm's `fake_exponential` uses raw `u128` with no overflow guards; all other clients use BigInt/UInt256-with-checks — intermediate product overflows at `excess_blob_gas = 284,284,039`, producing a 5-vs-1 BLOBBASEFEE divergence.
 A type-3 tx with `max_fee_per_blob_gas` between the wrapped (reth) and true (others) values is admitted by reth but rejected by the other four; a simple `BLOBBASEFEE; SSTORE` contract also forks without a blob tx.
 Empirically verified: geth/ethrex/nethermind/erigon return `0x3bbda7948f00dc18b8f7c`; revm returns `0x1d8c0441779f6484bb28a` (see `item45b/blobbasefee_divergence.json`).
@@ -399,7 +399,7 @@ See [item45b/README.md](item45b/README.md).
 
 ### 45c. Chain-ID mismatch and type-4 tx validation ordering
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Empty `authorization_list`, `to = None`, and chain-ID mismatch are three type-4 tx rejection paths; each client uses a different code layer (decoder vs validator vs pool) to enforce them.
 Hypothesis: a client that decodes-then-executes an empty-list type-4 tx as a type-2 tx would admit it while others reject, diverging on the post-state.
 All 5 clients reject identically; only error-type strings differ (non-forking).
@@ -407,7 +407,7 @@ See [item45c/README.md](item45c/README.md).
 
 ### 46. Besu MULMOD 512-bit intermediate
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Besu hand-rolls 512-bit intermediate arithmetic for `MULMOD` (Knuth `modReduceNormalised` + `mulSubOverflow` + `addBack`); other clients use library `BigInteger`/`uint256`.
 Hypothesis: a latent bug in the `addBack` correction step (similar to the #10078 regression) could produce wrong `MULMOD` results on specific 256-bit edge cases.
 Standalone differential tester (`item46/TestMulMod.java`) ran 4,331 cases across six targeted sub-paths plus random fuzz — zero failures.
@@ -415,7 +415,7 @@ See [item46/README.md](item46/README.md).
 
 ### 47. Besu ADDMOD overflow edge
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Besu's `ADDMOD` handles sum-crosses-2^256 with its hand-rolled `UInt256` arithmetic; other clients use library types.
 Hypothesis: the carry/overflow path for `a + b ≥ 2^256` with narrow moduli could produce wrong results.
 All four concerns (64/128-bit modulus, both-max operands, `m = 2^255 ± k`, `m = 1`) covered by `item46/TestMulMod.java` — zero failures.
@@ -423,7 +423,7 @@ See [item47/README.md](item47/README.md).
 
 ### 48. SELFDESTRUCT (EIP-6780) on prefunded future address — cross-client
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 EIP-6780 deletes a contract created and selfdestructed in the same tx; edge case: the future CREATE address is pre-seeded with balance in the prestate.
 Hypothesis: clients might diverge on whether the prefunded balance is transferred to the beneficiary or burned/retained when the same-tx-created contract selfdestructs.
 All 5 clients transfer the prefunded balance to the beneficiary and remove the account; empirically confirmed on geth via `selfdestruct_prefunded_create.json`.
@@ -431,7 +431,7 @@ See [item48/README.md](item48/README.md).
 
 ### 49. SELFDESTRUCT (EIP-6780) + CREATE in same tx, self-beneficiary
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Variant of [item48/README.md](item48/README.md): initcode uses `ADDRESS; SELFDESTRUCT` so the contract selfdestructs to itself as beneficiary.
 Hypothesis: a self-to-self balance transfer in the same-tx-created path could be handled differently (double-credit, no-op, or missed zeroing) across clients.
 All 5 clients zero the balance and remove the account via different but equivalent code paths; empirically confirmed on geth.
@@ -439,15 +439,15 @@ See [item49/README.md](item49/README.md).
 
 ### 50. BLAKE2f rounds edge cases
 
-**Status:** deferred — audited 2026-04-20.
-ethrex and nethermind use hand-rolled BLAKE2b compression; geth, besu, reth use maintained libraries — potential implementation divergence for unusual inputs.
-Hypothesis: a bug in ethrex `blake2f_compress` or nethermind `Blake2Compression.cs` for rounds=1 with unusual `h`/`m`/`t` could produce a differing output.
-rounds=0 sub-lead ruled out (EF test vector 4 enforces conformance); gas overflow for rounds=2^32-1 closed; compression fuzzing not pursued.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
+ethrex, nethermind, and besu all hand-roll BLAKE2b compression (ethrex portable + aarch64 + x86_64.s; nethermind scalar + AVX2 + SSE41; besu keep-network-derived + optional native); geth/erigon use Go stdlib `golang.org/x/crypto/blake2b.F`; reth uses `blake2b_simd`.
+Hypothesis: a SIGMA-permutation, IV, G-rotation, or SIMD lane-shuffle bug in a hand-rolled path could produce a differing output for non-EF inputs.
+All six hand-rolled paths source-audited against RFC 7693: IV ✓, SIGMA/PRECOMPUTED ✓, G rotations (32/24/16/63) ✓, final XOR ✓, rounds-loop termination ✓, rounds=0 + f-flag ✓. No divergence observed. Residual gap (SIMD-specific message shuffles surviving EF vectors but diverging elsewhere) is narrow; a random differential harness vs `blake2b_simd` would close it quantitatively.
 See [item50/README.md](item50/README.md).
 
 ### 51. EXP opcode gas calculation
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 Each client computes EXP gas via a different formula (`bitLen/8`, `log2floor/8+1`, `32-LeadingZeros/8`), any of which could diverge for zero exponent if it reaches the byte-length=1 branch instead of 0.
 Hypothesis: a client that treats exponent=0 as having 1 byte would charge 60 gas instead of 10, producing a different coinbase balance and state root.
 All 5 use equivalent zero-safe paths; empirically verified via `exp_gas_zero_exponent.json` on geth (gas=10 ✓).
@@ -455,7 +455,7 @@ See [item51/README.md](item51/README.md).
 
 ### 52. Empty account handling (EIP-161) — **CONFIRMED FORK (ethrex)**
 
-**Status:** confirmed-forking — audited 2026-04-20.
+**Status:** divergence-confirmed — audited 2026-04-20.
 ethrex's `gen_db.rs` uses `removed = is_empty_now && !was_empty` — the `!was_empty` guard prevents removal of pre-existing empty accounts; all 5 other clients remove any touched+empty account regardless of initial state.
 Hypothesis: a state test that pre-seeds an empty account and touches it (value=0 transfer or inner CALL) produces different post-state roots between ethrex and the other 5.
 Empirically confirmed (5-vs-1 split): geth/besu/reth/nethermind/erigon delete the account; ethrex leaves it (root `0xc357e0ff...` vs `0x8c9eb0b4...`).
@@ -463,7 +463,7 @@ See [item52/README.md](item52/README.md).
 
 ### 53. Access list gas (EIP-2929/EIP-2930)
 
-**Status:** no-divergence — audited 2026-04-20.
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
 All six clients apply identical 2400/1900 constants and the spec's per-entry gas formula; warm-set deduplication is universal.
 Hypothesis: divergence in prewarm scope (delegation target, fork-keyed precompile range, or reth/revm lazy-first-access vs explicit prewarm) could cause different gas charges for subsequent accesses.
 All three prewarm-scope candidates resolved as false alarms — prewarm sets converge after authorization application across all clients.
@@ -508,6 +508,49 @@ Three implementation families (shared-map+journal, tx-level undo-log+per-frame m
 Hypothesis: divergence in rollback mechanism (besu's UndoTable same-slot overwrite, ethrex's HashMap extend order, nethermind's `_intraTxCache` rebuild) or missed tx-end clear could leak transient state.
 No forking divergence found; five fuzzing vectors flagged (besu nested TSTORE, ethrex extend order, nethermind cache rebuild, cross-tx bleed, EIP-7702+TSTORE interaction).
 See [item58/README.md](item58/README.md).
+
+### 59. Prague system contracts (EIP-2935 / EIP-4788 / EIP-7002 / EIP-7251 / EIP-6110 / EIP-7685)
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-20.
+Six independent per-client implementations of the Prague block-boundary system-call mechanism (caller=0xfffe, gas=30M, fees=0, access-list prewarm, empty-output skip, EIP-7685 requests-root `sha256(sha256(r_i)||...)`).
+Hypothesis: divergent address constants, request-type-prefix bytes, requests-hash algorithm, empty-code fallback, or call-failure semantics would produce a different `requestsHash` header field or a different post-state after any Prague block.
+No forking divergence found; **two structural differences flagged**: (1) nethermind (`BlockhashStore.cs:21-32`) and erigon (`eip2935.go:29-50`) bypass the EVM for EIP-2935 and write the ring-buffer slot directly, while geth/besu/ethrex/revm dispatch a real system call through the predeploy bytecode — current-fork inert but reachable via misdeployed or future-amended bytecode; (2) geth `processRequestsSystemCall` (`state_processor.go:295`) uses `ret, _, _ :=` and silently swallows withdrawal/consolidation REVERT errors, producing a block with malformed request bytes where nethermind/besu/ethrex/erigon reject the block — reachable only via adversarially-deployed queue contracts. Five fuzzing vectors recorded (F1–F5: perturbed EIP-2935 bytecode, reverting queue bytecode, requests-hash sort-order, beacon-root null handling, 8191-block ring-buffer wraparound).
+See [item59/README.md](item59/README.md).
+
+### 60. EIP-4895 Beacon-Chain Push Withdrawals
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+Six-client bit-for-bit comparison of the Shanghai withdrawal pipeline: Gwei→Wei conversion (`×10^9`), body RLP (`[Index, Validator, Address, Amount]`), `withdrawals_root` MPT (key=`RLP(idx)`, value=RLP(withdrawal)), and post-block ordering vs Prague EIP-7002 / EIP-7251 system calls.
+All constants, encodings and trie-key formats match exactly. **Two structural differences flagged:** (1) post-block ordering splits 5-vs-2 — {besu, revm, reth (likely, via `alloy_evm`), nethermind, erigon} apply withdrawals BEFORE Prague requests; {geth (`state_processor.go:57-130`), ethrex (`levm/mod.rs:231-238, 346-356, 571-578` — explicit "must match geth" comments)} apply withdrawals AFTER. Not observable under canonical predeploy bytecode (EIP-7002/7251 contracts don't read `SELFBALANCE`); observable via perturbed bytecode or a future system contract that reads validator-address balance. (2) Ethrex alone filters `amount > 0` in `process_withdrawals` (`levm/mod.rs:1906-1931`) — never touches zero-amount recipients; all other clients touch and rely on EIP-161 cleanup. For nonexistent or non-empty recipients this yields identical state roots, but for a **pre-existing empty account** (`nonce=0, balance=0, code=empty`) ethrex's filter combines with the `gen_db.rs:386-387` `!was_empty` guard (item #52) to retain the empty entry where the canonical five delete it — a new fuzz surface for the same ethrex EIP-161 bug.
+Six fuzzing vectors recorded (F1 perturbed predeploy bytecode; F2 zero-amount withdrawal to pre-existing empty account — item #52 surface via withdrawals; F3 zero-amount to nonexistent address negative test; F4 16-entry duplicate-address mix; F5 `withdrawals_root` index-encoding boundary at 16; F6 future-fork system-contract balance-read).
+See [item60/README.md](item60/README.md).
+
+### 61. EIP-4844 blob transactions + EIP-7691 Prague blob-count increase
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+**Re-confirms:** item #45b (revm/reth `fake_exponential` u128 overflow) under the Prague `update_fraction = 5_007_716`.
+Nine-surface cross-client comparison of Prague blob mechanics: schedule constants (target=6, max=9, `update_fraction=5_007_716`), `excess_blob_gas` derivation, `fake_exponential`, `blob_gas_used` header validation, blob-tx validation (versioned hash, fee, list non-empty), balance-check, `BLOBHASH`/`BLOBBASEFEE` opcodes, and per-tx blob count.
+Hypothesis: a divergence in any of the nine surfaces under Prague constants would produce a state-root or header-validation fork.
+**No new divergence found.** The only splitting surface is `fake_exponential` u128 overflow in revm/reth — already catalogued as [item #45b](item45b/README.md) / D5; this audit re-confirms the split under the Prague `update_fraction` value. All other surfaces are unanimous: Prague has no spec per-tx blob cap (9-blob tx legal); the 6-blob per-tx cap is Osaka-only and correctly gated on `IsOsaka`/`Fork::Osaka`/`IsEip7594Enabled` by erigon, ethrex, nethermind, besu, and reth/revm's configurable `max_blobs_per_tx`.
+Ten fuzzing vectors recorded (F1 Prague restatement of #45b u128 overflow; F2 9-blob single tx; F3 block cap 9 boundary; F4 versioned-hash byte 0 ≠ 0x01; F5 `max_fee_per_blob_gas = blob_gasprice − 1`; F6 `blob_gas_used` header mismatch / non-multiple; F7/F8 `excess_blob_gas` derivation clamp and target boundaries; F9 Cancun→Prague activation transition block; F10 BLOBHASH index `≥ 2^64`).
+See [item61/README.md](item61/README.md).
+
+### 62. CREATE / CREATE2 contract creation at Prague
+
+**Status:** divergence-found-pending-fuzzing — audited 2026-04-21.
+Fourteen-surface comparison of the CREATE/CREATE2 pipeline across six clients: depth check, balance/nonce-bump ordering, address derivation (CREATE rlp, CREATE2 `0xff‖sender‖salt‖keccak(initcode)`), **EIP-2929 access-list prewarm before snapshot**, **EIP-684 / EIP-7610 collision**, Spurious Dragon `nonce=1`, value transfer, EIP-6780 mark-created, EIP-3541 `0xEF` reject, EIP-170 `MAX_CODE_SIZE=0x6000`, EIP-3860 `MAX_INITCODE_SIZE=0xC000`, code-deposit `200·len` gas.
+**D-class finding:** revm/reth's `create_account_checkpoint` (`crates/context/src/journal/inner.rs:529`) checks only two conditions (`code_hash ≠ KECCAK_EMPTY ∨ nonce ≠ 0`) — **missing the EIP-7610 storage-root check** mandated at Prague. Geth (`core/vm/evm.go:458-464`), erigon (`execution/vm/evm.go:554`), besu (`ContractCreationProcessor.java:121-125`), nethermind (`Nethermind.State/WorldState.cs:313-319`), and ethrex (`crates/vm/levm/src/account.rs:113-115`) all check the three conditions (nonce ∨ code ∨ storage). Corroborating: `reth/.github/scripts/hive/expected_failures.yaml:26-100` lists ~50 failing EIP-7610 test variants, and `revm/bins/revme/src/cmd/{blockchaintest.rs:1073-1085,statetest/runner.rs:67-73}` explicitly skip the `paris/eip7610_create_collision` / `dynamicAccountOverwriteEmpty` / `create2collisionStorage` corpora. Unreachable on canonical mainnet (the ~25–28 pre-Spurious-Dragon `{storage≠∅,nonce=0,code=∅}` accounts all live at keccak-derived addresses — CREATE/CREATE2 collision requires a hash preimage); reachable on any custom-chain genesis that pre-allocates storage at CREATE/CREATE2-reachable addresses, and on all state-test fixtures. Similar in shape to [item #52](item52/README.md) (ethrex EIP-161 `!was_empty` deletion gate).
+Twelve fuzzing vectors recorded (F1 EIP-7610 collision on storage-only pre-alloc (primary); F2 SELFDESTRUCT-then-CREATE2 under EIP-6780; F3 balance-only negative control; F4 nonce-bump irreversibility on collision; F5 EIP-2929 warm-list persistence after failed CREATE; F6/F7 `MAX_CODE_SIZE` / EIP-3541 `0xEF` boundaries; F8 EIP-3860 initcode-size 49152/49153; F9 depth-1024 vs collision ordering; F10 EIP-7702 delegation designator as code; F11 CREATE2 initcode-hash freshness; F12 sender nonce overflow).
+See [item62/README.md](item62/README.md).
+
+### 63. CALL / CALLCODE / DELEGATECALL / STATICCALL at Prague
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+Sixteen-surface comparison of the four message-call opcodes across six clients: static+value rejection, CALLCODE exemption, DELEGATECALL/STATICCALL value semantics, value-transfer cost (9000), new-account surcharge (25 000) triggered on EIP-161 "empty" + CALL + value, cold/warm access (2600/100), **EIP-7702 single-hop delegation resolution with 2600/100 on the delegate**, EIP-150 63/64 ceiling, call stipend (2300), memory expansion, depth-1024 and `balance < value` soft-failure semantics, access-list journaling across exceptional-halt vs REVERT, EIP-3541 (not applicable to calls), EIP-8037 (Amsterdam-gated), EIP-7907 (Osaka-gated).
+Hypothesis: the order-of-operations differs between clients (geth warms the target *before* the static+value check; revm/erigon/nethermind/besu/ethrex reject *first*), and several clients plumb post-Prague EIPs (8037 state-gas, 7907 large-code) behind fork gates that could leak into Prague execution.
+**No new divergence found.** Every ordering difference terminates in the same observable state: on static+value rejection the halting frame's journal reverts the access-list entry geth added pre-check; on soft-failure (`balance < value` or depth≥1024) all six charge the 9000 value-transfer cost and refund the stipend before returning 0. EIP-7702 delegation is resolved single-hop in all six via the same 23-byte `0xef0100||addr` pattern, charged 2600 cold / 100 warm on the delegate uniformly across CALL/CALLCODE/DELEGATECALL/STATICCALL. CALLCODE's exemption from the static+value rejection is consistent (geth/erigon opcode-code exclusion; nethermind `typeof(TOpCall) != typeof(OpCallCode)`; revm/ethrex/besu subclass-override — only `CallOperation` carries the check).
+Twelve fuzzing vectors recorded (F1 static+value with cold target — tests geth ordering; F2 cold target with tight gas; F3 cold 7702 delegate; F4 STATICCALL into 7702 delegate that SSTOREs; F5 `balance < value` soft failure; F6 new-account surcharge triggering; F7 DELEGATECALL apparent-value propagation; F8 CALLCODE exemption from static+value; F9 precompile warm-list; F10 cold-access at `gas = 2600` boundary; F11 self-CALL with value; F12 malformed 3-byte `0xef0100` stub as code — must not trigger delegation).
+See [item63/README.md](item63/README.md).
 
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 

@@ -33,7 +33,7 @@ Refactor WORKLOG.md item **#<N>** out of the monolithic log into its own directo
 
 ## 4. Move source files (not copy)
 
-- Use `git mv` when files are tracked; plain `mv` when untracked. This preserves history where it exists.
+- Use `git mv` when files are tracked; If untracked, use plain `mv` and add to git commit. This preserves history where it exists.
 - Do NOT move files that belong to other items — be conservative and leave a file in place if its ownership is ambiguous. Flag ambiguous files in the final report instead of guessing.
 
 ## 5. Update WORKLOG.md
