@@ -687,6 +687,80 @@ Finding: all six clients agree on semantics across all ten opcodes. Five distinc
 Forty-seven fuzzing vectors recorded (L1-L6 LT including sign-bit boundary; G1-G6 GT mirror; SL1-SL8 SLT boundary-critical including MIN_NEG/MAX_POS/same-sign-negative; SG1-SG6 SGT mirror; E1-E6 EQ including leading-zero-suffix path; Z1-Z5 ISZERO; A1-A5 AND; O1-O4 OR; X1-X4 XOR; N1-N4 NOT including besu-leftPad exerciser; P1-P5 priority probes). Priority vectors: **P1** (SLT(MIN_NEG, MAX_POS) — five-encoding signed-dispatch exercise), **P2** (SGT(-1, 0) — cross-sign-class, trivially wrong if any client uses unsigned), **P3** (EQ of leading-zero-heavy values — besu firstNonZeroIndex path), **P4** (ISZERO(0) — five-encoding bool-true exercise), **P5** (NOT(0) — besu `Bytes32.leftPad` pre-complement path).
 See [item78/README.md](item78/README.md).
 
+## Speculative Unexplored Areas (2026-04-21)
+
+After #75-#78 confirmed the arithmetic / comparison / logic / shift / control-flow / frame-exit opcode bands are thoroughly agreed-upon across six clients, the remaining plausible divergence surface lives in under-specified **cross-feature interactions** — not base opcodes. The ideas below are speculative and un-audited; each is a candidate for a future numbered item. They are grouped by feature cluster. Priority-ordered within each group.
+
+### S1. EIP-7702 cross-feature interactions
+
+- **S1.1 — Delegation cycles.** A signs auth→B, B signs auth→A, both applied in one tx. Spec requires one-hop resolution. Implementation risk: a client caching or recursing through delegation markers could loop or early-cache incorrectly. Probe: `CALL(A, ...)` where A→B→A; compare return data / gas / state across clients.
+- **S1.2 — EXTCODESIZE / EXTCODEHASH of a delegated account.** EIP-7702 requires these opcodes to return size/hash of the **23-byte delegation marker** (`0xef0100 ‖ target`), *not* the target's code. A client that transparently resolves through the delegation would produce a different EXTCODESIZE (e.g. target's length) and EXTCODEHASH. Probe: `EXTCODESIZE(delegated) == 23` and `EXTCODEHASH(delegated) == keccak(0xef0100 ‖ target)`.
+- **S1.3 — DELEGATECALL into a delegated account.** Contract X executes `DELEGATECALL A`, where A's on-chain code is the 7702 marker pointing to B. Target code must be B, executed in X's storage/context. Layered resolution (X→A marker→B code) is subtle; which frame's context binds to which code is implementation-specific.
+- **S1.4 — Auth tuple with `chain_id == 0` (universal).** Spec: accept on any chain. Implementation risk: a client treating 0 as equality-only (`if auth.chain_id != current_chain reject`) incorrectly rejects universal auths. Probe: auth signed with `chain_id=0` applied on mainnet + sepolia + holesky.
+- **S1.5 — Auth where `authority == tx.origin` with `auth.nonce == account_nonce + 1` (self-delegation mid-tx).** Nonce-bump ordering matters: spec bumps *before* delegation-apply so auth.nonce must match pre-bump value. A client bumping after produces mismatch. Probe: signed self-delegation with various nonce offsets.
+- **S1.6 — EIP-7623 floor-data-cost token counting for type-4 auth list.** Spec's "data_tokens" = tokens in `calldata` only; auth list is a separate field. A client naively counting all data bytes of the tx RLP would overcharge type-4 txs with many auth tuples + empty calldata. Probe: type-4 tx with empty calldata and N auth tuples (N = 10, 100, 1000).
+
+### S2. EIP-6780 SELFDESTRUCT bookkeeping
+
+- **S2.1 — `created_in_tx` set across nested reverts.** CREATE at depth 2, revert at depth 1, CREATE again at *same address* at depth 1 (different salt but collision; or by a different path). Does the "created-this-tx" flag properly replay via the journal? If stale, a subsequent SELFDESTRUCT at that address either does or doesn't delete. Probe: nested CREATE2/revert/CREATE2/SELFDESTRUCT sequences.
+- **S2.2 — SELFDESTRUCT with `beneficiary == self` on same-tx-created contract.** Post-6780 on same-tx contract: full delete *and* balance transfer to self, which the spec interprets as *burn* (balance destroyed). On non-same-tx contract: no-op (balance preserved). Probe: `SELFDESTRUCT(self)` in both contexts.
+
+### S3. EIP-1153 transient storage replay
+
+- **S3.1 — TSTORE in nested reverted subframe re-entered via sibling CALL.** EIP-1153 says TSTORE writes revert with their frame. Journal/snapshot implementations (revm `JournaledState`, nethermind `TransientStorage` with per-frame dictionary, ethrex custom stack) have subtly different replay behavior when a sibling call at same depth re-reads a key written-and-reverted by an earlier sibling. Probe: `CALL(X, ...) -> TSTORE(k, 1); REVERT` then `CALL(X, ...) -> TLOAD(k)` expecting 0.
+- **S3.2 — TSTORE in STATICCALL context.** Must fail with write-protection. But some clients' static-flag propagation through delegated (7702) accounts may miss the check. Probe: static-call → delegation-marker-account → TSTORE.
+
+### S4. MCOPY overlap (EIP-5656)
+
+- **S4.1 — MCOPY with overlapping src/dst.** Spec: behaves as if through a temporary buffer (memmove), not memcpy. A forward-copy implementation with positive overlap `dst > src` corrupts dst by repeatedly reading already-written bytes. Probe: write distinctive 32-byte pattern at offset 0, execute `MCOPY(dst=16, src=0, len=48)`, check final memory.
+- **S4.2 — MCOPY with size = 0.** Should be no-op; must NOT trigger memory expansion even if src/dst are beyond current memory size. A client computing `max(src+0, dst+0)` as expansion would overcharge gas.
+
+### S5. EIP-2935 / EIP-4788 history & beacon-root contracts
+
+- **S5.1 — EIP-2935 at the fork-activation block.** The history contract is deployed at fork activation. `BLOCKHASH(N-1)` at block N (the fork block) transitions from in-memory chain lookup to contract-SLOAD. Exact semantics at block N vs N+1 during first 256 post-fork blocks is test-sparse.
+- **S5.2 — EIP-4788 beacon root ring-buffer aliasing.** Contract uses `timestamp % HISTORY_BUFFER_LENGTH` (8191). A query at `t + HISTORY_BUFFER_LENGTH` seconds aliases to the same slot, returning the overwritten value. Any staleness / reset bug in ring-buffer management would fork. Probe: query beacon root for timestamp exactly 8191 * t_slot old.
+- **S5.3 — EIP-4788 contract query for future timestamp.** Spec says return 0; but contract bytecode doesn't distinguish future from past — it just does the modular lookup. If one client pre-validates the timestamp and errors, others silently return 0.
+
+### S6. Precompile hidden edges
+
+- **S6.1 — ECRECOVER with input length = 127 bytes.** Spec: zero-pad to 128. The trailing byte of `s` becomes 0x00, changing the signature. Implementations differ in the padding path (besu `Bytes.of(trimmed)` vs revm fixed-slice vs geth `common.RightPadBytes`). An off-by-one pad-position bug changes the recovered address.
+- **S6.2 — MODEXP with `mod_length == 0`.** Spec: return empty, charge only base gas. Gas formula `mult_complexity(max(bLen, mLen))` must not divide by zero / underflow. Nethermind's BitLen-underflow guard (item #3) is one fix; other clients' equivalent guards may not cover every branch.
+- **S6.3 — BLS12-381 MSM with `k == 1` (single pair).** Should reduce to plain G1MUL semantics. gnark-crypto and blst have single-element fast paths at different k thresholds; ethrex's manual implementation has none. Gas table single-pair discount is ~1000 units — one off-row here forks gas.
+- **S6.4 — BLS12-381 MSM with `k == 0` (empty pair list).** Spec undefined. Expected: return identity point, charge base gas. A client erroring instead diverges.
+- **S6.5 — KZG `verifyKZGProof` with all-zero commitment / z / y / proof.** Library-specific; c-kzg-4844 vs constantine vs java implementations may differ on this edge. Verification should return `true` iff the math is consistent (0 ≡ 0), but libraries may short-circuit differently.
+
+### S7. EIP-4844 blob edges
+
+- **S7.1 — `BLOBHASH(index)` with index == 2^255 or near-u64-max.** Decodes via the same five u256→usize idioms audited in #71 / #74. One saturation-vs-wrap bug = fork on hostile index.
+- **S7.2 — Versioned hash with version byte ≠ 0x01.** Tx-pool rejects, but a reorg-accepted tx could deliver one. `BLOBHASH` returns the hash verbatim, but `POINT_EVALUATION` precompile rejects. A validator that rejects at BLOBHASH-read instead of precompile-call would diverge.
+- **S7.3 — `excess_blob_gas` fakeExponential approximation.** Fixed-point Taylor series; early-exit conditions (`numerator == 0` vs `< 1` vs loop-bound) differ across implementations. Only diverges at extreme excess values near u64 limits.
+
+### S8. Wilder / less-plausible
+
+- **S8.1 — Receipt bloom filter topic = 0xFF..FF.** Three 12-bit indices computed from keccak of the topic. A keccak byte-ordering bug in any client → different bloom → receipts-root mismatch. Extremely narrow target but receipts root is an L1 consensus field.
+- **S8.2 — MPT account leaf with `codeHash == 0` (not `keccak("")`).** Shouldn't occur organically; could arise via witness-derived state in a snap-sync recovery. EIP-161 empty-account predicate tests `codeHash ∈ {keccak(""), 0}` — some clients test only `keccak("")`. Item #54 covered precompile-OOG case; this is a different codepath.
+- **S8.3 — CREATE at `nonce == 2^64 - 1`.** Must fail (cannot bump). Geth: `nonce+1 > max`; besu: `nonce == max`; an off-by-one here diverges at the exact boundary.
+- **S8.4 — Genesis pre-deploy collision.** L2-flavored ethrex preset may wire a stub at some address (e.g. P256VERIFY at 0x100 per item #5). If such a stub leaks into an L1 preset, CALLs to that address diverge.
+- **S8.5 — Integer overflow in gas calc for huge MODEXP inputs.** `length_word * complexity` where both are close to u64::MAX/sqrt could overflow without checked arithmetic. Geth uses `bigint`; nethermind uses checked `UInt256`; revm/ethrex use `u64` with saturating arithmetic at different layers. Probe: MODEXP with baseLen = modLen = 1024 and huge exponent (near EIP-7823 cap, but Prague has no cap — item #7).
+- **S8.6 — Withdrawal (EIP-4895) to an address that received a CREATE2 in the same block.** Order-of-operations: withdrawal processing happens post-tx-execution. If withdrawal credits an account that was just CREATE2'd with pending balance, does balance accumulate correctly? EIP-161 empty-account check on the recipient mid-block is another variant.
+- **S8.7 — tx.to == SELFDESTRUCT'd contract in same block.** Post-6780: SELFDESTRUCT of a non-same-tx contract only transfers balance, leaves code in place. So tx.to still has executable code. But the balance-clearing semantics pre- vs post-tx may be visible.
+- **S8.8 — LOG emitted from within an EIP-7702-delegated account's code.** Log's `address` field is the delegated account's address (not the target's). Any client that resolves through to target's address for LOG.address would fork receipts root. Similar consideration for `CALLER` and `ADDRESS` opcodes inside delegated code.
+
+### Prioritization
+
+If pursued in sequence, the highest-value targets (plausible divergence × consensus impact) are:
+
+1. **S1.2 (EXTCODESIZE/HASH of delegated)** — narrow, testable, directly observable on-chain
+2. **S4.1 (MCOPY overlap)** — classic memmove-vs-memcpy trap; easy to differentially fuzz
+3. **S2.1 (SELFDESTRUCT created-in-tx journal replay)** — touches state root directly
+4. **S1.1 (7702 delegation cycles)** — novel attack surface
+5. **S8.8 (LOG.address under 7702 delegation)** — receipts root impact
+6. **S3.1 (TSTORE nested-revert replay)** — transient-storage semantics are young and under-tested
+7. **S6.1 (ECRECOVER 127-byte input)** — precompile padding, high-leverage
+8. **S5.2 (EIP-4788 ring-buffer aliasing)** — long-timestamp edge, test-sparse
+
+These are candidates for items #79 onward, not findings.
+
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
 Re-ran the complete items #1–#54 audit against the updated erigon tree at commit `c17602c77175ad4c2ac0143761f74d86448be03d` by reading the current source (not by diffing against prior revisions). All prior erigon findings are reconfirmed; no regressions found.
