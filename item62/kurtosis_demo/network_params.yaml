@@ -1,0 +1,50 @@
+# item62 fork demo — revm/reth missing EIP-7610 storage-root collision check.
+#
+# The divergence: erigon/besu/nethermind/ethrex check three conditions for a
+# CREATE collision (nonce≠0 OR code≠∅ OR storage_root≠∅); revm/reth check only
+# two (nonce≠0 OR code≠∅), so a CREATE targeting an address with only
+# pre-existing storage passes where all other clients return
+# ContractAddressCollision.
+#
+# Note: go-ethereum v1.17.x replaced the generic storage-root check with a
+# hardcoded allowlist of 28 mainnet addresses (core/vm/eip7610.go), so geth
+# also misses the collision on non-mainnet chains. Erigon is used here as the
+# correct reference client.
+#
+# Setup:
+#   sender  = 0xa94f5374...  (prefunded EOA, nonce 0)
+#   target  = CreateAddress(sender, 0) = 0x6295eE1B...
+#
+# The target is pre-loaded in genesis with {nonce:0, code:∅, storage:{1→1}}.
+# trigger.sh sends a tx-to-nil (CREATE) from sender with initcode that
+# deploys a 1-byte contract (0x02).
+#
+# After the trigger:
+#   erigon: eth_getCode(target) = "0x"   (collision → CREATE failed)
+#   reth:   eth_getCode(target) = "0x02" (no collision check → CREATE succeeded)
+
+participants:
+  - el_type: erigon
+    cl_type: lighthouse
+    count: 1
+    validator_count: 32
+  - el_type: reth
+    cl_type: lighthouse
+    count: 1
+    validator_count: 32
+
+network_params:
+  seconds_per_slot: 4
+  electra_fork_epoch: 0            # Prague
+  fulu_fork_epoch: 18446744073709551615
+
+  prefunded_accounts: '{"0xa94f5374Fce5edBC8E2a8697C15331677e6EbF0B": {"balance": "1000ETH"}}'
+
+  # Pre-load the collision target at the address that CreateAddress(sender, 0)
+  # resolves to. It has no code and no nonce — only storage slot 1 = 1.
+  # This is the exact shape of the F1 fuzzing vector in item62/README.md.
+  # Keep on ONE line — kurtosis shells it with literal \n which breaks jq.
+  additional_preloaded_contracts: '{"0x6295eE1B4F6dD65047762F924Ecd367c17eaBf8f": {"balance": "0", "code": "0x", "storage": {"0x0000000000000000000000000000000000000000000000000000000000000001": "0x0000000000000000000000000000000000000000000000000000000000000001"}, "nonce": 0, "secretKey": "0x"}}'
+
+additional_services:
+  - dora

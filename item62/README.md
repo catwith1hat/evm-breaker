@@ -1,6 +1,6 @@
 # Item #62 — CREATE / CREATE2 contract creation at Prague
 
-**Status:** divergence-found-pending-fuzzing — audited 2026-04-21.
+**Status:** divergence-confirmed — audited 2026-04-21; re-audited 2026-04-22 after go-ethereum pull.
 
 Six-client audit of the contract-creation pipeline at the Prague hard fork (CREATE / CREATE2 opcodes and tx-to-nil initiated creations). Surfaces compared:
 
@@ -23,33 +23,42 @@ Six-client audit of the contract-creation pipeline at the Prague hard fork (CREA
 
 ## D-class finding: revm/reth missing EIP-7610 storage-root collision check
 
-Prague mandates (EIP-7610, "Revert creation in case of non-empty storage") that a CREATE/CREATE2 collision must fire when *any* of nonce, code, **or storage_root** is non-empty on the target account. Five clients implement the three-condition check; revm (and therefore reth) checks **only two** — nonce and code-hash.
+EIP-7610 ("Revert creation in case of non-empty storage", part of Prague) requires that a CREATE/CREATE2 collision fire when *any* of nonce, code, **or storage_root** is non-empty on the target account. Four clients implement the full three-condition check generically; go-ethereum implements it as a hardcoded mainnet allowlist; revm (and therefore reth) does not implement it at all.
 
-| Client | File:line | Collision check |
-| --- | --- | --- |
-| go-ethereum | `core/vm/evm.go:458-464` | `GetNonce ≠ 0 ∨ contractHash ∉ {∅, EmptyCodeHash} ∨ storageRoot ∉ {∅, EmptyRootHash}` |
-| erigon | `execution/vm/evm.go:554` | `nonce ≠ 0 ∨ !contractHash.IsEmpty() ∨ hasStorage` |
-| besu | `evm/.../ContractCreationProcessor.java:121-125` | `nonce ≠ 0 ∨ !code.isEmpty() ∨ !isStorageEmpty()` |
-| nethermind | `Nethermind.State/WorldState.cs:313-319` | `IsContract ∨ !Nonce.IsZero ∨ !IsStorageEmpty` |
-| ethrex | `crates/vm/levm/src/account.rs:113-115` | `has_code() ∨ has_nonce() ∨ has_storage` |
-| **revm / reth** | **`crates/context/src/journal/inner.rs:529`** | **`code_hash ≠ KECCAK_EMPTY ∨ nonce ≠ 0`** (storage **not checked**) |
+| Client | File:line | Collision check | Scope |
+| --- | --- | --- | --- |
+| erigon | `execution/vm/evm.go:550-554` | `nonce ≠ 0 ∨ !contractHash.IsEmpty() ∨ hasStorage` | All chains |
+| besu | `evm/.../ContractCreationProcessor.java:124` | `nonce ≠ 0 ∨ !code.isEmpty() ∨ !isStorageEmpty()` | All chains |
+| nethermind | `Nethermind.State/WorldState.cs:318` | `IsContract ∨ !Nonce.IsZero ∨ !IsStorageEmpty` | All chains |
+| ethrex | `crates/vm/levm/src/account.rs:114` | `has_code() ∨ has_nonce() ∨ has_storage` | All chains |
+| go-ethereum | `core/vm/eip7610.go:89-98` | Hardcoded allowlist of 28 pre-Spurious-Dragon mainnet addresses | **Mainnet chainID=1 only** |
+| **revm / reth** | **`crates/context/src/journal/inner.rs:529`** | **`code_hash ≠ KECCAK_EMPTY ∨ nonce ≠ 0`** | **Storage never checked** |
 
-Corroborating evidence inside the revm/reth trees:
+### go-ethereum implementation note (re-audited 2026-04-22)
 
-- `reth/.github/scripts/hive/expected_failures.yaml:26-100` explicitly lists ~50 failing EIP-7610 state-test variants (`test_init_collision_*` `non-empty-balance` cases across Cancun/Paris/Shanghai/Prague/Osaka) with a comment acknowledging the gap: *"Requires hash collision on create2 address to target already deployed accounts with storage. ~20-30 such accounts exist from before the state-clear EIP."*
+The initial audit (2026-04-21) found go-ethereum checking `GetStorageRoot(address)` generically at `core/vm/evm.go:457`. After a `git pull` to HEAD (`6f02965aa`, v1.17.x), this was replaced with a call to `isEIP7610RejectedAccount` defined in `core/vm/eip7610.go`. The new implementation maintains a hardcoded allowlist of the 28 pre-Spurious-Dragon mainnet accounts that have `{nonce=0, code=∅, storage≠∅}`, keyed by chainID. For any chain not in the map (including all devnets and testnets), `isEIP7610RejectedAccount` unconditionally returns false.
+
+Practical consequences:
+- On **mainnet** (chainID=1): go-ethereum fires for all 28 allowlisted addresses, matching erigon/besu/nethermind/ethrex for every real-world case.
+- On **any other chain**: go-ethereum behaves identically to reth — the storage-root collision check never fires. Erigon, besu, nethermind, and ethrex still fire.
+- For **EF state-test fixtures**: the test addresses (`0xaf3ecba2…`, `0xe2b35478…`, `0xec2c6832…`) are not in the allowlist, so go-ethereum now fails these tests — the same outcome as revme/reth.
+
+### Corroborating evidence in the revm/reth trees
+
+- `reth/.github/scripts/hive/expected_failures.yaml` explicitly lists ~50 failing EIP-7610 state-test variants (`test_init_collision_*` across Cancun/Paris/Shanghai/Prague/Osaka) with the comment: *"Requires hash collision on create2 address to target already deployed accounts with storage. ~20-30 such accounts exist from before the state-clear EIP."*
 - `revm/bins/revme/src/cmd/blockchaintest.rs:1073-1085` and `revm/bins/revme/src/cmd/statetest/runner.rs:67-73` skip `paris/eip7610_create_collision` fixtures and `RevertInCreateInInit*.json`, `dynamicAccountOverwriteEmpty*.json`, `create2collisionStorage.json`.
 
 ### Reachability on canonical mainnet
 
-The ~25–28 pre-Spurious-Dragon accounts that have `storage_root ≠ ∅` while `nonce = 0` and `code = ∅` all live at *contract addresses* (keccak-derived). Hitting one with CREATE requires a `rlp(sender,nonce)` hash collision; hitting one with CREATE2 requires a `keccak(0xff‖sender‖salt‖initcodehash)` collision. Both are cryptographically infeasible under SHA-3-256 preimage resistance. **On canonical mainnet the divergence is unreachable in practice.**
+The 28 pre-Spurious-Dragon accounts that have `storage_root ≠ ∅` while `nonce = 0` and `code = ∅` all live at keccak-derived addresses. Hitting one with CREATE requires a `rlp(sender,nonce)` hash collision; hitting one with CREATE2 requires a `keccak(0xff‖sender‖salt‖initcodehash)` collision. Both are cryptographically infeasible under Keccak-256 preimage resistance. **On canonical mainnet the divergence is unreachable in practice.**
 
 ### Reachability off mainnet
 
-- **Genesis pre-allocs.** Any alt-L1, testnet, or devnet whose genesis places `{storage ≠ ∅, nonce = 0, code = ∅}` at an address then reachable by CREATE/CREATE2 (e.g. deterministic-deployment-proxy style keccak-derived addresses) will fork at first collision.
-- **EIP-2935 / EIP-4788 etc. predeploy addresses.** If a custom chain defines a predeploy at a sender-nonce-1 style address with non-empty storage but chooses to redeploy it via CREATE, revm/reth will silently overwrite where the other five clients exceptionally-halt.
-- **Ethereum Foundation state-test fixtures.** The reth/revm test runners already acknowledge the gap by skipping the relevant Hive/state-test corpus.
+- **Genesis pre-allocs.** Any alt-L1, testnet, or devnet whose genesis places `{storage ≠ ∅, nonce = 0, code = ∅}` at an address reachable by CREATE/CREATE2 will fork at first collision — between reth and erigon/besu/nethermind/ethrex. Go-ethereum will also miss the collision on non-mainnet chains.
+- **EIP-2935 / EIP-4788 predeploy addresses.** If a custom chain deploys a storage-bearing account at a deterministic address and later re-deploys via CREATE, reth (and go-ethereum on that chain) silently overwrite where erigon/besu/nethermind/ethrex exceptionally halt.
+- **Ethereum Foundation state-test fixtures.** The reth/revm test runners skip the relevant corpus. After the go-ethereum allowlist refactor, go-ethereum's `evm statetest` now also fails these fixtures.
 
-This is similar in shape to [item #52](../item52/README.md) (ethrex EIP-161 `!was_empty` deletion gate): a consensus deviation unreachable on canonical mainnet but reachable in test fixtures and custom-chain genesis. **D-class.**
+This is similar in shape to [item #52](../item52/README.md) (ethrex EIP-161 `!was_empty` deletion gate): a consensus deviation unreachable on canonical mainnet but reachable in test fixtures and custom-chain deployments. **D-class.**
 
 ---
 
@@ -150,7 +159,7 @@ Unanimous. Post-Homestead, insufficient gas for deposit → revert (geth `evm.go
 ## Fuzzing vectors
 
 **F1 — EIP-7610 collision on pre-existing storage-only account (primary).**
-Genesis pre-alloc: `{addr: 0x…, nonce: 0, code: 0x, storage: {0x1 → 0x1}}`. Tx sends CREATE2 to `addr` via deterministic-deployment-proxy pattern (or CREATE with sender-nonce such that `CreateAddress(sender, nonce) == addr`). **Expected fork:** revm/reth succeeds (overwrites storage), the other five exceptionally halt with `ContractAddressCollision`. Post-state diverges on deployed code, nonce, and storage slots. This is the primary D-class divergence flagged above.
+Genesis pre-alloc: `{addr: 0x…, nonce: 0, code: 0x, storage: {0x1 → 0x1}}`. Tx sends CREATE2 to `addr` via deterministic-deployment-proxy pattern (or CREATE with sender-nonce such that `CreateAddress(sender, nonce) == addr`). **Expected fork:** revm/reth succeeds (overwrites storage); erigon, besu, nethermind, ethrex exceptionally halt with `ContractAddressCollision`; go-ethereum also succeeds (storage check absent on non-mainnet chains). Post-state diverges between reth and erigon/besu/nethermind/ethrex. This is the primary D-class divergence flagged above.
 
 **F2 — EIP-7610 collision with code = empty, nonce = 0, storage ≠ ∅ via SSTORE in initcode that later collides.**
 Tx 1: deploy contract that SSTOREs then SELFDESTRUCTs (pre-Cancun, or at a chain where SELFDESTRUCT still zeroes storage). Tx 2 in same block: CREATE2 to the same address. Under Prague-with-EIP-6780 SELFDESTRUCT no longer wipes storage, so the account retains storage even when nonce/code are cleared. **Expected fork:** same shape as F1. The test-fixture name `dynamicAccountOverwriteEmpty` (skipped by revme) matches this shape.
@@ -187,6 +196,63 @@ Sender nonce at `2^64 − 1` (or the `maxNonce` the client enforces). All six mu
 
 ---
 
+## Live reproduction via in-tree state runners (2026-04-21; table updated 2026-04-22)
+
+Re-used the Ethereum Foundation fixture `GeneralStateTests/stCreate2/create2collisionStorageParis.json` (shipped in `ethrex/tooling/ef_tests/state/vectors/…`) — a CREATE2 whose derived address collides with a pre-existing `{balance=0x0a, nonce=0, code=0x, storage={0x00→0x01}}` account, exactly the F1 shape. Copied it to `item62/fixture/eip7610_collision_renamed.json` so revme's filename-based skip list does not elide it.
+
+The collision target addresses in the fixture (`0xaf3ecba2…`, `0xe2b35478…`, `0xec2c6832…`) are **not** in go-ethereum's `eip7610Accounts` allowlist, so the updated geth now also fails these fixture variants.
+
+| Client | Runner | Invocation | Result on Cancun+Prague (6 variants) |
+| --- | --- | --- | --- |
+| **revm** | `revme statetest` (v13.0.0, built from this tree) | `revm/target/release/revme statetest item62/fixture/eip7610_collision_renamed.json --json-outcome` | **FAIL** — `"pass": false`, `"evmResult": "Success: Return"` (CREATE2 succeeded, overwriting the pre-existing storage-only account), `stateRoot=0x9e0c81…a610` vs expected `0xd8ab13…de0f` — `StateRootMismatch` |
+| **go-ethereum** | `evm statetest` (v1.15.7-unstable, March 2025 snapshot) | `go-ethereum/build/bin/evm statetest …` | PASS — all 6 variants `"pass": true` (used generic `GetStorageRoot` check, since superseded by allowlist in v1.17.x) |
+| **go-ethereum** | `evm statetest` (v1.17.x, current HEAD) | `go-ethereum/build/bin/evm statetest …` | **FAIL** — fixture addresses not in allowlist; `isEIP7610RejectedAccount` returns false; same outcome as revme |
+| **erigon** | `evm statetest` (v3.5.0-dev) | `erigon/build/bin/evm statetest …` | PASS — all 6 variants `"pass": true`, generic `HasStorage` check fires regardless of chain or address |
+| **ethrex (levm)** | `ef_tests-state` (in-tree Rust test runner) | `… all-67eb…d3 --summary --paths --tests GeneralStateTests/stCreate2/create2collisionStorageParis.json --forks Prague,Cancun` | PASS — `2/2 (100.00%)` (Cancun 1/1, Prague 1/1) |
+| **ethrex re-run via revm** | same runner, `--revm` | `… --revm` | **FAIL** — six `Post-state root mismatch on REVM runner, line: 636` (`runner/revm_runner.rs:635-638`), `0 passed 1 failed` |
+
+The ethrex tree reproduces the divergence *in-tree*: the same fixture, same host process, same vectors directory — but swapping `levm` → its vendored `revm` backend flips the outcome from 6/6 pass to 0/6 pass, each failure a post-state-root mismatch. This is the cleanest possible proof that the divergence is in the revm collision predicate (`inner.rs:529`), not in test-harness plumbing.
+
+Raw revme JSON outcome for the F1 (data-index 0) case at Cancun:
+
+```
+{"stateRoot":"0x9e0c81a717e7c51d5b58a1046e1e926ae30eeb3ee61b6831cbcc03e69d49a610",
+ "logsRoot":"0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+ "output":"0x","gasUsed":85114,"pass":false,
+ "errorMsg":"state root mismatch: got 0x9e0c…a610, expected 0xd8ab…de0f",
+ "evmResult":"Success: Return","fork":"CANCUN","test":"create2collisionStorageParis","d":0,"g":0,"v":0}
+```
+
+`"evmResult": "Success: Return"` is the smoking gun: revm let the CREATE2 complete. Erigon and ethrex-levm return `ContractAddressCollision` at the same point — their state roots match the fixture because the pre-existing storage-only account is untouched and the CREATE2 caller just loses the gas + nonce bump.
+
+Besu and Nethermind not executed in this session (no pre-built evmtool/nethtest binary in-tree, and the Gradle/.NET bootstrap is out of scope for this verification pass). Code-path evidence for those two clients remains in the table above.
+
+---
+
+## Live kurtosis fork reproduction (2026-04-22)
+
+Reproduced as a **real consensus fork** on a two-client kurtosis devnet (erigon + reth, Prague, 32/32 validator split). Scripts live at [`kurtosis_demo/`](kurtosis_demo/):
+
+- `run.sh` boots the enclave with an F1-shaped genesis: sender `0xa94f5374…` pre-funded, target `0x6295eE1B…` (= `CreateAddress(sender, 0)`) pre-allocated as `{nonce: 0, code: ∅, storage: {1 → 1}}`.
+- `trigger.sh` sends a CREATE tx via **reth's** RPC (erigon rejects it at `eth_estimateGas` with `-32000 contract address collision`, proving the check fires there).
+- `observe.sh` reads `eth_getCode(target)` and `eth_getStorageAt(target, 1)` on both clients.
+
+Outcome on a working run:
+
+```
+erigon  code=0x     storage[1]=0x…01   (CREATE rejected, status=0x0, original storage preserved)
+reth    code=0x02   storage[1]=0x…01   (CREATE succeeded, 1-byte contract deployed)
+FORK — clients disagree on CREATE result (EIP-7610 storage-root check).
+```
+
+The two chains diverge at the block containing the tx — identical block hashes up to block *N−1*, different hashes from block *N* onward. Each client rejects the other's subsequent blocks; the network splits into two halves along the 50/50 validator stake.
+
+---
+
 ## Summary
 
-No arithmetic, address-derivation, or gas divergence at Prague. **One D-class consensus deviation** on the EIP-7610 storage-root condition of EIP-684 collision: revm/reth allows CREATE over a pre-existing `{storage ≠ ∅, nonce = 0, code = ∅}` account where geth/erigon/besu/ethrex/nethermind halt. Unreachable on canonical mainnet under keccak preimage resistance; reachable on custom chains, test fixtures, and any network whose genesis places storage at keccak-derived addresses. Twelve fuzzing vectors recorded.
+No arithmetic, address-derivation, or gas divergence at Prague. **One D-class consensus deviation** on the EIP-7610 storage-root condition of EIP-684 collision: revm/reth allows CREATE over a pre-existing `{storage ≠ ∅, nonce = 0, code = ∅}` account where erigon, besu, nethermind, and ethrex exceptionally halt.
+
+Go-ethereum's implementation changed between the March 2025 snapshot (generic `GetStorageRoot` check) and the current HEAD (hardcoded allowlist of 28 mainnet addresses, `core/vm/eip7610.go`). On mainnet go-ethereum and all other clients agree. On non-mainnet chains, go-ethereum now also skips the storage check, making it co-divergent with reth against erigon/besu/nethermind/ethrex.
+
+The divergence is **unreachable on canonical mainnet** under Keccak-256 preimage resistance. It is reachable on custom chains via genesis pre-alloc and in the EF state-test corpus (which erigon PASS / revme+reth FAIL). Reproduced live as a consensus fork on a kurtosis devnet — see [`kurtosis_demo/`](kurtosis_demo/). Twelve fuzzing vectors recorded.
