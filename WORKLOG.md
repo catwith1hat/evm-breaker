@@ -784,6 +784,8 @@ If pursued in sequence, the highest-value targets (plausible divergence × conse
 31. **EIP-7702 type-4 tx empty auth list & CREATE-type-4 rejection** (Prague-specific tx admission rules) → item #109 (no-divergence-pending-fuzzing; **hypothesis disconfirmed** — all six uniformly reject empty auth list and CREATE-as-type-4 with distinct error codes)
 32. **EIP-7702 auth signature low-s rule (EIP-2 enforcement)** (Prague-active) → item #110 (no-divergence-pending-fuzzing; **hypothesis disconfirmed** — all six enforce s ≤ secp256k1n/2 via different idioms with five distinct constant names)
 33. **EIP-7702 auth signature y_parity ∈ {0,1} enforcement** (Prague-active, follow-up to #110) → item #111 (no-divergence-pending-fuzzing; **hypothesis disconfirmed** — all six reject y_parity > 1 via different idioms)
+34. **EIP-2718 typed transaction RLP boundary at Prague** → item #112 (**potential-divergence-flagged on erigon AA type 0x05**; needs chainspec verification)
+35. **EIP-7702 multi-auth-same-authority last-valid-wins** (Prague-active) → item #113 (no-divergence-pending-fuzzing; all six iterate forward, fresh state per iteration, no rollback on intermediate failure, re-delegation allowed)
 
 These are candidates for items #79 onward, not findings.
 
@@ -1095,6 +1097,15 @@ Finding: **erigon supports `AccountAbstractionTxType = 0x05`** at `execution/typ
 **Recommendation**: verify erigon Ethereum mainnet chainspec rejects type 0x05 at Prague.
 **Adjacent untouched Prague-active**: (1) Receipt cumulativeGasUsed accumulation; (2) Block size limits; (3) EIP-7702 auth tuple processing order (last-valid wins).
 See [item112/README.md](item112/README.md).
+
+### 113. EIP-7702 multi-auth-same-authority last-valid-wins semantics
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-30. **Hypothesis disconfirmed.** **Prague-active**. **Builds on:** items #82, #100, #101, #109, #110, #111.
+Cross-client audit of EIP-7702 auth list with multiple tuples for same authority. Spec: forward iteration, each must have next nonce in sequence, last valid auth's target wins on code field, intermediate failures don't roll back prior valid auths.
+Hypotheses H1–H4 (forward order, fresh authority state per iteration, no rollback on intermediate failure, re-delegation allowed for already-7702-delegated).
+Finding: **Hypothesis disconfirmed.** All six clients implement correctly. H1 forward iteration: revm `pre_execution.rs:228`, geth `state_transition.go:527`, erigon `txn_executor.go:733`, ethrex `utils.rs:287`. H2 fresh state per iteration via `load_account_with_code_mut` / `state.GetCode`/`GetNonce` / `db.get_account` — each iter sees prior bumps. H3 no rollback: all use `continue` on failure; geth has explicit comment "Note errors are ignored, we simply skip invalid authorizations here." H4 re-delegation: all six allow if existing code IS a 7702 designator (not "has code"). Concrete sequence: 3 sequential auths from authority A produce A.code = designator(T3), A.nonce = N+4. "Skip middle" with bad nonce in tuple 2: tuple 1 succeeds (T1, N+2), tuple 2 skipped, tuple 3 valid (matches new nonce N+2 → T3, N+3). All six produce same end state. Completes EIP-7702 auth-processing semantics audit suite (items #100, #101, #109, #110, #111, #113).
+**Adjacent untouched Prague-active**: (1) Receipt cumulativeGasUsed accumulation; (2) Block size limits; (3) System-call gas accounting variations.
+See [item113/README.md](item113/README.md).
 
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
