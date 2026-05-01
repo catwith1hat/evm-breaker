@@ -786,6 +786,7 @@ If pursued in sequence, the highest-value targets (plausible divergence × conse
 33. **EIP-7702 auth signature y_parity ∈ {0,1} enforcement** (Prague-active, follow-up to #110) → item #111 (no-divergence-pending-fuzzing; **hypothesis disconfirmed** — all six reject y_parity > 1 via different idioms)
 34. **EIP-2718 typed transaction RLP boundary at Prague** → item #112 (**potential-divergence-flagged on erigon AA type 0x05**; needs chainspec verification)
 35. **EIP-7702 multi-auth-same-authority last-valid-wins** (Prague-active) → item #113 (no-divergence-pending-fuzzing; all six iterate forward, fresh state per iteration, no rollback on intermediate failure, re-delegation allowed)
+36. **Per-tx gasUsed with EIP-3529 refund + EIP-7623 floor** (Prague-active, receipts root) → item #114 (no-divergence-pending-fuzzing; **hypothesis disconfirmed** — all six compute `max(floor, spent - refund)` with refund quotient 5, uniform formula and order)
 
 These are candidates for items #79 onward, not findings.
 
@@ -1106,6 +1107,14 @@ Hypotheses H1–H4 (forward order, fresh authority state per iteration, no rollb
 Finding: **Hypothesis disconfirmed.** All six clients implement correctly. H1 forward iteration: revm `pre_execution.rs:228`, geth `state_transition.go:527`, erigon `txn_executor.go:733`, ethrex `utils.rs:287`. H2 fresh state per iteration via `load_account_with_code_mut` / `state.GetCode`/`GetNonce` / `db.get_account` — each iter sees prior bumps. H3 no rollback: all use `continue` on failure; geth has explicit comment "Note errors are ignored, we simply skip invalid authorizations here." H4 re-delegation: all six allow if existing code IS a 7702 designator (not "has code"). Concrete sequence: 3 sequential auths from authority A produce A.code = designator(T3), A.nonce = N+4. "Skip middle" with bad nonce in tuple 2: tuple 1 succeeds (T1, N+2), tuple 2 skipped, tuple 3 valid (matches new nonce N+2 → T3, N+3). All six produce same end state. Completes EIP-7702 auth-processing semantics audit suite (items #100, #101, #109, #110, #111, #113).
 **Adjacent untouched Prague-active**: (1) Receipt cumulativeGasUsed accumulation; (2) Block size limits; (3) System-call gas accounting variations.
 See [item113/README.md](item113/README.md).
+
+### 114. Per-tx gasUsed with EIP-3529 refund + EIP-7623 floor at Prague
+
+**Status:** no-divergence-pending-fuzzing — audited 2026-04-30. **Hypothesis disconfirmed.** **Prague-active**. **Direct receipts root impact.**
+Cross-client audit of per-tx `gasUsed` computation feeding `cumulativeGasUsed` in receipt RLP. Three components: EIP-3529 refund cap (`refund ≤ gasSpent / 5`), EIP-7623 floor cost (`floorDataGas = TxGas + tokens × 10`), and the final `max(floor, gasSpent - refund)` formula with refund-first / floor-second ordering.
+Finding: **Hypothesis disconfirmed.** All six identical formula. geth `core/state_transition.go:548-563` `peakGasUsed = gasUsed(); calcRefund(); if Prague then if used < floorDataGas charge difference; if peakGasUsed < floorDataGas then peakGasUsed = floorDataGas`. erigon `execution/protocol/txn_executor.go:621/625/640` direct `txnGasUsed = max(intrinsicGasResult.FloorGasCost, txnGasUsedB4Refunds - refund)`. besu `MainnetTransactionProcessor.java` `Math.max(floor, executionGasUsed - executionRefund)`. nethermind composes via `CalculateFloorCost(tokens, spec)` then max formula. ethrex `crates/vm/levm/src/utils.rs:550-560` `max(floor, spent - refund)`. All six use refund quotient 5 (`RefundQuotientEIP3529` / `MaxRefundQuotient`). Order uniform: refund applied first, then floor max-check. No divergence on receipts root from gasUsed inputs. cumulativeGasUsed accumulates left-to-right in tx order across all six. Cross-cuts items #87 (intrinsic gas), #93 (EIP-7623 floor).
+**Adjacent untouched Prague-active**: (1) Block size limits; (2) System-call gas accounting at block level; (3) Receipt RLP type-prefix encoding for typed transactions.
+See [item114/README.md](item114/README.md).
 
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
