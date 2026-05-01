@@ -1087,6 +1087,15 @@ Finding: **Hypothesis disconfirmed.** All six enforce. geth `crypto/crypto.go:24
 **Adjacent Prague-active consensus paths still untouched**: (1) Receipt cumulativeGasUsed accumulation across typed transactions; (2) EIP-2718 typed transaction RLP boundary (trailing bytes, type byte 0x00 ambiguity, reserved 0xc0+); (3) EIP-7702 auth tuple processing order (last-valid wins); (4) block.gas_limit validation; (5) EIP-7691 blob constants re-audit.
 See [item111/README.md](item111/README.md).
 
+### 112. EIP-2718 typed transaction RLP boundary at Prague
+
+**Status:** **potential-divergence-flagged on erigon AA type 0x05** — audited 2026-04-30. **Prague-active consensus surface**.
+Cross-client audit of EIP-2718 typed transaction dispatch. At Prague: valid types 0x01–0x04 (AccessList, DynamicFee, Blob, SetCode); types 0x05–0x7f reserved; ≥0xc0 = legacy RLP-list.
+Finding: **erigon supports `AccountAbstractionTxType = 0x05`** at `execution/types/transaction.go:235` (RIP-7560 Account Abstraction). Other five clients reject 0x05 with TxTypeNotSupported. **Potential divergence at reachability A** if a tx with type 0x05 lands in a Prague mainnet block — erigon parses, others reject. Needs verification of erigon's mainnet chainspec gating. On Polygon (also uses erigon) AA is enabled by design. All six uniform on: (1) trailing bytes — strict RLP decoders reject; (2) type byte 0x00 — falls to default → ErrTxTypeNotSupported; (3) types 0x06–0x7f — uniform reject.
+**Recommendation**: verify erigon Ethereum mainnet chainspec rejects type 0x05 at Prague.
+**Adjacent untouched Prague-active**: (1) Receipt cumulativeGasUsed accumulation; (2) Block size limits; (3) EIP-7702 auth tuple processing order (last-valid wins).
+See [item112/README.md](item112/README.md).
+
 ## Erigon v3.0.0-beta1-3506-gc17602c771 full source re-audit (2026-04-20)
 
 Re-ran the complete items #1–#54 audit against the updated erigon tree at commit `c17602c77175ad4c2ac0143761f74d86448be03d` by reading the current source (not by diffing against prior revisions). All prior erigon findings are reconfirmed; no regressions found.
