@@ -1,6 +1,6 @@
 # Item #90 — EIP-2935 fork-activation block (S5.1)
 
-**Status:** no-divergence-pending-fuzzing + structural-deviations-flagged + dormant-divergence-on-syscall-revert — audited 2026-04-30.
+**Status:** no-divergence-pending-fuzzing + **syscall-revert-divergence-confirmed** (EVM-bypass vs EVM-call split) — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`).
 
 **Hypothesis correction:** The S5.1 wording said "BLOCKHASH(N-1) at block N transitions
 from in-memory chain lookup to contract-SLOAD." This is **false at Prague**. Besu
@@ -531,3 +531,33 @@ BLOCKHASH source switch at Prague.
 3. **Future EIP-7709 activation**: when scheduled, re-audit BLOCKHASH source
    switch. The transition from in-memory (256 lookback) to contract storage
    (256 lookback at EIP-7709, not 8191) requires careful coordination.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Fixture at `fixture/test_2935_revert.json` (blockchain test, `Prague` network).
+
+**Setup**: EIP-2935 history storage contract (`0x0000F908...`) is pre-deployed with
+`REVERT` (`0xFD`) bytecode. Block 1 triggers `ProcessParentBlockHash` → system call
+to the 2935 contract → REVERT.
+
+Block 1 `stateRoot` = erigon's computed state (after direct write: slot 0 = genesisHash).
+
+**Results** — confirming the EVM-bypass vs EVM-call divergence:
+
+| Client | Result | Behavior |
+|---|---|---|
+| **erigon** | **FAIL** (accepts) | `StoreBlockHashesEip2935` bypasses EVM → direct `SetState` → REVERT irrelevant → stateRoot matches |
+| **nethermind** | **CRASH** (accepts, then differences) | `BlockhashStore.cs` direct write → same as erigon |
+| **geth** | **CRASH** (`panic: stack underflow`) | `ProcessParentBlockHash` calls EVM → REVERT → `if err != nil { panic(err) }` |
+| **besu** | **CRASH** (`RuntimeException: System call halted: Stack underflow`) | `SystemCallProcessor` calls EVM → REVERT → throws RuntimeException |
+| **revme/reth** | **PASS** (rejects) | Strict |
+| **ethrex** | **PASS** (rejects) | Strict (possibly stateRoot mismatch with the erigon-computed root) |
+
+**Key finding**: The divergence splits along the EVM-bypass vs EVM-call axis:
+- Erigon and nethermind **bypass the EVM** for EIP-2935 → REVERT bytecode is irrelevant → they silently write to storage and produce the correct state
+- Geth and besu **call the EVM** → REVERT propagates → geth panics; besu throws
+- Revme/reth and ethrex are strict and reject
+
+**Reachability**: synthetic Prague chain where the EIP-2935 contract is replaced with reverting bytecode. Not reachable on canonical mainnet (canonical bytecode cannot revert on SYSTEM_ADDRESS calls).
