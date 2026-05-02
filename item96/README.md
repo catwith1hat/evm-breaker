@@ -1,6 +1,6 @@
 # Item #96 — Withdrawal to CREATE2'd address in same block (S8.6)
 
-**Status:** no-divergence-on-mainline + **potential-divergence-flagged** on zero-amount withdrawals — audited 2026-04-30.
+**Status:** no-divergence-on-mainline + **divergence-confirmed** on zero-amount withdrawal to pre-existing empty account (ethrex-only, 5-vs-1) — audited 2026-04-30; re-audited 2026-05-02 with fixtures.
 
 **Builds on:** items #88 (S2.2 SELFDESTRUCT semantics), #95 (S8.7 cross-tx state).
 
@@ -456,3 +456,44 @@ post-withdrawal empty-account clearing** to match besu's pattern, OR
 4. **EF state-test coverage**: zero-amount withdrawal vectors are absent
    from the standard suite. Adding them would force convergence across
    clients.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Two fixtures in `fixture/`:
+
+### test_zero_amount_withdrawal.json — NEGATIVE RESULT (no divergence)
+Fresh-address case: zero-amount withdrawal to an address with no prior state.
+**All six clients PASS** — the README's original analysis of nethermind was
+incomplete. Nethermind's `StateProvider.Commit` applies EIP-158 at commit time:
+`if IsEip158Enabled && account.IsEmpty && !isGenesis → SetState(null)`. The
+`ChangeType.New` branch (`StateProvider.cs:561`) explicitly skips writing empty
+accounts when EIP-158 is active. So nethermind does NOT persist the zero-balance
+account. All clients converge on the empty state root.
+
+### test_preexisting_empty_account_withdrawal.json — REAL DIVERGENCE
+Pre-existing empty account + zero-amount withdrawal.
+
+Genesis pre-state: account A = {nonce:0, balance:0, code:0x} (empty but present).
+Block 1: withdrawal {A, amount=0}, no transactions. Block stateRoot = empty trie.
+
+| Client | Result | Mechanism |
+|---|---|---|
+| geth | **PASS** | `AddBalance(A,0)` touches A; `IntermediateRoot Finalise(true)` → A deleted |
+| erigon | **PASS** | Same pattern |
+| besu | **PASS** | `getOrCreate(A)+incrementBalance(0)+clearAccountsThatAreEmpty()` → A deleted |
+| nethermind | **PASS** | `AddToBalance(A,0)` Touch/Update; `Commit: IsEip158&&IsEmpty → SetState(null)` → A deleted |
+| revme | **PASS** | harness |
+| **ethrex** | **FAIL** — `StateRootMismatch` | `filter(amount > 0)` at `levm/mod.rs:1913` SKIPS A entirely; A never touched; EIP-161 never fires; A remains in trie → different state root |
+
+**Root cause**: ethrex's `process_withdrawals` filters out zero-amount entries
+before even loading the account. The EIP-161 empty-account deletion requires the
+account to be *touched* first — since ethrex never touches A, the deletion never
+fires. All other clients touch A via `AddBalance(A,0)` (or equivalent), which
+marks it dirty and causes the EIP-161 cleanup to fire at commit.
+
+**Cross-cut with item #52**: this is the same ethrex `!was_empty` guard divergence
+class surfaced via a different code path. Item #52 exposed ethrex retaining
+pre-existing empty accounts after transactions; item #96 exposes the same via
+zero-amount withdrawals.
