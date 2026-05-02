@@ -1,6 +1,6 @@
 # Item #86 — EIP-4788 beacon root ring-buffer aliasing (S5.2)
 
-**Status:** no-divergence-pending-fuzzing + **potential-divergence-flagged** on besu halt-handling — audited 2026-04-22.
+**Status:** no-divergence on ring-buffer aliasing + **halt-handling-divergence-confirmed** (3-vs-2 split: geth/erigon/ethrex tolerant; besu/reth strict) — audited 2026-04-22; reproduced 2026-05-02 (`fixture/`).
 
 ## Question
 
@@ -418,3 +418,32 @@ would have to originate in the EVM executor itself, which is covered by the gene
 differential-test coverage.
 
 No code changes warranted.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Fixture at `fixture/test_4788_revert.json` (blockchain test, `Cancun` network).
+
+**Setup**: The EIP-4788 beacon root contract (`0x000F3df...`) is pre-deployed with
+`REVERT` (`0xFD`) bytecode in the genesis. Block 1 is a minimal Cancun block with
+no transactions — the 4788 system call fires on every Cancun+ block.
+
+**Results** (3-vs-2 split, different from initial 1-vs-5 prediction):
+
+| Client | Result | Behavior |
+|---|---|---|
+| **geth** | **FAIL** (accepts) | `_, _, _ = evm.Call(...)` — error silently discarded |
+| **erigon** | **FAIL** (accepts) | `log.Warn()` + continues |
+| **ethrex** | **FAIL** (accepts) | `report.result` not inspected for 4788 |
+| **revme/reth** | **PASS** (rejects) | reth harness is strict — rejects block |
+| **besu** | **CRASHES** | `RuntimeException` from `SystemCallProcessor.java:185` propagates through `AbstractBlockProcessor` and crashes the `evmtool block-test` runner |
+
+The initial audit predicted besu-only strict (1-vs-5). Live testing revealed that
+revme/reth's harness is also strict (reth fails blocks when the 4788 system call reverts).
+
+**Root cause** (geth side): `ProcessBeaconBlockRoot` at `state_processor.go:244-269`
+explicitly uses `_, _, _ = evm.Call(...)`, discarding the error return. This is
+documented in a comment ("EIP-4788 is explicitly tolerant"). The analogous
+`ProcessParentBlockHash` (EIP-2935) at `:271-299` panics on error, creating
+an asymmetry between the two system-call handlers.
