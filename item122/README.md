@@ -529,3 +529,143 @@ all layers for `parentBeaconBlockRoot`.
 5. **Cross-client consistency check**: compare each client's set of
    fork-gated header-field validations. Identify gaps. Submit
    defensive PRs to permissive clients.
+
+---
+
+## Defensive patch designs (2026-05-02)
+
+The fixture (`fixture/test_parentBeaconBlockRoot_missing.json`) confirmed:
+besu FAIL (accepts Cancun block missing `parentBeaconBlockRoot`); all other
+five PASS. Below are concrete patch designs for besu and nethermind. Both
+are defence-in-depth patches — they don't affect mainnet canonical blocks
+(CL always produces correctly-formed blocks) but close the adversarial gap.
+
+### besu
+
+**Files to edit**:
+1. `besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/headervalidationrules/ParentBeaconBlockRootRule.java` — **new file**
+2. `besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/headervalidationrules/NoParentBeaconBlockRootRule.java` — **new file**
+3. `besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetBlockHeaderValidator.java` — add rules
+4. `besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetProtocolSpecs.java` — wire rules
+
+**New file 1** — `ParentBeaconBlockRootRule.java`:
+
+```java
+// Requires parentBeaconBlockRoot to be present (Cancun+).
+public class ParentBeaconBlockRootRule implements DetachedBlockHeaderValidationRule {
+  @Override
+  public boolean validate(final BlockHeader header, final BlockHeader parent) {
+    if (header.getParentBeaconBlockRoot().isEmpty()) {
+      LOG.info("Invalid block header: missing parentBeaconBlockRoot at Cancun+");
+      return false;
+    }
+    return true;
+  }
+}
+```
+
+**New file 2** — `NoParentBeaconBlockRootRule.java`:
+
+```java
+// Requires parentBeaconBlockRoot to be absent (pre-Cancun).
+public class NoParentBeaconBlockRootRule implements DetachedBlockHeaderValidationRule {
+  @Override
+  public boolean validate(final BlockHeader header, final BlockHeader parent) {
+    if (header.getParentBeaconBlockRoot().isPresent()) {
+      LOG.info("Invalid block header: unexpected parentBeaconBlockRoot before Cancun");
+      return false;
+    }
+    return true;
+  }
+}
+```
+
+**Wiring diff** in `MainnetBlockHeaderValidator.java`:
+
+```diff
+  public static BlockHeaderValidator.Builder noBlobBlockHeaderValidator(...) {
+    return mergeBlockHeaderValidator(feeMarket, gasCalculator, gasLimitCalculator)
++       .addRule(new NoParentBeaconBlockRootRule())
+        .addRule(new NoBlobRule());
+  }
+
+  public static BlockHeaderValidator.Builder blobAwareBlockHeaderValidator(...) {
+    return mergeBlockHeaderValidator(feeMarket, gasCalculator, gasLimitCalculator)
++       .addRule(new ParentBeaconBlockRootRule())
+        .addRule(new BlobGasValidationRule(gasCalculator, gasLimitCalculator));
+  }
+```
+
+`noBlobBlockHeaderValidator` is used at Shanghai (pre-Cancun). Adding
+`NoParentBeaconBlockRootRule` covers H3. `blobAwareBlockHeaderValidator`
+is used at Cancun+. Adding `ParentBeaconBlockRootRule` covers H2.
+
+**Regression risk**: zero on canonical mainnet — every post-merge block
+received from a spec-compliant CL already has `parentBeaconBlockRoot`
+at Cancun+ and lacks it pre-Cancun. The EF blockchain test suite has no
+fixtures that intentionally omit `parentBeaconBlockRoot` at Cancun+.
+
+**Tests to add**: mirror the existing `NoBlobRuleTest.java` pattern:
+- Cancun block without `parentBeaconBlockRoot` → validation fails.
+- Pre-Cancun block with `parentBeaconBlockRoot` → validation fails.
+- Canonical blocks → validation passes.
+
+---
+
+### nethermind
+
+**File to edit**:
+`nethermind/src/Nethermind/Nethermind.Consensus/Validators/HeaderValidator.cs`
+
+**Add `ValidateParentBeaconBlockRoot` method** (parallel to
+`ValidateRequestsHash` lines 108-129 and `ValidateBlobGasFields` lines
+340-384):
+
+```diff
++        protected virtual bool ValidateParentBeaconBlockRoot(
++            BlockHeader header, IReleaseSpec spec, ref string? error)
++        {
++            if (spec.IsEip4788Enabled)   // Cancun+: field REQUIRED
++            {
++                if (header.ParentBeaconBlockRoot is null)
++                {
++                    if (_logger.IsWarn) _logger.Warn("ParentBeaconBlockRoot field is not set.");
++                    error = BlockErrorMessages.MissingParentBeaconBlockRoot;
++                    return false;
++                }
++            }
++            else                         // pre-Cancun: field DISALLOWED
++            {
++                if (header.ParentBeaconBlockRoot is not null)
++                {
++                    if (_logger.IsWarn) _logger.Warn("ParentBeaconBlockRoot should not have value.");
++                    error = BlockErrorMessages.ParentBeaconBlockRootNotEnabled;
++                    return false;
++                }
++            }
++            return true;
++        }
+```
+
+**Wire into the validation chain** (add after `ValidateRequestsHash` at line 100):
+
+```diff
+                   && ValidateRequestsHash(header, spec, ref error)
++                  && ValidateParentBeaconBlockRoot(header, spec, ref error)
+                   && ValidateBlockAccessListHash(header, spec, ref error)
+```
+
+**Add error messages** to `BlockErrorMessages.cs`:
+
+```diff
++    public const string MissingParentBeaconBlockRoot = "ParentBeaconBlockRoot field is not set.";
++    public const string ParentBeaconBlockRootNotEnabled = "ParentBeaconBlockRoot field should not have value.";
+```
+
+**Regression risk**: same as besu — zero on canonical mainnet. The
+`IsEip4788Enabled` flag matches the existing gate used by
+`BeaconBlockRootHandler.cs:27` (`spec.IsBeaconBlockRootAvailable`
+which is `spec.IsEip4788Enabled`).
+
+**Tests to add**: parallel to `ValidateRequestsHashTests` — exercise both
+Cancun+ missing and pre-Cancun present via `HeaderValidatorTests`.
