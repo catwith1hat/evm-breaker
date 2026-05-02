@@ -1,6 +1,6 @@
 # Item #107 — EIP-7002/7251 withdrawal & consolidation request bytes layout
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-30. **Hypothesis disconfirmed.**
+**Status:** no-divergence on byte handling + **dormant-divergence-confirmed** on empty-code pre-check gap (geth 1-vs-4) — audited 2026-04-30; re-audited 2026-05-02 with code-level reproducer.
 
 **Builds on:** items #105 (EIP-7685 hash composition), #106 (EIP-6110 deposit log
 parsing), #86 (EIP-4788 system call), #90 (EIP-2935 system call).
@@ -375,3 +375,39 @@ on T2.3.
 
 4. **Adjacent audit (next)**: EIP-2718 typed transaction RLP edge
    cases — type-3 / type-4 tx parsing.
+
+---
+
+## Live reproduction — empty-code pre-check divergence (2026-05-02)
+
+`fixture/empty_code_check.go` (run from `go-ethereum/`) directly demonstrates
+the geth empty-code pre-check gap:
+
+```
+geth processRequestsSystemCall (state_processor.go:313-347):
+  codeSize=0 → no pre-check → evm.Call returns (empty, nil)
+  → len(ret)==0 → skip → nil → ACCEPT
+
+erigon DequeueWithdrawalRequests7002 (eip7002.go:29-36):
+  codeSize=0 → "[EIP-7002] Syscall failure: Empty Code" → REJECT
+```
+
+**Divergence confirmed** (1-vs-4): geth accepts a Prague block on a synthetic
+chain where the 7002/7251 contracts are not deployed; erigon/besu/nethermind/
+ethrex reject.
+
+**Why standard EF blockchain tests can't show this**: Erigon's blocktest
+framework (`execmoduletester`, line 519) calls `InitPraguePreDeploys()` which
+unconditionally deploys the 7002/7251 contracts before processing any block.
+Geth's blocktest does NOT auto-deploy — it uses only what's in `pre`. Running
+the blockchain test fixture (`test_empty_system_contract.json`) with both shows:
+- geth FAILS (accepts block; test expected rejection) — correct divergence
+- erigon also FAILS (accepts block; contracts were auto-deployed by framework)
+
+The test fixture `test_empty_system_contract.json` is still useful for geth alone
+(confirms geth silently accepts), but cannot demonstrate the erigon divergence via
+the blockchain test format.
+
+**Reachability**: any synthetic Prague chain that does not pre-deploy the EIP-7002
+and EIP-7251 system contracts. On canonical mainnet these are always present.
+Reachability D.
