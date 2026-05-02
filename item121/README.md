@@ -1,6 +1,6 @@
 # Item #121 — Block header `withdrawalsRoot` fork-gating at Prague
 
-**Status:** **dormant-divergence-on-malformed-block** (5-vs-1 strictness split — only ethrex permissive) — audited 2026-05-02. **Correction 2026-05-02**: initial audit incorrectly classified geth as permissive — geth's `consensus/beacon/consensus.go:248-253` is strict bidirectional, the body-level check at `core/block_validator.go:74-86` is supplementary not primary. Updated split is 5-vs-1.
+**Status:** **dormant-divergence-on-malformed-block** (5-vs-1 strictness split — only ethrex permissive) — audited 2026-05-02; reproduced 2026-05-02 (`fixture/`). **Correction 2026-05-02**: initial audit incorrectly classified geth as permissive — geth's `consensus/beacon/consensus.go:248-253` is strict bidirectional, the body-level check at `core/block_validator.go:74-86` is supplementary not primary. Updated split is 5-vs-1.
 
 **Builds on:** item #108 (`requestsHash` fork-gating audit class). **Same audit class** identified there as systematic.
 
@@ -487,3 +487,22 @@ in-depth against malformed-block injection.
 5. **Systematic audit suite**: deploy a header-field-fork-gating
    regression test for each new-at-fork-X header field. Each is a
    consensus-critical surface, and the divergence rate appears high.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Fixtures at `fixture/` — built with `gen_fixture.py` + `genesis_hashes.go`.
+
+| Test | Network | Block 1 | Result |
+|---|---|---|---|
+| T2.1 (missing withdrawalsRoot) | Shanghai | 3-element block (no withdrawals list in body) + 16-field header | geth/erigon/besu/nethermind/revme: **PASS**; ethrex: **FAIL** |
+| T2.2 (unexpected withdrawalsRoot) | London | 3-element + 17-field header with withdrawalsRoot | geth/erigon/besu/nethermind: **PASS**; ethrex: skipped (London < Merge) |
+
+**Key implementation detail (T2.1)**: To trigger ethrex's permissive `(None, None)` arm in `validate_block_body` (`block.rs:729`), BOTH the header `withdrawalsRoot` field AND the body `withdrawals` list must be `None`. In the EF blockchain test format, the block must have:
+1. A 16-field header (no withdrawalsRoot → decoded as `None`)
+2. `rlp_decoded.withdrawals: null` (not `[]`) → ethrex deserializes as `None`
+
+Setting `withdrawals: []` in JSON produces `Some([])`, which triggers the `_` arm (error) rather than `(None, None)`. The raw block RLP uses 3 elements (no withdrawals list) to match.
+
+Other clients reject at: geth `consensus/beacon/consensus.go:248-250` "missing withdrawalsHash"; erigon `merge.go:330-332`; besu `AllowedWithdrawals.validateWithdrawals`; nethermind `BlockValidator MissingWithdrawals`.
