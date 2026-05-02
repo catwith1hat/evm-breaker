@@ -1,6 +1,6 @@
 # Item #121 — Block header `withdrawalsRoot` fork-gating at Prague
 
-**Status:** **dormant-divergence-on-malformed-block** (4-vs-2 strictness split) — audited 2026-05-02.
+**Status:** **dormant-divergence-on-malformed-block** (5-vs-1 strictness split — only ethrex permissive) — audited 2026-05-02. **Correction 2026-05-02**: initial audit incorrectly classified geth as permissive — geth's `consensus/beacon/consensus.go:248-253` is strict bidirectional, the body-level check at `core/block_validator.go:74-86` is supplementary not primary. Updated split is 5-vs-1.
 
 **Builds on:** item #108 (`requestsHash` fork-gating audit class). **Same audit class** identified there as systematic.
 
@@ -41,33 +41,48 @@ H1 satisfied. **H2 partially satisfied (4/6 strict).** H3 partially
 satisfied (3-4/6 strict). **Hypothesis H4 partially confirmed**:
 permissive set differs slightly from #108.
 
-### geth (`core/block_validator.go:74-86`)
+### geth (`consensus/beacon/consensus.go:246-253` + `core/block_validator.go:74-86`)
+
+**Header validator** (`consensus/beacon/consensus.go:246-253`, run via
+`Beacon.VerifyHeader` for all post-merge blocks):
+
+```go
+// Verify existence / non-existence of withdrawalsHash.
+shanghai := chain.Config().IsShanghai(header.Number, header.Time)
+if shanghai && header.WithdrawalsHash == nil {
+    return errors.New("missing withdrawalsHash")
+}
+if !shanghai && header.WithdrawalsHash != nil {
+    return fmt.Errorf("invalid withdrawalsHash: have %x, expected nil", header.WithdrawalsHash)
+}
+```
+
+**Body validator** (`core/block_validator.go:74-86`):
 
 ```go
 // Withdrawals are present after the Shanghai fork.
 if header.WithdrawalsHash != nil {
-    // Withdrawals list must be present in body after Shanghai.
     if block.Withdrawals() == nil {
         return errors.New("missing withdrawals in block body")
     }
     if hash := types.DeriveSha(block.Withdrawals(), trie.NewStackTrie(nil)); hash != *header.WithdrawalsHash {
-        return fmt.Errorf("withdrawals root hash mismatch (header value %x, calculated %x)", *header.WithdrawalsHash, hash)
+        return fmt.Errorf("withdrawals root hash mismatch ...")
     }
 } else if block.Withdrawals() != nil {
-    // Withdrawals are not allowed prior to Shanghai fork
     return errors.New("withdrawals present in block body")
 }
 ```
 
-- ✓ H1: validates when both present (line 80-82).
-- ✗ **H2 NOT enforced**: a Prague block with `WithdrawalsHash == nil`
-  AND `block.Withdrawals() == nil` passes silently. The validator does
-  not check that Shanghai/Prague REQUIRES `WithdrawalsHash`.
-- ✗ **H3 NOT enforced** at this layer: validates only that body+header
-  agreement matches, not fork-gating.
+- ✓ H1: body validator validates when both present.
+- ✓ **H2 enforced** at HEADER validator (line 248-250): `shanghai &&
+  WithdrawalsHash == nil` → "missing withdrawalsHash".
+- ✓ **H3 enforced** at HEADER validator (line 251-253): `!shanghai &&
+  WithdrawalsHash != nil` → "invalid withdrawalsHash".
 
-**Geth permissive on H2 + H3.** Same pattern as #108 for
-`requestsHash`.
+**Geth strict bidirectional via `consensus/beacon/consensus.go`.**
+Different from `requestsHash` (item #108) — geth does NOT have an
+analogous strict check for `RequestsHash` in beacon/consensus.go,
+which is why #108 found geth permissive on requestsHash.
 
 ### erigon (`execution/protocol/rules/merge/merge.go:330-337`)
 
@@ -266,16 +281,15 @@ Reth (the harness) handles header validation:
 | Client | H1 root match | H2 Shanghai+ required | H3 pre-Shanghai disallowed |
 |---|---|---|---|
 | revm/reth | ✓ harness | ✓ harness | ✓ harness |
-| geth | ✓ | ✗ NOT enforced | ✗ NOT enforced |
+| geth | ✓ | ✓ "missing withdrawalsHash" | ✓ "invalid withdrawalsHash" |
 | erigon | ✓ | ✓ explicit error | ✓ ErrUnexpectedWithdrawals |
 | besu | ✓ | ✓ AllowedWithdrawals strategy | ✓ ProhibitedWithdrawals strategy |
 | nethermind | ✓ | ✓ MissingWithdrawals error | ✓ WithdrawalsNotEnabled error |
 | ethrex | ✓ when both Some | ✗ `(None, None)` arm passes | ✓ partial via `(Some, None)` arm |
 
 **Strictness tiers**:
-- **Strict bidirectional** (4 clients): erigon, besu, nethermind, revm/reth.
+- **Strict bidirectional** (5 clients): geth, erigon, besu, nethermind, revm/reth.
 - **Strict H1 only, permissive H2** (1 client): ethrex.
-- **Permissive both ways** (1 client): geth.
 
 ## Comparison with item #108 (`requestsHash` fork-gating)
 
