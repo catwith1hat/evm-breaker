@@ -1,7 +1,6 @@
 # Item #87 — MODEXP with `mod_length == 0` (S6.2)
 
-**Status:** no-divergence-pending-fuzzing + **potential-divergence-flagged** on
-besu-native + on revm-aurora-engine-modexp empty-modulus handling — audited 2026-04-30.
+**Status:** no-divergence on all verifiable paths + **besu-native JNI remains unverifiable** — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`). revm/aurora_engine_modexp confirmed no-divergence; besu-native JNI not exercised by evmtool (uses default Bouncy-Castle path).
 
 ## Question
 
@@ -572,3 +571,32 @@ Erigon's structurally distinct short-circuit at `mod_len == 0` (without requirin
 defensible defense-in-depth choice that other clients could adopt.
 
 No code changes warranted in this audit.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Fixture `fixture/test_modexp_mod_len_zero.json` (state test, Prague network).
+
+**Setup**: Contract calls MODEXP precompile (0x05) with `base_len=32, exp_len=32,
+mod_len=0`. Stores `RETURNDATASIZE` in slot 0 (expected: 0) and CALL success flag
+in slot 1 (expected: 1).
+
+**Results** — all five tested clients produce identical state root and pass:
+
+| Client | Result | stateRoot |
+|---|---|---|
+| geth | **PASS** | `0x71d5e9c9...` |
+| erigon | **PASS** | `0x71d5e9c9...` |
+| revme (aurora_engine_modexp) | **PASS** | `0x71d5e9c9...` |
+| besu (default Bouncy-Castle) | **PASS** | `0x71d5e9c9...` |
+| nethermind | **PASS** | `0x71d5e9c9...` |
+
+**Conclusion**: `aurora_engine_modexp::modexp(base, exp, &[])` returns `Ok(empty)`
+(not `Err`) for empty modulus. `left_pad_vec_be(output, 0)` correctly truncates to
+zero bytes. All five verifiable clients return empty output and succeed.
+
+**Remaining unverified**: besu-native JNI path (`LibArithmetic.modexp_precompiled`)
+is not exercised by `evmtool state-test` (the tool uses the default Bouncy-Castle
+path). Whether `LibArithmetic` returns an error on `modulus_length == 0` requires
+direct inspection of the `besu-native` C code or a dedicated JNI fuzz run. Deferred.

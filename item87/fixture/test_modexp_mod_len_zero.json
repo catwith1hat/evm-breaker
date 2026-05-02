@@ -1,0 +1,60 @@
+{
+  "item87_modexp_mod_len_zero_T1": {
+    "_info": {
+      "comment": "Item #87 T1: MODEXP with mod_len=0, base_len=32, exp_len=32.\nSpec: output = empty bytes (length = mod_len = 0).\n\nExpected: all clients return slot[0]=0 (RETURNDATASIZE=0), slot[1]=1 (CALL success).\n\nDivergence risk (besu-native + revm-aurora-engine):\n  If LibArithmetic.modexp_precompiled or aurora_engine_modexp returns Err\n  on empty modulus, the CALL to 0x05 returns success=0 (failure) \u2192 slot[1]=0.\n  All verified-source clients (geth/erigon/nethermind/ethrex/besu-default)\n  return Ok(empty) \u2192 slot[1]=1.\n\nIf slot[1]=1 and slot[0]=0 for all clients: no divergence.\nIf any client shows slot[1]=0: precompile Err \u2192 divergence confirmed."
+    },
+    "env": {
+      "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
+      "currentGasLimit": "0x2fefd8",
+      "currentNumber": "0x01",
+      "currentTimestamp": "0x01",
+      "currentDifficulty": "0x020000",
+      "currentRandom": "0x0000000000000000000000000000000000000000000000000000000000020000",
+      "currentBaseFee": "0x0a",
+      "currentExcessBlobGas": "0x00",
+      "currentBeaconRoot": "0x0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "pre": {
+      "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+        "balance": "0x100000000000000000",
+        "nonce": "0x00",
+        "code": "0x",
+        "storage": {}
+      },
+      "0x1000000000000000000000000000000000001000": {
+        "balance": "0x00",
+        "nonce": "0x01",
+        "code": "0x36600060003760006000366000600060056300FFFFFFF13D60005560015500",
+        "storage": {}
+      }
+    },
+    "transaction": {
+      "nonce": "0x00",
+      "gasPrice": "0x0a",
+      "gasLimit": [
+        "0x061a80"
+      ],
+      "to": "0x1000000000000000000000000000000000001000",
+      "value": [
+        "0x00"
+      ],
+      "data": [
+        "0x0000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f200000000000000000000000000000000000000000000000000000000000000001"
+      ],
+      "secretKey": "0x45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8"
+    },
+    "post": {
+      "Prague": [
+        {
+          "hash": "0x71d5e9c9f2ac852fd9082d708ff21cbf6bc175b980fe0babd85a592b43e709a5",
+          "logs": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+          "indexes": {
+            "data": 0,
+            "gas": 0,
+            "value": 0
+          }
+        }
+      ]
+    }
+  }
+}
