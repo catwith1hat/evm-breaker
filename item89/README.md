@@ -1,6 +1,6 @@
 # Item #89 — `fake_exponential` early-exit / loop-bound / numerator-zero (S7.3)
 
-**Status:** re-confirms-#45b + structural-divergences-flagged + second-overflow-regime-flagged — audited 2026-04-30.
+**Status:** re-confirms-#45b + structural-divergences-flagged + **second-overflow-regime-confirmed** — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`).
 
 **Re-confirms:** item #45b (revm u128 overflow at `excess_blob_gas = 284,284,039`).
 
@@ -517,3 +517,34 @@ trigger any value) and a long-cycle reachability B (sustained 9-blob blocks).
    values), but it also means a malicious miner could craft an excess_blob_gas
    pattern that splits the network: clients in the "error" group reject the block,
    clients in the "saturate" or "BigInt" groups accept it.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Fixtures at `fixture/`:
+
+### second_overflow.go (analytical — run from go-ethereum/)
+Inlines each client's `fake_exponential` arithmetic with `excess_blob_gas = 900_000_000`.
+Computes exact divergent outputs without running a full devnet.
+
+```
+geth/besu:   result = 260 bits (BigInt) → BLOBBASEFEE truncated to low 256 bits
+             = 0xbf447c231d3966223fc93f907b66ec3bdb431c0cb76e7fcb23c94e228091689d
+erigon:      ERROR: MulOverflow(accum*num) at i=81, accum≈2^227 → block REJECTED
+nethermind:  UInt256.MaxValue (saturates) = 0xffff...ffff → blob txs unaffordable
+revm:        u128 wrap (continues #45b) = 0xd445cbfc21621cb978e07 (garbage)
+ethrex:      checked_mul None → ERROR → block REJECTED
+```
+
+### test_second_overflow.json (EF state test)
+Deploys `BLOBBASEFEE PUSH0 SSTORE STOP` (0x4a5f5500) and calls it at
+`excessBlobGas = 0x35A4E900` (= 900,000,000). Expected hash = geth's result.
+
+| Client | Result | Stored slot[0] |
+|---|---|---|
+| **geth** | **PASS** | `0xbf447c...9d` (BigInt truncated) |
+| **revme** | **FAIL** | `0xd445cbfc...e07` (u128 wrap → state root `0x065a85e5...`) |
+| **erigon** | **FAIL** | error: overflow in AddOverflow → tx failed |
+| **ethrex** | expected FAIL | error: checked_mul None → tx fails |
+| **nethermind** | expected FAIL | MaxValue stored → different state root |

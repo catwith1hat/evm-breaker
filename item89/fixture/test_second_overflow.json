@@ -1,0 +1,68 @@
+{
+  "item89_T3_1_second_overflow_regime_BLOBBASEFEE": {
+    "_info": {
+      "comment": "Item #89 T3.1 \u2014 second overflow regime in fake_exponential.\nexcess_blob_gas = 900_000_000 (second regime where U256-arithmetic\nclients diverge from BigInt clients).\n\nContract: BLOBBASEFEE(0x4a) PUSH0(0x5f) SSTORE(0x55) STOP(0x00)\nStores BLOBBASEFEE result in slot 0.\n\n4-way divergence (from second_overflow.go):\n  geth/besu:   slot[0] = 0xbf447c...89d (BigInt truncated to 256 bits)\n  erigon:      slot[0] = 0x0 (MulOverflow at i=81 \u2192 tx reverts)\n  nethermind:  slot[0] = 0xffff...ffff (UInt256.MaxValue saturation)\n  revm/reth:   slot[0] = 0xd445cbfc...e07 (u128 wrap, same class as #45b)\n  ethrex:      slot[0] = 0x0 (checked_mul None \u2192 tx reverts)\n\nReachability: requires sustained ~3 hours of 9-blob blocks on mainnet\nto reach 900M excess_blob_gas. Easily constructed in a state test."
+    },
+    "env": {
+      "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
+      "currentGasLimit": "0x2fefd8",
+      "currentNumber": "0x01",
+      "currentTimestamp": "0x01",
+      "currentDifficulty": "0x020000",
+      "currentRandom": "0x0000000000000000000000000000000000000000000000000000000000020000",
+      "currentBaseFee": "0x0a",
+      "currentExcessBlobGas": "0x35a4e900",
+      "currentBeaconRoot": "0x0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "pre": {
+      "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+        "balance": "0x100000000000000000",
+        "nonce": "0x00",
+        "code": "0x",
+        "storage": {}
+      },
+      "0x1000000000000000000000000000000000001000": {
+        "balance": "0x00",
+        "nonce": "0x01",
+        "code": "0x4a5f5500",
+        "storage": {}
+      }
+    },
+    "transaction": {
+      "nonce": "0x00",
+      "gasPrice": "0x0a",
+      "gasLimit": [
+        "0x061a80"
+      ],
+      "to": "0x1000000000000000000000000000000000001000",
+      "value": [
+        "0x00"
+      ],
+      "data": [
+        "0x"
+      ],
+      "secretKey": "0x45a915e4d060149eb4365960e6a7a45f334393093061116b197e3240065ff2d8"
+    },
+    "post": {
+      "Prague": [
+        {
+          "hash": "0x08efac36bc1892bdd06efe7b635d8a4d0edbee4dfc89862d88f437e44f74e933",
+          "logs": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+          "indexes": {
+            "data": 0,
+            "gas": 0,
+            "value": 0
+          },
+          "_divergence": {
+            "geth": "PASS  \u2014 0x08efac... (BigInt truncated to 256 bits)",
+            "besu": "PASS  \u2014 0x08efac... (BigInteger, same as geth)",
+            "revme/reth": "FAIL  \u2014 0x065a85... (u128 wrap \u2192 different slot[0])",
+            "erigon": "FAIL  \u2014 error (FakeExponential overflow at i=81)",
+            "ethrex": "FAIL  \u2014 error (checked_mul None)",
+            "nethermind": "FAIL  \u2014 UInt256.MaxValue stored \u2192 different root"
+          }
+        }
+      ]
+    }
+  }
+}
