@@ -1120,10 +1120,9 @@ See [item111/README.md](item111/README.md).
 
 ### 112. EIP-2718 typed transaction RLP boundary at Prague
 
-**Status:** **potential-divergence-flagged on erigon AA type 0x05** — audited 2026-04-30. **Prague-active consensus surface**.
+**Status:** **non-finding on mainnet** (chainspec-gated, re-audited 2026-05-02). Initially flagged as potential-divergence-flagged — audited 2026-04-30.
 Cross-client audit of EIP-2718 typed transaction dispatch. At Prague: valid types 0x01–0x04 (AccessList, DynamicFee, Blob, SetCode); types 0x05–0x7f reserved; ≥0xc0 = legacy RLP-list.
-Finding: **erigon supports `AccountAbstractionTxType = 0x05`** at `execution/types/transaction.go:235` (RIP-7560 Account Abstraction). Other five clients reject 0x05 with TxTypeNotSupported. **Potential divergence at reachability A** if a tx with type 0x05 lands in a Prague mainnet block — erigon parses, others reject. Needs verification of erigon's mainnet chainspec gating. On Polygon (also uses erigon) AA is enabled by design. All six uniform on: (1) trailing bytes — strict RLP decoders reject; (2) type byte 0x00 — falls to default → ErrTxTypeNotSupported; (3) types 0x06–0x7f — uniform reject.
-**Recommendation**: verify erigon Ethereum mainnet chainspec rejects type 0x05 at Prague.
+Finding: **erigon supports `AccountAbstractionTxType = 0x05`** at `execution/types/transaction.go:235` (RIP-7560 Account Abstraction). Other five clients reject 0x05 at RLP decode with TxTypeNotSupported. Erigon dispatches to `AccountAbstractionTransaction{}.DecodeRLP`. **However**, erigon gates type 0x05 via `AllowAA bool` (default `false`, CLI `--aa`, `txpoolcfg.go:72`, `flags.go:846`): (a) txpool returns `TypeNotActivated` at admission (`pool.go:937-939`); (b) block execution returns error (`txtask.go:509-512`). Test configs confirm: `mainnet_prague_scheduled_*.json` has `"AllowAA": false`. **No divergence on Ethereum mainnet by default.** Divergence is active only on `--aa`-enabled chains (e.g., Polygon zkEVM). Verified by `item112/fixture/aa_tx_parse.go` (run from go-ethereum/): geth returns `ErrTxTypeNotSupported`; erigon reaches AA decode path but AllowAA gate prevents block inclusion.
 **Adjacent untouched Prague-active**: (1) Receipt cumulativeGasUsed accumulation; (2) Block size limits; (3) EIP-7702 auth tuple processing order (last-valid wins).
 See [item112/README.md](item112/README.md).
 

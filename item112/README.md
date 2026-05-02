@@ -1,6 +1,6 @@
 # Item #112 — EIP-2718 typed transaction RLP boundary at Prague
 
-**Status:** **potential-divergence-flagged** on erigon AA type — audited 2026-04-30.
+**Status:** **non-finding on mainnet** (chainspec-gated) — initially flagged 2026-04-30, re-audited 2026-05-02.
 
 **Prague-active consensus surface.** Direct transactions root impact.
 
@@ -96,11 +96,21 @@ Other axes: all six reject reserved type bytes 0x05+ (except erigon's
 0x05), reject trailing bytes, dispatch type byte 0x00 to error. Uniform
 elsewhere.
 
-**Recommendations**:
-1. Verify erigon's Ethereum mainnet chainspec gates AA type to fail.
-2. Confirm via fuzz: tx with type byte 0x05 on Prague mainnet → erigon
-   rejects (per chainspec)?
-3. If erigon accepts, it's a real consensus fork at reachability A.
+## Re-audit findings (2026-05-02)
+
+Chainspec verification confirmed the divergence is **not active on Ethereum
+mainnet**. Erigon gates type 0x05 via `AllowAA bool` (default `false`):
+
+- **CLI flag**: `--aa` with `Value: false` (`cmd/utils/flags.go:846-851`).
+- **Txpool**: `pool.go:937-939` — if `txn.TxType() == AccountAbstractionTxType && !p.cfg.AllowAA` → returns `TypeNotActivated`.
+- **Block execution**: `execution/exec/txtask.go:509-512` — returns `errors.New("account abstraction transactions are not allowed")` when `!chainConfig.AllowAA`.
+- **Test configs**: `rpc/jsonrpc/testdata/eth_config/mainnet_prague_scheduled_*.json` explicitly set `"AllowAA": false`.
+
+**Parsing divergence still exists at the RLP layer**: erigon's `UnmarshalTransactionFromBinary` dispatches type 0x05 to `AccountAbstractionTransaction{}.DecodeRLP`; geth's `UnmarshalBinary` returns `ErrTxTypeNotSupported` immediately without reaching the decode logic. This is verified by `fixture/aa_tx_parse.go`.
+
+**Residual risk**: operators running erigon with `--aa` on custom chains can include type 0x05 txs that geth/besu/nethermind/ethrex/reth cannot import. This is by design for Polygon zkEVM and similar chains — not a mainnet concern.
+
+**Status update**: downgraded from *potential-divergence* to *non-finding on mainnet*.
 
 ## Adjacent untouched Prague-active paths
 
