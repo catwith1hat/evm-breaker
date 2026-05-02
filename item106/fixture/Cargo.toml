@@ -1,0 +1,8 @@
+[package]
+name = "item106-deposit-check"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ethrex_check"
+path = "ethrex_check.rs"

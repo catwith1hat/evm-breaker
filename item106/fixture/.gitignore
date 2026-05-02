@@ -1,0 +1,6 @@
+target/
+Cargo.lock
+canonical_log.bin
+malformed_log.bin
+__pycache__/
+*.pyc
