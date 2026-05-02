@@ -1,6 +1,6 @@
 # Item #106 — EIP-6110 deposit log ABI parsing
 
-**Status:** **dormant-divergence-on-malformed-log** + ABI-validation-strictness-split — audited 2026-04-30.
+**Status:** **dormant-divergence-on-malformed-log** + ABI-validation-strictness-split — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`).
 
 **Builds on:** item #105 (EIP-7685 requests hash composition).
 
@@ -437,3 +437,17 @@ synthetic-chain divergence class.
    `_abiEncoder.Decode(AbiEncodingStyle.None, ...)` rejects
    non-canonical offsets. If yes, nethermind matches strict; if no,
    nethermind matches geth.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Fixtures at `fixture/` — `make all` runs everything. All programs are self-contained (no Ethereum library imports).
+
+| Program | What it proves | Command |
+|---|---|---|
+| `make_logs.py` | Constructs canonical and T2.1 malformed 576-byte deposit logs; shows structural differences | `python3 make_logs.py` |
+| `erigon_check.go` | Inlines geth (blind extraction) and erigon (strict offset check) parsers; geth ACCEPTS malformed log, erigon REJECTS | `go run erigon_check.go` |
+| `ethrex_check.rs` | Same comparison in Rust (inlines ethrex offset+size loop vs geth extraction) | `cargo run --bin ethrex_check` |
+
+**Key observation for T2.1**: When only the ABI offset word is wrong (offset=192 instead of 160) but the actual field data remains at canonical positions, geth extracts *correct* deposit_request_data — the divergence is in block acceptance, not in the extracted value. For a cleaner test of divergent values, the data must also be shifted.

@@ -1,6 +1,6 @@
 # Item #99 — `codeHash == 0` in EIP-161 empty-account predicate (S8.2)
 
-**Status:** **dormant-divergence-on-malformed-state** + 3-vs-3 split — audited 2026-04-30.
+**Status:** **dormant-divergence-on-malformed-state** + 3-vs-3 split — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`).
 
 **Builds on:** item #54 (precompile-OOG empty-account case).
 
@@ -399,3 +399,17 @@ snap-sync recovery.
    anomalous codeHash values should validate against the canonical
    trie root before applying. (Standard practice; verify all six
    actually do this for codeHash=0 leaves.)
+
+---
+
+## Live reproduction (2026-05-02)
+
+Fixtures at `fixture/` — `make all` runs everything.
+
+| Program | What it proves | Command |
+|---|---|---|
+| `predicate_check.rs` | `revm AccountInfo::is_empty(code_hash=0)` → `true` | `cargo run --bin predicate_check` |
+| `predicate_check_geth.go` | geth `stateObject.empty(codeHash=0)` → `false` | `go run predicate_check_geth.go` (from go-ethereum/) |
+| `evm_run.rs` | Full SpuriousDragon state transition: TARGET.code_hash=0 touched via CALL, `is_empty=true` in revm post-state → EIP-161 Finalise deletes it; geth would retain | `cargo run --bin evm_run` |
+
+**Key finding**: `InMemoryDB::insert_account_info` normalises `code_hash=0 → KECCAK_EMPTY` at lines 130-132 of `revm/crates/database/src/in_memory_db.rs`. A naive EVM test masks the divergence. `evm_run.rs` uses a `RawCodeHashDB` wrapper that bypasses this normalisation, preserving the anomalous codeHash=0 through EVM execution.

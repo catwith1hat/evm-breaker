@@ -1,6 +1,6 @@
 # Item #108 — Block header `requestsHash` field validation at fork boundary
 
-**Status:** **dormant-divergence-on-malformed-block** + bidirectional-fork-gating-strictness-split — audited 2026-04-30.
+**Status:** **dormant-divergence-on-malformed-block** + bidirectional-fork-gating-strictness-split — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`). **Implementation note**: geth's H2 check was updated in v1.17.x (current HEAD) — it now rejects Prague blocks without requestsHash via `res.Requests != nil` check; the initial audit finding of geth permissive on H2 is stale for current HEAD.
 
 **Builds on:** items #105 (EIP-7685 hash composition), #106 (EIP-6110 deposit
 log parsing), #107 (EIP-7002/7251 system call output).
@@ -352,3 +352,18 @@ audit. **Recommend systematic header-field-fork-gating audit suite**.
 6. **EF state-test coverage**: add explicit malformed-fork-gating
    vectors for each new-at-fork header field. Currently the test
    corpus assumes well-formed blocks.
+
+---
+
+## Live reproduction (2026-05-02)
+
+Two blockchain-test cases at `fixture/test_requestsHash_fork_gating.json`, built with `gen_fixture.py` + `genesis_hashes.go`.
+
+| Test | Network | Block 1 | Strict runners (PASS) | Permissive runners (FAIL) |
+|---|---|---|---|---|
+| T2.1 | Prague | 20-field header (requestsHash absent) | erigon, nethermind, ethrex, revme | — (all pass) |
+| T2.2 | Cancun | 21-field header (requestsHash=sha256("") present) | erigon, nethermind | geth, besu |
+
+**T2.1 implementation update**: geth's H2 check was updated since the Apr-30 audit. Current HEAD (`block_validator.go:160-162`) checks `res.Requests != nil` which fires at Prague even with an empty request list → rejects. The initial finding that geth was permissive on H2 is no longer accurate for current HEAD. All runners PASS on T2.1.
+
+**T2.2 key mechanism**: `CalcRequestsHash(nil) = sha256("")` — geth's H3 check validates the hash VALUE but not whether the field should exist at Cancun. Since `sha256("") == sha256("")`, geth accepts the block. Erigon/nethermind explicitly check `!prague && header.RequestsHash != nil → reject`.
