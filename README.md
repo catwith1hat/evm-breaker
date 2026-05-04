@@ -17,7 +17,7 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 ## Findings
 
-14 confirmed divergences found. Reachability codes: **Active** = diverges on canonical mainnet without adversary; **D** = dormant, requires synthetic state or adversarial proposer.
+13 confirmed divergences found. Reachability codes: **Active** = diverges on canonical mainnet without adversary; **D** = dormant, requires synthetic state or adversarial proposer.
 
 | # | Finding | Split | Permissive client(s) | Mainnet reach | Fixture |
 |---|---|---|---|---|---|
@@ -29,7 +29,6 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#96](item96/) | ethrex skips zero-amount withdrawal; pre-existing empty account not deleted | 5-vs-1 | ethrex | D — validators don't issue zero-amount | [blockchain test](item96/fixture/test_preexisting_empty_account_withdrawal.json) |
 | [#122](item122/) | `parentBeaconBlockRoot` missing: besu silently skips EIP-4788, state diverges | 5-vs-1 | besu | D — adversarial proposer | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
 | [#121](item121/) | `withdrawalsRoot` missing: only ethrex accepts (geth/erigon/besu/nethermind/reth all strict) | 5-vs-1 | ethrex | D — adversarial proposer running ethrex | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
-| [#108](item108/) | `requestsHash`: geth/besu accept pre-Prague block carrying the field | 2-vs-4 | geth, besu | D — adversarial proposer | [blockchain test](item108/fixture/test_requestsHash_fork_gating.json) |
 | [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | 5-vs-1 | ethrex | D — any user crafts tx, needs ethrex proposer | patch proposed |
 | [#107](item107/) | geth has no empty-code pre-check for EIP-7002/7251 system calls | 1-vs-4 | geth | D — custom chain | [code-level](item107/fixture/empty_code_check.go) |
 | [#86](item86/) | EIP-4788 halt-on-revert: geth/erigon/ethrex tolerate; besu/reth strict | 3-vs-2 | geth, erigon, ethrex | D — non-canonical bytecode | [blockchain test](item86/fixture/test_4788_revert.json) |
@@ -38,13 +37,13 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 ### Cross-cutting observations
 
-**Header-field fork-gating class** ([#108](item108/), [#121](item121/), [#122](item122/)): every new-at-fork header field has at least one permissive client, but the permissive set differs per field — no shared abstraction forces consistency. Only **erigon** and **reth** are strict on all three audited fields.
+**Header-field fork-gating class** ([#121](item121/), [#122](item122/)): every new-at-fork header field has at least one permissive client, but the permissive set differs per field — no shared abstraction forces consistency. Only **erigon** and **reth** are strict on all three audited fields. (Note: [#108](item108/) — `requestsHash` — was also part of this class but is closed: T2.1 patched in geth, T2.2 impossible on post-Pectra chains.)
 
 | Field | Fork | Permissive |
 |---|---|---|
 | `withdrawalsRoot` | Shanghai | **ethrex** |
 | `parentBeaconBlockRoot` | Cancun | **besu** |
-| `requestsHash` | Prague | **geth, besu** |
+| `requestsHash` | Prague | ~~geth, besu~~ — closed, see [#108](item108/) |
 
 **ethrex EIP-161 class** ([#52](item52/), [#96](item96/)): two independent code paths (`!was_empty` guard and `filter(amount>0)` in withdrawals) share the same root cause — EIP-161 never fires on accounts ethrex doesn't touch.
 
@@ -58,6 +57,7 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#112](item112/) | erigon AA type 0x05 active on mainnet | Non-finding — gated by `AllowAA=false` |
 | [#115](item115/)–[#128](item128/) | Encoding divergence across typed tx sigHash/RLP | No divergence — all six byte-identical |
 | [#144](item144/) | CREATE2 collision bypasses EIP-7702 designator overwrite | Blocked — EIP-684 fires uniformly |
+| [#108](item108/) | `requestsHash` fork-gating gap in geth/besu | Closed — T2.1 patched in geth; T2.2 impossible on post-Pectra (no pre-Prague slots remain) |
 
 ---
 

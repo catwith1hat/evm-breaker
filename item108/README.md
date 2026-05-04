@@ -1,6 +1,9 @@
 # Item #108 — Block header `requestsHash` fork-gating validation
 
-**Status:** **dormant-divergence-on-malformed-block** + bidirectional-fork-gating-strictness-split — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`). **Implementation note**: geth's H2 check was updated in v1.17.x (current HEAD) — it now rejects Prague blocks without requestsHash via `res.Requests != nil` check; the initial audit finding of geth permissive on H2 is stale for current HEAD.
+**Status:** **closed — no remaining attack surface on post-Pectra chains** — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`).
+
+T2.1 (Prague block missing requestsHash): closed — geth patched in v1.17.x (`res.Requests != nil` check). All six clients now reject.
+T2.2 (pre-Prague block carrying requestsHash): only exploitable on a chain still in the Cancun era. On any post-Pectra network there are no pre-Prague EL slots left, making this attack impossible. The fork-gating gap in geth/besu remains in the code but has no reachable trigger on mainnet.
 
 **Builds on:** items #105 (EIP-7685 hash composition), #106 (EIP-6110 deposit
 log parsing), #107 (EIP-7002/7251 system call output).
