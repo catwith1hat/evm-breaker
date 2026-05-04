@@ -17,19 +17,19 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 ## Findings
 
-13 confirmed divergences found. Reachability codes: **Active** = diverges on canonical mainnet without adversary; **D** = dormant, requires synthetic state or adversarial proposer.
+13 confirmed divergences found. Reachability codes: **Active** = exploitable by anyone with 32 ETH and a validator slot (or by natural blob activity); **D** = dormant, requires synthetic state or a custom chain.
 
 | # | Finding | Split | Permissive client(s) | Mainnet reach | Fixture |
 |---|---|---|---|---|---|
+| [#122](item122/) | `parentBeaconBlockRoot` omitted from Prague block header: besu accepts and silently skips EIP-4788 system call, causing state divergence on subsequent blocks | 5-vs-1 | besu | **Active** — 32 ETH validator + modified EL | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
+| [#121](item121/) | `withdrawalsRoot` omitted from block header: only ethrex accepts (geth/erigon/besu/nethermind/reth all strict) | 5-vs-1 | ethrex | **Active** — 32 ETH validator + modified EL | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
+| [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | 5-vs-1 | ethrex | **Active** — any user crafts the tx; 32 ETH validator running ethrex includes it | patch proposed |
 | [#45b](item45b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | 5-vs-1 | revm/reth | **Active** — sustained blob spam | [Kurtosis demo](item45b/) · [state test](item45b/blobbasefee_divergence.json) |
 | [#89](item89/) | Second overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split | 4-way | revm wraps; erigon/ethrex error; nethermind MaxValue | **Active** — extreme blob spam | [state test](item89/fixture/test_second_overflow.json) |
 | [#52](item52/) | ethrex `!was_empty` guard: pre-existing empty accounts not deleted by EIP-161 | 5-vs-1 | ethrex | D — synthetic state | [state tests](item52/) |
 | [#62](item62/) | revm/reth missing EIP-7610 storage-root collision check in CREATE | 5-vs-1 | revm/reth | D — custom genesis | [Kurtosis demo](item62/kurtosis_demo/) · [state test](item62/fixture/) |
 | [#99](item99/) | `codeHash=0` in EIP-161 predicate: 3-vs-3 split | 3-vs-3 | revm, erigon, besu | D — synthetic state | [code-level](item99/fixture/) |
 | [#96](item96/) | ethrex skips zero-amount withdrawal; pre-existing empty account not deleted | 5-vs-1 | ethrex | D — validators don't issue zero-amount | [blockchain test](item96/fixture/test_preexisting_empty_account_withdrawal.json) |
-| [#122](item122/) | `parentBeaconBlockRoot` omitted from Prague block header: besu accepts and silently skips EIP-4788 system call, causing state divergence on subsequent blocks | 5-vs-1 | besu | D — adversarial proposer with modified EL | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
-| [#121](item121/) | `withdrawalsRoot` omitted from block header: only ethrex accepts (geth/erigon/besu/nethermind/reth all strict) | 5-vs-1 | ethrex | D — adversarial proposer with modified EL | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
-| [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | 5-vs-1 | ethrex | D — any user crafts tx, needs ethrex proposer | patch proposed |
 | [#107](item107/) | geth has no empty-code pre-check for EIP-7002/7251 system calls | 1-vs-4 | geth | D — custom chain | [code-level](item107/fixture/empty_code_check.go) |
 | [#86](item86/) | EIP-4788 halt-on-revert: geth/erigon/ethrex tolerate; besu/reth strict | 3-vs-2 | geth, erigon, ethrex | D — non-canonical bytecode | [blockchain test](item86/fixture/test_4788_revert.json) |
 | [#90](item90/) | EIP-2935 syscall-revert: erigon/nethermind bypass EVM; geth panics; besu crashes | EVM-bypass vs EVM-call | erigon, nethermind | D — non-canonical bytecode | [blockchain test](item90/fixture/test_2935_revert.json) |
