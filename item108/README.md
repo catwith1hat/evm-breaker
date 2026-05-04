@@ -1,4 +1,4 @@
-# Item #108 — Block header `requestsHash` field validation at fork boundary
+# Item #108 — Block header `requestsHash` fork-gating validation
 
 **Status:** **dormant-divergence-on-malformed-block** + bidirectional-fork-gating-strictness-split — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`). **Implementation note**: geth's H2 check was updated in v1.17.x (current HEAD) — it now rejects Prague blocks without requestsHash via `res.Requests != nil` check; the initial audit finding of geth permissive on H2 is stale for current HEAD.
 
