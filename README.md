@@ -28,7 +28,7 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#99](item99/) | `codeHash=0` in EIP-161 predicate: 3-vs-3 split | 3-vs-3 | revm, erigon, besu | D — synthetic state | [code-level](item99/fixture/) |
 | [#96](item96/) | ethrex skips zero-amount withdrawal; pre-existing empty account not deleted | 5-vs-1 | ethrex | D — validators don't issue zero-amount | [blockchain test](item96/fixture/test_preexisting_empty_account_withdrawal.json) |
 | [#122](item122/) | `parentBeaconBlockRoot` missing: besu silently skips EIP-4788, state diverges | 5-vs-1 | besu | D — adversarial proposer | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
-| [#121](item121/) | `withdrawalsRoot` missing: ethrex `(None,None)` arm accepts | 5-vs-1 | ethrex | D — adversarial proposer | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
+| [#121](item121/) | `withdrawalsRoot` missing: only ethrex accepts (geth/erigon/besu/nethermind/reth all strict) | 5-vs-1 | ethrex | D — adversarial proposer running ethrex | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
 | [#108](item108/) | `requestsHash`: geth/besu accept pre-Prague block carrying the field | 2-vs-4 | geth, besu | D — adversarial proposer | [blockchain test](item108/fixture/test_requestsHash_fork_gating.json) |
 | [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | 5-vs-1 | ethrex | D — any user crafts tx, needs ethrex proposer | patch proposed |
 | [#107](item107/) | geth has no empty-code pre-check for EIP-7002/7251 system calls | 1-vs-4 | geth | D — custom chain | [code-level](item107/fixture/empty_code_check.go) |
