@@ -205,7 +205,40 @@ In production via the canonical CL → EL flow:
   c-kzg-4844 library which hardcodes the version).
 - → No divergence on canonical mainnet flow.
 
-**Synthetic / adversarial scenarios** (reachability D):
+**Active scenario (any user with 32 ETH as a validator):**
+
+An adversary who controls a validator can submit a block with a
+type-3 tx whose `blob_versioned_hash[0] = 0x02`. The approach:
+
+1. Build a type-3 tx with the malformed versioned hash and re-sign it
+   with the sender's private key (so ecrecover returns the correct
+   sender address).
+2. Submit the block via `engine_newPayloadV4` to ethrex and geth.
+3. ethrex: `VALID_BLOB_PREFIXES = [0x01, 0x02]` → tx admitted → block
+   accepted.
+4. geth: `blob 0 has invalid hash version` → block rejected.
+
+**Kurtosis live demo** (item127-fork enclave, ethrex + geth devnet):
+
+```
+Modified block hash: 0x15ccb0beffd1398bb75b9282e553d13180e1b73e1dba9e5329763e710743bcb8
+Modified versioned hash: 0x020657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014
+
+  ethrex → VALID
+  geth   → INVALID
+
+  *** FORK CONFIRMED ***
+```
+
+See `item127/kurtosis/prove_fork.py` for the full demonstration.
+
+**The stateRoot is consistent** because for a simple self-send blob tx, the
+execution result (nonce increment, gas deduction) does not depend on the
+versioned hash value — only the BLOBHASH opcode accesses these hashes, and
+our tx does not invoke it. So the stateRoot computed by ethrex for the
+0x01-version equals the stateRoot it would compute for the 0x02-version.
+
+**Synthetic / adversarial scenarios** (reachability Active for proposers with 32 ETH):
 
 1. **Prague block with type-3 tx whose blob_versioned_hash[0] = 0x02**:
    - Strict (geth, erigon, besu, nethermind, reth): reject the tx →
@@ -320,17 +353,20 @@ The divergence is in tx admission ONLY, not in execution semantics.
 
 ## Conclusion
 
-**Dormant divergence found.** ethrex's `VALID_BLOB_PREFIXES = [0x01,
+**Active divergence found.** ethrex's `VALID_BLOB_PREFIXES = [0x01,
 0x02]` accepts blob_versioned_hash with first byte 0x02 in addition
 to the spec-mandated 0x01. The other five clients (revm/reth, geth,
 erigon, besu, nethermind) strictly reject any version byte other
 than 0x01.
 
-In production (canonical CL → EL flow), no divergence — CLs always
-produce 0x01-prefixed hashes via c-kzg-4844 library. In synthetic /
-adversarial scenarios, ethrex admits txs that strict clients reject,
-producing different receipts root and state root → chain split at
-reachability D.
+The divergence is **Active** — a validator with 32 ETH can propose a
+block containing a type-3 tx with a 0x02-prefixed versioned hash.
+ethrex accepts the block; all other clients reject it → chain split.
+
+The live fork was demonstrated on a Kurtosis devnet (ethrex + geth,
+Prague from genesis). See `item127/kurtosis/prove_fork.py`. Result:
+ethrex returns `VALID`, geth returns `INVALID (blob 0 has invalid
+hash version)` for the same engine_newPayloadV4 call.
 
 **The divergence is at the tx admission layer ONLY**. The KZG point
 evaluation precompile across all six (including ethrex) rejects

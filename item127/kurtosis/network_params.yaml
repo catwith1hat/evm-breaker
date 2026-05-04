@@ -1,0 +1,33 @@
+# item127 fork demo — ethrex VALID_BLOB_PREFIXES=[0x01,0x02] divergence.
+#
+# ethrex admits type-3 txs with blob_versioned_hash[0]=0x02 (invalid per EIP-4844).
+# All other clients reject at mempool admission and at block validation.
+#
+# When ethrex proposes a block containing such a tx, other clients reject
+# the block → consensus fork.
+#
+# Participants:
+#   ethrex — permissive (includes 0x02-prefix blob tx in blocks)
+#   geth   — strict (rejects blocks containing 0x02-prefix blob txs)
+# Equal validator split so a fork is observable.
+
+participants:
+  - el_type: ethrex
+    cl_type: lighthouse
+    count: 1
+    validator_count: 32
+  - el_type: geth
+    cl_type: lighthouse
+    count: 1
+    validator_count: 32
+
+network_params:
+  seconds_per_slot: 4
+  electra_fork_epoch: 0            # Prague from genesis
+  fulu_fork_epoch: 18446744073709551615
+
+  # Pre-fund the sender used by trigger.py
+  prefunded_accounts: '{"0xa94f5374Fce5edBC8E2a8697C15331677e6EbF0B": {"balance": "1000ETH"}}'
+
+additional_services:
+  - dora
