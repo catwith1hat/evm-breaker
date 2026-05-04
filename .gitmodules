@@ -1,0 +1,21 @@
+[submodule "go-ethereum"]
+	path = go-ethereum
+	url = https://github.com/ethereum/go-ethereum
+[submodule "erigon"]
+	path = erigon
+	url = https://github.com/erigontech/erigon
+[submodule "besu"]
+	path = besu
+	url = https://github.com/besu-eth/besu
+[submodule "nethermind"]
+	path = nethermind
+	url = https://github.com/NethermindEth/nethermind
+[submodule "ethrex"]
+	path = ethrex
+	url = https://github.com/lambdaclass/ethrex
+[submodule "revm"]
+	path = revm
+	url = https://github.com/bluealloy/revm.git
+[submodule "reth"]
+	path = reth
+	url = https://github.com/paradigmxyz/reth
