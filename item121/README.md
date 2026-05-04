@@ -1,6 +1,6 @@
 # Item #121 — Block header `withdrawalsRoot` fork-gating at Prague
 
-**Status:** **dormant-divergence-on-malformed-block** (5-vs-1 strictness split — only ethrex permissive) — audited 2026-05-02; reproduced 2026-05-02 (`fixture/`). **Correction 2026-05-02**: initial audit incorrectly classified geth as permissive — geth's `consensus/beacon/consensus.go:248-253` is strict bidirectional, the body-level check at `core/block_validator.go:74-86` is supplementary not primary. Updated split is 5-vs-1.
+**Status:** **code-level divergence confirmed; not exploitable via live consensus** (5-vs-1 split — only ethrex permissive) — audited 2026-05-02; engine-API exploitability ruled out 2026-05-04. **Correction 2026-05-02**: initial audit incorrectly classified geth as permissive; geth's beacon engine header validator IS strict; updated split is 5-vs-1.
 
 **Builds on:** item #108 (`requestsHash` fork-gating audit class). **Same audit class** identified there as systematic.
 
@@ -506,3 +506,18 @@ Fixtures at `fixture/` — built with `gen_fixture.py` + `genesis_hashes.go`.
 Setting `withdrawals: []` in JSON produces `Some([])`, which triggers the `_` arm (error) rather than `(None, None)`. The raw block RLP uses 3 elements (no withdrawals list) to match.
 
 Other clients reject at: geth `consensus/beacon/consensus.go:248-250` "missing withdrawalsHash"; erigon `merge.go:330-332`; besu `AllowedWithdrawals.validateWithdrawals`; nethermind `BlockValidator MissingWithdrawals`.
+
+---
+
+## Why the divergence is not exploitable via the live consensus mechanism (2026-05-04)
+
+`withdrawalsRoot` is not a field in the `ExecutionPayloadV2/V3` object; it is **computed by the EL** from the `withdrawals` list included in the payload. When a receiving EL processes `engine_newPayloadV2/V3`, it:
+
+1. Takes the `withdrawals` list from the payload
+2. Computes `withdrawalsRoot = DeriveSha(withdrawals)` locally
+3. Includes this computed root in the reconstructed block header
+4. Verifies `blockHash = hash(header_with_withdrawalsRoot)`
+
+A malicious proposer that omits `withdrawalsRoot` from the header would compute a `blockHash` over an incomplete header. Receiving ELs always compute `withdrawalsRoot` from the provided `withdrawals` list and include it in the header before hashing. The resulting hash (with `withdrawalsRoot`) cannot match a hash computed without it — **all clients reject on hash mismatch**, before the fork-gating check is reached.
+
+The same block hash consistency argument applies as for [#122](../item122/README.md). The divergence is real in the code and confirmed by blockchain tests (RLP import path), but does not propagate through the engine API on a live network.

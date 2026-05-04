@@ -1,6 +1,6 @@
 # Item #122 — Block header `parentBeaconBlockRoot` fork-gating at Prague
 
-**Status:** **dormant-divergence-on-malformed-block** (5-vs-1 split — besu uniquely permissive) — audited 2026-05-02; re-audited 2026-05-02 after live blockchain-test run.
+**Status:** **code-level divergence confirmed; not exploitable via live consensus** (5-vs-1 split — besu uniquely permissive) — audited 2026-05-02; re-audited 2026-05-02 after live blockchain-test run; engine-API exploitability ruled out 2026-05-04.
 
 **Builds on:** items #108 (`requestsHash`), #121 (`withdrawalsRoot`). **Continues the systematic header-field-fork-gating audit class.**
 
@@ -669,3 +669,20 @@ which is `spec.IsEip4788Enabled`).
 
 **Tests to add**: parallel to `ValidateRequestsHashTests` — exercise both
 Cancun+ missing and pre-Cancun present via `HeaderValidatorTests`.
+
+---
+
+## Why the divergence is not exploitable via the live consensus mechanism (2026-05-04)
+
+The `engine_newPayloadV3` API takes `parentBeaconBlockRoot` as a **separate third parameter**, distinct from the `ExecutionPayloadV3` object. When a receiving EL processes the call, it:
+
+1. Takes all fields from the payload object
+2. Adds `parentBeaconBlockRoot` from the third parameter to the reconstructed block header
+3. Computes `blockHash` from this **complete header** (including `parentBeaconBlockRoot`)
+4. Compares the computed hash to `payload.blockHash`
+
+A malicious proposer with a modified EL that omits `parentBeaconBlockRoot` from the header would produce a `blockHash` computed over a 19-field header. Receiving ELs receive `engine_newPayloadV3(payload, [], Y)` where `Y` is the real parent beacon root from the beacon chain. They rebuild the header with `Y` included and compute a hash over the 20-field header. This hash is structurally different from the 19-field hash — **all clients reject on hash mismatch**, before the fork-gating check is ever reached.
+
+The block hash check is therefore an **implicit enforcement mechanism** for `parentBeaconBlockRoot` presence: any post-Cancun block header that omits the field produces a different hash, making it impossible to broadcast a block that passes the hash check with the field absent.
+
+**The divergence exists and is confirmed** (besu lacks the H2 check in its protocol-level header validator). It is visible in blockchain tests (RLP import path) and in the code. It simply cannot propagate through the engine API on a live network. The practical implication is defence-in-depth: besu is one layer thinner than the other clients, but the engine API hash check compensates.

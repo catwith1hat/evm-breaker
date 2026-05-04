@@ -21,8 +21,8 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 | # | Finding | Split | Permissive client(s) | Mainnet reach | Fixture |
 |---|---|---|---|---|---|
-| [#122](item122/) | `parentBeaconBlockRoot` omitted from Prague block header: besu accepts and silently skips EIP-4788 system call, causing state divergence on subsequent blocks | 5-vs-1 | besu | **Active** — 32 ETH validator + modified EL | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
-| [#121](item121/) | `withdrawalsRoot` omitted from block header: only ethrex accepts (geth/erigon/besu/nethermind/reth all strict) | 5-vs-1 | ethrex | **Active** — 32 ETH validator + modified EL | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
+| [#122](item122/) | `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks | 5-vs-1 | besu | D — code-level only; engine API hash check blocks live exploitation (see note) | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
+| [#121](item121/) | `withdrawalsRoot` absent from header: ethrex lacks fork-gating check | 5-vs-1 | ethrex | D — code-level only; engine API hash check blocks live exploitation (see note) | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
 | [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | 5-vs-1 | ethrex | **Active** — any user crafts the tx; 32 ETH validator running ethrex includes it | patch proposed |
 | [#45b](item45b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | 5-vs-1 | revm/reth | **Active** — sustained blob spam | [Kurtosis demo](item45b/) · [state test](item45b/blobbasefee_divergence.json) |
 | [#89](item89/) | Second overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split | 4-way | revm wraps; erigon/ethrex error; nethermind MaxValue | **Active** — extreme blob spam | [state test](item89/fixture/test_second_overflow.json) |
@@ -44,6 +44,8 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | `withdrawalsRoot` | Shanghai | **ethrex** |
 | `parentBeaconBlockRoot` | Cancun | **besu** |
 | `requestsHash` | Prague | ~~geth, besu~~ — closed, see [#108](item108/) |
+
+**Note on #121/#122 exploitability**: the permissive clients lack the H2 fork-gating check in their *protocol-level header validators*, and the divergence is confirmed by EF blockchain tests (which use the RLP block-import path). However, it cannot be exploited on a live network through the standard consensus mechanism. `engine_newPayloadV3` takes `parentBeaconBlockRoot` as a **separate third parameter**; the EL includes it in the block header before computing the `blockHash`. A modified EL that omits the field from the header would produce a `blockHash` inconsistent with what receiving ELs compute (they include the third-param value), and all clients — strict and permissive alike — would reject the payload on the hash check before the fork-gating check is ever reached. The divergence lives in the code and is verified at the RLP-import level; it does not propagate through the engine API.
 
 **ethrex EIP-161 class** ([#52](item52/), [#96](item96/)): two independent code paths (`!was_empty` guard and `filter(amount>0)` in withdrawals) share the same root cause — EIP-161 never fires on accounts ethrex doesn't touch.
 
