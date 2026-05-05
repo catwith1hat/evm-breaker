@@ -3,9 +3,11 @@
 # required by driver/recheck_and_reformat.item-prompt.
 #
 # Required structure (see recheck_and_reformat.item-prompt for the source of
-# truth):
-#   line 1                : # <designation>: <description>
-#   line 2                : ---
+# truth). Front matter goes at the top (Jekyll-style) so GitHub renders it
+# as a metadata table; placing it after the H1 makes the closing `---` a
+# setext H2 underline that swallows the fields.
+#
+#   line 1                : ---
 #   front-matter (any order, between the two ---):
 #       status:    drafting | hypotheses-formed | source-code-reviewed | fuzzed | final
 #       impact:    unknown | none | contained | synthetic-state | custom-chain
@@ -24,6 +26,7 @@
 #       erigon_version:
 #       nethermind_version:
 #   then ---
+#   then a blank line, then # <designation>: <description>
 #   then the following H2 headings, in order:
 #       ## Summary
 #       ## Question
@@ -163,24 +166,36 @@ check_item() {
     local -a lines
     mapfile -t lines < "$readme"
     local n=${#lines[@]}
-
-    # H1 — line 1 must be "# <designation>: <description>".
     local designation=${item_name#item}
-    if ! [[ "${lines[0]-}" =~ ^"# ${designation}: ".+ ]]; then
-        echo "$label: line 1 must be '# ${designation}: <description>' (got: '${lines[0]-}')" >&2
-        rc=1
-    fi
 
-    # Front matter — line 2 opens with --- ; find closing ---.
-    if [[ "${lines[1]-}" != "---" ]]; then
-        echo "$label: line 2 must be '---' to open front matter" >&2
+    # Front matter — line 1 opens with --- ; find closing ---.
+    if [[ "${lines[0]-}" != "---" ]]; then
+        echo "$label: line 1 must be '---' to open front matter (got: '${lines[0]-}')" >&2
         rc=1
     fi
     local fm_close
-    fm_close=$(find_line "---" 2 "${lines[@]}")
+    fm_close=$(find_line "---" 1 "${lines[@]}")
     if (( fm_close < 0 )); then
         echo "$label: front-matter close '---' not found" >&2
         rc=1
+    fi
+
+    # H1 — first non-blank line after the closing front-matter '---' must be
+    # "# <designation>: <description>".
+    local h1_idx=-1 i
+    if (( fm_close >= 0 )); then
+        for ((i=fm_close+1; i<n; i++)); do
+            if [[ -n "${lines[$i]// /}" ]]; then
+                h1_idx=$i; break
+            fi
+        done
+        if (( h1_idx < 0 )); then
+            echo "$label: no H1 found after front matter" >&2
+            rc=1
+        elif ! [[ "${lines[$h1_idx]}" =~ ^"# ${designation}: ".+ ]]; then
+            echo "$label: H1 must be '# ${designation}: <description>' (got: '${lines[$h1_idx]}')" >&2
+            rc=1
+        fi
     fi
 
     # Track parsed impact value so we can decide whether the
@@ -191,7 +206,7 @@ check_item() {
         local field
         for field in "${required_meta[@]}"; do
             local found_idx=-1 i
-            for ((i=2; i<fm_close; i++)); do
+            for ((i=1; i<fm_close; i++)); do
                 if [[ "${lines[$i]}" == ${field}* ]]; then
                     found_idx=$i; break
                 fi

@@ -8,9 +8,12 @@ Recheck item ${ITEM}. Note that
   source. The script handles the per-client quirks (build-time injection,
   release tags on hotfix branches, props files) that ad-hoc commands miss.
 
-Also update the item header to almost match the following layout:
+Also update the item header to almost match the following layout. The
+front-matter block goes at the very top of the file (Jekyll-style); GitHub
+recognizes that position and renders it as a metadata table. Putting it
+after the H1 breaks rendering — the closing `---` becomes a setext H2
+underline that swallows the front matter.
 
-# <item number>: <item description>
 ---
 status: <drafting|hypotheses-formed|source-code-reviewed|fuzzed|final>
 impact: <unknown|none|contained|synthetic-state|custom-chain|mainnet-proposer|mainnet-everyone>
@@ -24,6 +27,9 @@ reth_version: <version_tag>
 erigon_version: <version_tag>
 nethermind_version: <version_tag>
 ---
+
+# <item number>: <item description>
+
 ## Summary
 <short summary>
 
