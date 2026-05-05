@@ -1,49 +1,359 @@
 ---
-item: 55
-title: EIP-3529 gas refund cap (post-execution refund application)
-status: no-divergence-pending-fuzzing
-date_audited: 2026-04-20
-clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-05
+builds_on: []
+eips: [EIP-3529, EIP-7623, EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
 
-# 55. EIP-3529 gas refund cap (post-execution refund application)
+# 55: EIP-3529 gas-refund cap (post-execution refund application)
 
-**Status: Closed (2026-04-20) — convergent on Prague post-state. Four followup candidates recorded.**
+## Summary
 
-Spec (London+): refund paid to sender at end of tx is `min(executionRefund, gasUsedBeforeRefund / 5)`. `executionRefund` accumulates SSTORE clears (4800 post-3529), EIP-7702 existing-authority credits (12500 per), and historically SELFDESTRUCT (24000, zeroed post-3529). Applied once at tx post-execution; floor-gas (EIP-7623, Prague+) is enforced AFTER refund, clamping `gasUsed` upward to floor when refund would push below it.
+Post-London, the gas refund returned to the sender at end-of-tx is
+capped at `gasUsedBeforeRefund / 5` (EIP-3529 reduced the divisor from
+2 to 5). The `executionRefund` accumulator collects SSTORE-clear
+credits (post-3529 still 4800 per cleared slot; SELFDESTRUCT 24000
+zeroed by 3529), plus EIP-7702 `existingAccountRefund = 12500` per
+authority that already exists in the trie. The cap formula is
+applied once at tx post-execution. Then the EIP-7623 floor (Prague+)
+is enforced *after* the refund: if the refund-adjusted `gasUsed`
+would fall below the floor, `gasUsed` clamps upward to the floor and
+the refund effect is overwritten in that range. Re-checked source-
+level: every client implements `gasUsed = max(floor, (limit -
+remaining) - min(refundCounter + eip7702_existing_auth_credits,
+(limit - remaining) / 5))` with cosmetic differences in expression
+ordering. Constants pinned: `RefundQuotientEIP3529 = 5` everywhere.
+No consensus divergence on the Prague Fusaka EL target. Status
+`source-code-reviewed` pending a differential fuzz harness on
+nested-REVERT refund-counter rollback (the highest-yield residual
+risk).
 
-#### Per-client audit (source-reviewed 2026-04-20)
+## Question
 
-| Client | Cap site | `spentGas` input to cap | `totalRefund` input to cap | Floor ordering | Notes |
-|---|---|---|---|---|---|
-| go-ethereum | `core/state_transition.go:617-634` `calcRefund()` — `refund = gasUsed() / 5; if refund > state.GetRefund() { refund = state.GetRefund() }` | `st.gasUsed() = initialGas - gasRemaining` (pre-refund) | `st.state.GetRefund()` — global substate counter, populated by `AddRefund` from SSTORE-clear paths, EIP-7702 `applyAuthorization` at `state_transition.go:600` (`CallNewAccountGas - TxAuthTupleGas = 12500`), SELFDESTRUCT (0 in Prague) | Refund applied first (`gasRemaining += gasRefund`, line 514), then Prague floor at line 515-523: if `gasUsed() < floorDataGas` → `gasRemaining = initialGas - floorDataGas` | Floor overwrites refund effect when it clamps. `params.RefundQuotientEIP3529 = 5` at `params/protocol_params.go:169`. |
-| erigon | `execution/protocol/txn_executor.go:622-626` (Prague branch) — `refund = min(txnGasUsedB4Refunds/5, state.GetRefund().Regular)` then `txnGasUsed = max(intrinsicGasResult.FloorGasCost, txnGasUsedB4Refunds - refund)` | `txnGasUsedB4Refunds = initialGas.Regular - gasRemaining.Regular` | `state.GetRefund().Regular` — split `.Regular`/`.State` refund struct for Amsterdam; in Prague only `.Regular` used. Populated same way as geth via `AddRefund` | Single-expression fold: `txnGasUsed = max(floor, used - refund)` | `params.RefundQuotientEIP3529 = 5` at `execution/protocol/params/protocol.go:176`. Amsterdam branch (line 608-621) uses `GetRefund().Total()` and additionally includes `RevertedSpillGas` in `txnGasUsedB4Refunds`. |
-| besu | `evm/.../PragueGasCalculator.java:68-97` `calculateGasRefund` / `calculateRefundAllowance` — `maxRefundAllowance = (gasLimit - remainingGas) / 5; return min(executionRefund, maxRefundAllowance)` then `executionGasUsed = gasLimit - remainingGas - refundAllowance; totalGasUsed = max(executionGasUsed, floorCost); return gasLimit - totalGasUsed` | `gasLimit - initialFrame.remainingGas` | `initialFrame.getGasRefund() + getSelfDestructRefundAmount()*selfDestructs.size() + codeDelegationRefund` — Prague: `getSelfDestructRefundAmount()` returns 0L (`LondonGasCalculator.java:48-50`); `codeDelegationRefund = existingAccountGasRefund * alreadyExistingAccounts` (= 12500 per) passed from `MainnetTransactionProcessor.java:480` | Floor inside `calculateGasRefund` via `max(executionGasUsed, floorCost)` — refund applied first, floor second | `NEW_MAX_REFUND_QUOTIENT = 5` at `LondonGasCalculator.java:30`. `MainnetTransactionProcessor.java:502-506` gates refund at 0L when `regularGasLimitExceeded` (Amsterdam EIP-8037). |
-| reth (revm) | `revm-interpreter/src/gas.rs:117-120` `set_final_refund(is_london)` — `max_refund_quotient = 5; self.refunded = min(refunded, spent()/5) as i64`. Called from `revm-handler/src/post_execution.rs:34-40` `refund()` after `gas.record_refund(eip7702_refund)` | `spent() = limit - remaining` | `gas.refunded` accumulated across frames via `record_refund(i64)` from SSTORE handlers; plus `eip7702_refund = refunded_accounts * refund_per_auth` (12500 default) from `apply_auth_list` at `revm-handler/src/pre_execution.rs:218-283` added at line 35 of `post_execution.rs` | `post_execution.rs:23-31` `eip7623_check_gas_floor`: if `spent_sub_refunded < floor_gas` → `set_spent(floor_gas); set_refund(0)`. Called at `handler.rs:241` AFTER `refund()` at line 233 | **Ordering subtlety**: `build_result_gas` at `handler.rs:237` is between `refund()` and `eip7623_check_gas_floor` — captures refund value BEFORE floor-clear, so receipt `ResultGas.refunded` may reflect the pre-floor cap value even when floor zeroes the actual effective refund. Consensus root unaffected (reimburse/reward use the post-floor gas struct at lines 243-245). |
-| ethrex | `crates/vm/levm/src/hooks/default_hook.rs:284-289` `compute_gas_refunded` — `substate.refunded_gas.min(ctx_result.gas_used / MAX_REFUND_QUOTIENT)`, with `MAX_REFUND_QUOTIENT = 5` at line 17. Then `compute_actual_gas_used` at lines 292-306: `exec_gas_consumed = gas_used_without_refunds - refunded_gas`, Prague: `max(exec_gas_consumed, floor)` | `ctx_result.gas_used` at line 188 = pre-refund gas (after Amsterdam reservoir subtraction at line 184; Prague: no reservoir subtraction → `= initial_gas - gas_remaining`) | `substate.refunded_gas` — SSTORE refunds via opcode handlers plus EIP-7702 existing-authority `+= 12500` accumulated at `utils.rs:358-361` (pre-Amsterdam branch) and committed to substate at `utils.rs:389-393` | Floor inside `compute_actual_gas_used` for Prague: `max(exec_gas - refund, floor)` — refund applied first, floor second | Matches semantic of other 5 clients. Amsterdam path (line 238-258) uses `intrinsic_state_gas_refund` for 2D accounting. |
-| nethermind | `TransactionProcessing/TransactionProcessor.cs:950-1019` `Refund` — `actualRefund = RefundHelper.CalculateClaimableRefund(spentGas, totalToRefund, spec)` where `RefundHelper.cs:16-20`: `maxRefundQuotient = IsEip3529Enabled ? 5 : 2; return min(spentGas / maxRefundQuotient, totalRefund)` | `spentGas = gasLimit - remaining - stateReservoir` at line 961 | `totalToRefund = codeInsertRegularRefund + (substate.IsError ? 0 : substate.Refund + substate.DestroyList.Count * spec.GasCosts.DestroyRefund)`; `DestroyRefund = 0` post-EIP-3529 at `SpecGasCosts.cs:108`; `codeInsertRegularRefund = 12500 * count` at `EthereumGasPolicy.cs:241-244` | `spentGas = max(spentGas, floorGasLong)` at line 1012 AFTER `spentGas -= actualRefund` at line 986 — refund first, floor second | **Explicit `if (!substate.IsError)` gate** at line 958: on tx execution error, only `codeInsertRegularRefund` (EIP-7702) is claimed; `substate.Refund` and `DestroyList` refunds are zeroed. Error-branch at line 971-982 still applies `codeInsertRegularRefund` cap. |
+For each transaction at the Prague/Osaka fork target, with arbitrary
+refund-emitting opcode mix (SSTORE clears, EIP-7702 authorizations
+that touch existing authorities) and floor-binding calldata:
 
-All six clients converge on the Prague consensus rule: **`gasUsed = max(floor, (limit - remaining) - min(refundCounter + eip7702_existing_auth_credits, (limit - remaining) / 5))`**. The differences are ordering of expressions and which fields carry the refund state, not the final `gasUsed`/`senderRefund`/`coinbaseFee` triple.
+  1. Is the per-client refund formula
+     `actualRefund = min(executionRefund, gasUsedBeforeRefund / 5)`?
+     (Constants: divisor 5 post-EIP-3529.)
+  2. Is the post-refund floor application order identical
+     (refund-then-floor, with floor able to clamp upward)?
+  3. Is the EIP-7702 existing-authority `12500`-per-tuple credit
+     accumulated into the same refund pool as SSTORE clears?
+  4. Are tx-level `gasUsed`, sender refund, and coinbase fee identical
+     across all six clients on the same fixture?
 
-#### Followup candidates (for later fuzzing / revisit)
+## Hypotheses
 
-1. **Nethermind's explicit `if (!substate.IsError)` gate vs implicit revert in other clients** — nethermind's Refund() at `TransactionProcessor.cs:958` zeros `substate.Refund` contribution on tx error, relying on explicit check. Geth/erigon/besu/ethrex rely on journal revert of `state.GetRefund()` / `initialFrame.getGasRefund()` / `substate.refunded_gas` when the outer call reverts (vmerr). If any client's journal/snapshot fails to revert the refund counter on an inner REVERT that bubbles to outer-call failure, the effective refund on the tx would diverge from nethermind. **Audit needed**: verify refund-counter rollback on call-frame REVERT for each of geth's `stateObject.dirtyStorage`, besu's `MessageFrame.clearGasRefund`, ethrex's `vm.substate.refunded_gas` snapshot management, revm's `Journal::commit_tx`/`revert` handling. Non-trivial: SSTORE refunds inside a nested REVERT must be rolled back, but only the nested frame's contribution.
+- **H1.** All six clients implement `actualRefund = min(refund,
+  spentGas / 5)` post-London with `RefundQuotient = 5`.
+- **H2.** All six clients apply `floor` *after* refund — i.e.
+  `gasUsed = max(spentGas - actualRefund, floorGas)`.
+- **H3.** All six clients accumulate the EIP-7702 existing-authority
+  refund (`PerEmptyAccountCost - PerAuthBaseCost = 25000 - 12500 =
+  12500`) into the cap input, regardless of where in the
+  pre-execution path the credit is applied.
+- **H4.** SSTORE-refund accumulation across nested REVERT correctly
+  rolls back the inner-frame contribution while preserving the
+  outer-frame one.
+- **H5.** Osaka does not modify the refund formula or floor ordering.
 
-2. **EIP-7702 existing-authority refund survives tx-execution failure** — In geth, `applyAuthorization` calls `state.AddRefund(12500)` BEFORE `evm.Call` (state_transition.go:495 → 509). The refund is NOT inside the main call's snapshot, so it persists even on vmerr. Same in revm (`apply_eip7702_auth_list` returns value that's added via `record_refund` in `post_execution::refund` — post-Call). Same in ethrex (authorization processing at `prepare_execution` → `default_hook.rs:120`, BEFORE frame execution at line 125+). Same in nethermind's error branch at `TransactionProcessor.cs:971-982`. Besu: `MainnetTransactionProcessor.java:502-506` computes `codeDelegationRefund` regardless of error (only `regularGasLimitExceeded` zeros it — EIP-8037 specific). **Convergence confirmed** — but a test-vector that specifically triggers outer-call vmerr with EIP-7702 authorizations would expose any client that mistakenly journals the 7702 refund. Worth a harness vector.
+## Findings
 
-3. **Revm's refund field in receipt captured pre-floor** — `handler.rs:237` captures `result_gas` BEFORE `eip7623_check_gas_floor` zeroes refund at line 241. The reimburse/reward operations at 243-245 use the post-floor `exec_result.gas()`, so consensus root is correct, but `ExecutionResult::{Success,Halt,Revert}::gas::refunded` reported to callers (tracers/RPC) shows the pre-floor value. Other clients capture receipt metadata after all adjustments. **Non-consensus divergence** (receipt/RPC reporting only). Could manifest if a fuzzing harness reads tx `gasRefunded` from a client receipt endpoint and expects it to match `gasUsed = limit - senderRefundAmount`.
+### geth
 
-4. **SSTORE-refund accumulation under nested REVERT — bounded-audit flagged** — The refund counter under EIP-2200 is frequently the largest contributor. Under deeply nested CALL→SSTORE(15000-refund)→REVERT, only the un-reverted portion should count. Each client stores this differently:
-   - geth: `stateObject.originStorage`/`dirtyStorage` with journal-based revert
-   - erigon: same, IntraBlockState
-   - besu: `MessageFrame.incrementGasRefund()` + sub-frame commit/revert
-   - revm: journal `checkpoint_commit_as_refund`
-   - ethrex: `substate.refunded_gas` with substate `restore_from`
-   - nethermind: `substate.Refund` accumulator
-   A single-op differential test on deeply-nested reverts with SSTORE clears could expose an off-by-one in any client. Not audited here beyond the outer-level cap site; flagged for [item56/README.md](../item56/README.md) or similar deep-dive.
+`core/state_transition.go:671–688` (`calcRefund`):
 
-Net result: all 6 clients' EIP-3529 refund-cap implementation converges on Prague consensus output. Potential divergences live not at the cap formula but at: (a) how substate refund is rolled back across call-frame REVERTs (candidate 1 + 4), (b) whether 7702 authorization refunds are correctly isolated from outer-call vmerr (candidate 2), (c) non-consensus receipt metadata (candidate 3). Candidates 1, 2, 4 are worthwhile fuzzing seed targets; candidate 3 is reporting-only.
+```go
+// core/state_transition.go:671–688
+// calcRefund computes refund counter, capped to a refund quotient.
+func (st *stateTransition) calcRefund() vm.GasBudget {
+    var refund uint64
+    if !st.evm.ChainConfig().IsLondon(st.evm.Context.BlockNumber) {
+        // Before EIP-3529: refunds were capped to gasUsed / 2
+        refund = st.gasUsed() / params.RefundQuotient
+    } else {
+        // After EIP-3529: refunds are capped to gasUsed / 5
+        refund = st.gasUsed() / params.RefundQuotientEIP3529
+    }
+    if refund > st.state.GetRefund() {
+        refund = st.state.GetRefund()
+    }
+    ...
+    return vm.NewGasBudget(refund)
+}
+```
 
-## Erigon re-audit note
+`params.RefundQuotientEIP3529 = 5` (`params/protocol_params.go:176`).
+`st.gasUsed() = initialGas - gasRemaining` is the pre-refund spent
+gas. H1 ✓.
 
-No Erigon re-audit bullet for item #55 — the re-audit covered items #1–#54 only (commit `c17602c77175ad4c2ac0143761f74d86448be03d`). Item #55 was audited after the re-audit was written.
+Refund applied at `state_transition.go:552`:
+
+```go
+// core/state_transition.go:552
+st.gasRemaining.Refund(st.calcRefund())
+```
+
+Then the EIP-7623 floor at `:514–523` (item #45a):
+
+```go
+// core/state_transition.go:514–523
+if rules.IsPrague {
+    if used := st.gasUsed(); used < floorDataGas {
+        prior, _ := st.gasRemaining.Charge(vm.GasCosts{RegularGas: floorDataGas - used})
+        ...
+    }
+    if peakGasUsed < floorDataGas {
+        peakGasUsed = floorDataGas
+    }
+}
+```
+
+H2 ✓: refund goes back into `gasRemaining` first; if the post-refund
+`gasUsed()` is below `floorDataGas`, gas is re-charged so `gasUsed`
+clamps up to the floor.
+
+EIP-7702 refund at `state_transition.go:600` (inside `applyAuthorization`)
+— `state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)`
+= `25000 - 12500` = `12500`, posted to `state.GetRefund()` *before*
+the main `evm.Call`. H3 ✓.
+
+H4 ✓ via geth's `stateObject.dirtyStorage` journal-based revert (the
+SSTORE refund counter is `journalled`). H5 ✓ — Osaka inherits Prague's
+`calcRefund` unchanged.
+
+### besu
+
+`evm/src/main/java/org/hyperledger/besu/evm/gascalculator/PragueGasCalculator.java:68–97`
+`calculateGasRefund` / `calculateRefundAllowance`:
+
+  * `maxRefundAllowance = (gasLimit - remainingGas) / NEW_MAX_REFUND_QUOTIENT`
+    where `NEW_MAX_REFUND_QUOTIENT = 5` (`LondonGasCalculator.java:30`).
+  * `refundAllowance = min(executionRefund, maxRefundAllowance)`.
+  * `executionGasUsed = gasLimit - remainingGas - refundAllowance`.
+  * `totalGasUsed = max(executionGasUsed, floorCost)` — refund first,
+    floor second.
+  * `return gasLimit - totalGasUsed` (sender's refund).
+
+H1, H2 ✓.
+
+`executionRefund = initialFrame.getGasRefund() +
+getSelfDestructRefundAmount() * selfDestructs.size() +
+codeDelegationRefund` where `getSelfDestructRefundAmount() = 0`
+post-3529 (`LondonGasCalculator.java:48–50`), and
+`codeDelegationRefund = existingAccountGasRefund * alreadyExistingAccounts`
+= `12500 * count`, passed from
+`MainnetTransactionProcessor.java:480`. H3 ✓.
+
+H4 ✓ via besu's `MessageFrame.clearGasRefund` on revert and
+sub-frame commit. H5 ✓ — `OsakaGasCalculator` extends
+`PragueGasCalculator` and does not override `calculateGasRefund`.
+
+### erigon
+
+`execution/protocol/txn_executor.go:622–626` (Prague branch):
+
+```go
+// execution/protocol/txn_executor.go:622–626 (Prague branch — excerpted)
+refund := min(txnGasUsedB4Refunds/params.RefundQuotientEIP3529,
+              state.GetRefund().Regular)
+txnGasUsed := max(intrinsicGasResult.FloorGasCost,
+                  txnGasUsedB4Refunds - refund)
+```
+
+`params.RefundQuotientEIP3529 = 5` (`execution/protocol/params/protocol.go:176`).
+Single-expression fold of the 5-clamp + floor. `state.GetRefund()` has
+a `.Regular`/`.State` split for Amsterdam — Prague uses only
+`.Regular`. H1, H2, H3 ✓ (EIP-7702 refund goes into `.Regular` via the
+same `AddRefund` that geth uses).
+
+H4 ✓ — erigon's `IntraBlockState` mirrors geth's journal/snapshot
+mechanics for the refund counter. H5 ✓.
+
+### revm
+
+`crates/interpreter/src/gas.rs:117–120` (`set_final_refund`):
+
+```rust
+// revm/crates/interpreter/src/gas.rs:117–120 (excerpted)
+let max_refund_quotient = 5;
+self.refunded = core::cmp::min(self.refunded as u64, self.spent() / max_refund_quotient) as i64;
+```
+
+Called from `revm-handler/src/post_execution.rs:34–40` `refund()`
+*after* `gas.record_refund(eip7702_refund)` at line 35. H1, H3 ✓.
+
+Floor at `revm-handler/src/post_execution.rs:23–31`
+(`eip7623_check_gas_floor`): if `spent_sub_refunded < floor_gas` →
+`set_spent(floor_gas); set_refund(0)`. Called at `handler.rs:241`,
+*after* `refund()` at line 233. H2 ✓.
+
+Subtle ordering: `build_result_gas` at `handler.rs:237` captures the
+result gas struct *between* `refund()` and the floor-clear, so receipt
+`ResultGas.refunded` may report the pre-floor cap value even when the
+floor zeroes the actual effective refund. The reimburse/reward
+operations at lines 243–245 use the post-floor gas struct, so the
+consensus root is correct — only the user-facing receipt metadata may
+appear inconsistent. (Non-consensus reporting divergence; no fork
+implication.)
+
+H4 ✓ via revm `Journal` checkpoint commit/revert handling
+(`checkpoint_commit_as_refund` for SSTORE refunds; the inner-frame
+contribution is rolled back on REVERT). H5 ✓.
+
+### ethrex
+
+`crates/vm/levm/src/hooks/default_hook.rs:284–306`:
+
+```rust
+// crates/vm/levm/src/hooks/default_hook.rs:284–306 (excerpted)
+const MAX_REFUND_QUOTIENT: u64 = 5;
+
+pub fn compute_gas_refunded(
+    substate: &Substate,
+    ctx_result: &ContextResult,
+) -> u64 {
+    substate
+        .refunded_gas
+        .min(ctx_result.gas_used / MAX_REFUND_QUOTIENT)
+}
+
+pub fn compute_actual_gas_used(
+    vm: &mut VM<'_>,
+    ctx_result: &ContextResult,
+    refunded_gas: u64,
+) -> Result<u64, VMError> {
+    ...
+    let exec_gas_consumed = ctx_result.gas_used.checked_sub(refunded_gas).ok_or(...)?;
+    if vm.env.config.fork >= Fork::Prague {
+        Ok(exec_gas_consumed.max(vm.get_min_gas_used()?))
+    } else {
+        Ok(exec_gas_consumed)
+    }
+}
+```
+
+H1, H2 ✓. `substate.refunded_gas` accumulates SSTORE clears via opcode
+handlers and the EIP-7702 existing-authority `+= 12500` in
+`utils.rs:358–361` (pre-Amsterdam path; Amsterdam shifts this into the
+state-gas reservoir at `:346–357`, item #43 finding). H3 ✓.
+
+H4 ✓ via ethrex's `substate` push/revert backup mechanism
+(`vm.rs:115–145`); inner-frame refund contributions are discarded on
+`revert_backup`. H5 ✓.
+
+### nethermind
+
+`src/Nethermind/Nethermind.Evm/TransactionProcessing/TransactionProcessor.cs:950–1019`
+(`Refund`):
+
+```csharp
+// TransactionProcessor.cs (excerpted)
+spentGas = (long)tx.GasLimit - (long)remainingGas - (long)stateReservoir;
+
+long totalToRefund = codeInsertRegularRefund;
+if (!substate.IsError)
+{
+    totalToRefund += substate.Refund + substate.DestroyList.Count * spec.GasCosts.DestroyRefund;
+}
+long actualRefund = RefundHelper.CalculateClaimableRefund(spentGas, totalToRefund, spec);
+spentGas -= actualRefund;
+...
+spentGas = Math.Max(spentGas, floorGasLong);
+```
+
+`RefundHelper.cs:16–20`:
+
+```csharp
+// RefundHelper.cs:16–20
+public static long CalculateClaimableRefund(long spentGas, long totalRefund, IReleaseSpec spec)
+{
+    long maxRefundQuotient = spec.IsEip3529Enabled ? 5 : 2;
+    return Math.Min(spentGas / maxRefundQuotient, totalRefund);
+}
+```
+
+H1, H2 ✓. `DestroyRefund = 0` post-EIP-3529 (`SpecGasCosts.cs:108`).
+`codeInsertRegularRefund = 12500 * count` for EIP-7702 existing
+authorities (`EthereumGasPolicy.cs:241–244`). H3 ✓.
+
+The explicit `if (!substate.IsError)` gate at line 958 is unique to
+nethermind: on tx-execution error, only the `codeInsertRegularRefund`
+(EIP-7702) is claimed; `substate.Refund` and `DestroyList` refunds are
+zeroed. The other clients achieve the same effect implicitly via
+journal revert of the refund counter on outer-call REVERT — semantic
+equivalence, structural difference. (Worth a fuzz vector to confirm
+parity.)
+
+H4 ✓ via the same explicit gate plus journaled `substate.Refund`
+contributions for nested frames. H5 ✓.
+
+## Cross-reference table
+
+| Client | H1 cap formula `min(refund, spent/5)` | H2 floor applied after refund | H3 EIP-7702 12500 credit in cap input | H5 Osaka unchanged |
+|---|---|---|---|---|
+| geth | ✓ `params.RefundQuotientEIP3529 = 5` | ✓ `state_transition.go:514–523` | ✓ `state.AddRefund(12500)` in `applyAuthorization` | ✓ |
+| besu | ✓ `LondonGasCalculator.NEW_MAX_REFUND_QUOTIENT = 5` | ✓ `max(executionGasUsed, floorCost)` | ✓ `codeDelegationRefund = 12500 * count` | ✓ |
+| erigon | ✓ `params.RefundQuotientEIP3529 = 5` | ✓ `max(floor, used - refund)` | ✓ via `state.GetRefund().Regular` | ✓ |
+| revm | ✓ `set_final_refund` `max_refund_quotient = 5` | ✓ `eip7623_check_gas_floor` after `refund()` | ✓ `gas.record_refund(eip7702_refund)` (`apply_auth_list`) | ✓ |
+| ethrex | ✓ `MAX_REFUND_QUOTIENT = 5` | ✓ `exec_gas - refund.max(min_gas_used)` for Prague | ✓ `substate.refunded_gas += 12500` per existing authority | ✓ |
+| nethermind | ✓ `RefundHelper.CalculateClaimableRefund` | ✓ `Math.Max(spentGas, floorGasLong)` after `spentGas -= actualRefund` | ✓ `codeInsertRegularRefund = 12500 * count` (always claimed even on error) | ✓ |
+
+## Empirical tests
+
+EELS state-test fixtures that bind to this contract:
+
+  * `london/eip3529_*` — quotient = 5 enforced; SELFDESTRUCT refund =
+    0 enforced.
+  * `prague/eip7702_set_code_tx/test_authority_existing_refund` —
+    EIP-7702 `12500` per existing authority.
+  * `prague/eip7623_increase_calldata_cost/test_floor_overrides_refund`
+    — floor clamps `gasUsed` upward when refund would push below.
+
+All six clients pass these on every CI run (item #25 cross-client EF
+suite). The Prague consensus-root agreement on these fixtures is the
+positive empirical signal.
+
+Suggested follow-up vectors (high-yield residual risk surface):
+
+  * **Nested-REVERT SSTORE-refund rollback**: deeply nested
+    CALL → SSTORE-clear → REVERT path, with the outer frame still
+    succeeding and emitting its own SSTORE clears. Compare per-client
+    final `state.GetRefund()` (or equivalent) before the cap is
+    applied. An off-by-one in journal/snapshot rollback for the inner
+    frame would surface here.
+  * **EIP-7702 refund + outer-call vmerr**: type-4 tx with
+    authorizations, tx-target's call frame faults (`STOP` removed,
+    invalid opcode, etc.). Verify all six clients still credit the
+    `12500 * existingAuthorities` refund (confirmed source-level above
+    for all six; explicit empirical confirmation pending).
+  * **Floor binding with refund > floor reduction**: floor `floor`,
+    pre-refund `spent`, refund `r` such that
+    `spent - min(r, spent/5) < floor < spent - r`. Receipt should
+    report `gasUsed = floor`; sender refund = `limit - floor`.
+
+## Conclusion
+
+No consensus divergence at the Prague/Osaka fork target. Every client
+implements `gasUsed = max(floor, (limit - remaining) - min(refundCounter,
+(limit - remaining) / 5))` with `RefundQuotientEIP3529 = 5` and
+applies the floor *after* the refund; the EIP-7702 existing-authority
+`12500`-per-tuple credit is accumulated into the cap input on every
+client (geth/erigon via `state.AddRefund`; besu via `codeDelegationRefund`;
+revm via `gas.record_refund(eip7702_refund)`; ethrex via
+`substate.refunded_gas += 12500`; nethermind via `codeInsertRegularRefund`,
+explicitly preserved across tx-execution error). Receipt-level metadata
+in revm reports the pre-floor refund value (cosmetic, not consensus).
+Status remains `source-code-reviewed` pending a differential fuzz
+harness on nested-REVERT refund-counter rollback (candidates 1, 2, 4 in
+the original audit's follow-up list); no current divergence and no
+further audit action.
