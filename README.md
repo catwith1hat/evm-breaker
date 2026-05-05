@@ -24,7 +24,7 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#122](item122/) | `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks | 5-vs-1 | besu | D — code-level only; engine API hash check blocks live exploitation (see note) | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
 | [#121](item121/) | `withdrawalsRoot` absent from header: ethrex lacks fork-gating check | 5-vs-1 | ethrex | D — code-level only; engine API hash check blocks live exploitation (see note) | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
 | [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | 5-vs-1 | ethrex | **Active** — 32 ETH validator proposes the block; ethrex accepts, all others reject | [Kurtosis demo](item127/kurtosis/) |
-| [#45b](item45b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | 5-vs-1 | revm/reth | **Active** — sustained blob spam | [Kurtosis demo](item45b/) · [state test](item45b/blobbasefee_divergence.json) |
+| [#45b](item45b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | 5-vs-1 | revm/reth | **Active** — sustained blob spam | [Kurtosis demo](item45b/kurtosis/) · [state test](item45b/blobbasefee_divergence.json) |
 | [#89](item89/) | Second overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split | 4-way | revm wraps; erigon/ethrex error; nethermind MaxValue | **Active** — extreme blob spam | [state test](item89/fixture/test_second_overflow.json) |
 | [#52](item52/) | ethrex `!was_empty` guard: pre-existing empty accounts not deleted by EIP-161 | 5-vs-1 | ethrex | D — synthetic state | [state tests](item52/) |
 | [#62](item62/) | revm/reth missing EIP-7610 storage-root collision check in CREATE | 5-vs-1 | revm/reth | D — custom genesis | [Kurtosis demo](item62/kurtosis_demo/) · [state test](item62/fixture/) |
@@ -72,5 +72,5 @@ itemNN/          per-item audit and fixtures
 WORKLOG.md       full sequential audit log (152 items)
 METHODOLOGY.md   prompt templates and process documentation
 AGENTS.md        agent instructions
-demo/kurtosis/   live devnet demos (item45b blob-fee fork, item62 CREATE fork)
+item45b/kurtosis/   live devnet demo (blob-fee fork, revm/reth fake_exponential overflow)
 ```
