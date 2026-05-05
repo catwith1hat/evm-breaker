@@ -83,9 +83,19 @@ The threshold is a **one-way ratchet**: once `excess_blob_gas` crosses 284,284,0
 blob activity falls, it decays back below the threshold at the same rate. But the window
 can persist for many slots under continued blob pressure.
 
+**Attack cost estimate:**
+- **Blob spam to threshold**: `excess_blob_gas` grows by 786,432/block at max load.
+  Reaching 284,284,039 from 0 takes ~362 blocks (~72 min). The blob base fee is near-zero
+  at the start and rises gradually along the way. Integrating the EIP-4844 fee schedule
+  over this ramp gives a total blob fee cost on the order of **~10 ETH** (dominant cost;
+  regular gas adds ~0.7 ETH at 10 gwei). Organic blob traffic reduces this further.
+- **As a malicious proposer**: 32 ETH validator stake; spam cost is optional if threshold
+  is already reached organically.
+
 **Conclusion:** the bug activates passively under organic high-blob-demand conditions.
-A malicious actor can force it with 32 ETH and ~72 minutes of blob spam. Either way,
-any reth validator proposing at that moment triggers the fork involuntarily.
+Attack cost is approximately **~10 ETH** in blob fees to reach the threshold, or **32 ETH**
+as a malicious proposer. Either way, any reth validator proposing at that moment triggers
+the fork involuntarily.
 
 #### Additional notes / potential divergences observed during the research
 
