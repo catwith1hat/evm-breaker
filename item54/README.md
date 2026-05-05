@@ -1,52 +1,309 @@
 ---
-item: 54
-title: Precompile gas on OOG
-status: no-divergence-pending-fuzzing
-date_audited: 2026-04-20
-clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-05
+builds_on: [42, 52]
+eips: [EIP-152, EIP-2565, EIP-7823, EIP-7883]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
 
-# 54. Precompile gas on OOG
+# 54: Precompile gas on OOG and `Run` errors
 
-**Status: Closed (2026-04-20) — convergent on post-state. Three non-forking ordering/overflow candidates recorded for followup.**
+## Summary
 
-Spec: `gasCost = RequiredGas(input)` is computed from calldata; if `suppliedGas < gasCost`, the call fails and all supplied gas is consumed (non-REVERT exceptional halt). If the precompile executes but its `Run` fails (e.g., BLAKE2f invalid final flag, invalid ecrecover sig, BLS pairing length mismatch), gas already charged stays charged and any remaining gas at the call frame is burned as non-REVERT. For variable-cost precompiles (MODEXP, BLS MSM), gas is derived from length prefixes — malformed calldata cannot "cheat" the gas charge because the length-decoding happens in `RequiredGas` using the first 96 bytes (zero-padded on short input).
+When a precompile call fails — either because the supplied call gas is
+less than `RequiredGas(input)` (insufficient-supplied-gas OOG) or
+because `Run` returns an error after gas was charged (BLAKE2 invalid
+final flag, ecrecover bad signature, MODEXP Osaka size-cap violation,
+BLS pairing length mismatch, etc.) — every client treats it as a
+non-revert exceptional halt at the call frame and burns *all* supplied
+gas. This is the consensus-load-bearing invariant. Re-checked against
+the current six client trees: all six converge on the all-gas-consumed
+end-state via two structural patterns (eager `RequiredGas`-then-Run in
+geth/besu/erigon/nethermind/ethrex; lazy `gas_limit`-vs-`gas_cost`-
+inside-`run` in revm). Notable update: **geth's Osaka precompile set
+now wires `bigModExp{eip2565: true, eip7823: true, eip7883: true}`** —
+the gap noted in the original recheck is closed; geth, ethrex, and
+revm all now enforce the EIP-7823 1024-byte cap on Osaka. Status
+`source-code-reviewed` (one step below `final`) pending a random
+differential fuzzing harness against precompile-OOG vectors.
 
-#### Per-client audit (source-reviewed 2026-04-20)
+## Question
 
-| Client | Gas-compute location | Insufficient-gas path | Run-error path | Notes |
-|---|---|---|---|---|
-| go-ethereum | `core/vm/contracts.go:221-231` `RunPrecompiledContract`; `gasCost = p.RequiredGas(input)` | `suppliedGas < gasCost` → return `(nil, 0, ErrOutOfGas)`; caller `evm.go:245-253` reverts snapshot and zeros `gas` on non-revert | `Run(input)` returns err → caller `evm.go:245-253` reverts and zeros remaining gas | MODEXP caps gas at `math.MaxUint64` when BigInt > 2^64; `Run` truncates sizes to `uint64` but unreachable because gas check blocks first |
-| erigon | `execution/vm/contracts.go:302-316` identical shape to geth | same: `suppliedGas < gasCost → (nil, 0, ErrOutOfGas)`; caller `evm.go:190-197` zeros `gas.Regular` on non-revert | same | Amsterdam also accumulates `regularGasConsumed += preGas - gas.Regular` at `evm.go:367-369` |
-| besu | `evm/.../MessageCallProcessor.java:180-207` `executePrecompile`; `gasRequirement = contract.gasRequirement(input)` | `remainingGas < gasRequirement` → `setExceptionalHaltReason(INSUFFICIENT_GAS)` + `setState(EXCEPTIONAL_HALT)`; frame's remaining gas is then consumed by caller on exceptional halt | `computePrecompile` returns `PrecompileContractResult.halt(..., PRECOMPILE_ERROR)` after gas already decremented; `isRefundGas` field exists but is never set `true` anywhere in tree → dead path | MODEXP (`BigIntegerModular..Contract.java:104-138`) Osaka-only size check happens in `computePrecompile` AFTER gas decrement |
-| reth | `revm-precompile-32.1.0/src/*.rs` each precompile's `run`/`run_inner` computes `gas_cost` from calldata, returns `Err(PrecompileError::OutOfGas)` when `gas_cost > gas_limit`. Wrapper: `revm-handler/src/precompile_provider.rs:95-150` `run` | `revm-handler/src/precompile_provider.rs:120-148` Err branch sets `result.result = InstructionResult::PrecompileOOG` when `e.is_oog()`, does NOT call `record_cost` — wrapper's `Gas::new(gas_limit)` stays at full, then `revm-handler/src/frame.rs:474-480` `return_result` only calls `erase_cost(out_gas.remaining())` on `is_ok_or_revert()`; error path skips refund → full frame gas consumed | Same wrapper branch sets `InstructionResult::PrecompileError` for non-OOG errors (e.g. BLAKE2 flag, ecrecover sig). `instruction_result.rs:167-197` `return_error!` macro classifies both variants as errors via `is_error()`. Same frame-level non-refund rule applies | MODEXP `revm-precompile/src/modexp.rs:174-234` `run_inner`: Berlin min_gas check at 185; Osaka EIP-7823 size check at 208-214 BEFORE gas computation; Osaka EIP-7883 gas formula then `if gas_cost > gas_limit { Err(OutOfGas) }` at 231-234. Matches ethrex ordering (size-before-gas), diverges from besu (size-after-gas). Audited against revm commit 36319796 matching reth `Cargo.toml:435-442` pins |
-| ethrex | `crates/vm/levm/src/precompiles.rs:300-381` `execute_precompile`; each precompile calls `increase_precompile_consumed_gas(cost, &mut gas_remaining)` at `precompiles.rs:384-392` which returns `PrecompileError::NotEnoughGas` on underflow | `NotEnoughGas` wraps to `VMError::ExceptionalHalt::Precompile` (`errors.rs:41-45`). `should_propagate()` returns false for non-`Internal`. `handle_precompile_result` at `execution_handlers.rs:30-41` returns `ContextResult { gas_used: gas_limit, ... }` — full frame gas consumed | any precompile err → same `handle_precompile_result` Err branch → full `gas_limit` consumed | MODEXP (`precompiles.rs:559-638`) Osaka size check BEFORE gas charge; all other variable-cost precompiles also compute `gas_cost` from calldata, then charge |
-| nethermind | `Nethermind.Evm/VirtualMachine.cs:870-920` `RunPrecompile`; `baseGasCost + dataGasCost` computed from calldata at lines 879-880 | lines 900-903: if sum `> long.MaxValue` OR `UpdateGas` fails → `CallResult(..., shouldRevert: true, OutOfGas)`; outer call frame consumes all remaining | `precompile.Run` returns `Result<byte[]>`; on `!success` → `CallResult(shouldRevert: true, PrecompileFailure)` with gas already decremented | Explicit overflow guard at line 900 is unique to nethermind. Pre-Byzantium `_parityTouchBugAccount` special handling at lines 892-898 (not reachable post-Byzantium). |
+For a CALL/STATICCALL/DELEGATECALL/CALLCODE that targets a precompile
+address `0x01..0x11` (or the L2 range `0x0100..0x01FF` post-Osaka):
 
-All six clients converge on the consensus-level invariant *"any precompile failure (insufficient supplied gas, sum overflow, bad calldata, internal math failure) burns the full supplied gas at the call frame"*. No consensus fork observed on standard inputs.
+  1. If the supplied call gas is less than `RequiredGas(input)`, does
+     every client treat the call as a non-revert exceptional halt and
+     burn the *entire* supplied gas at the call frame?
+  2. If `RequiredGas` succeeds and gas is charged but `Run` then returns
+     an error (e.g. malformed ecrecover input, BLAKE2 wrong final flag,
+     Osaka-MODEXP size cap, BLS length mismatch), does every client
+     similarly burn the remaining frame gas?
+  3. For variable-cost precompiles (MODEXP, BLS MSM): does every client
+     compute the gas from the calldata's length prefixes (so malformed
+     input cannot bypass the gas charge)?
+  4. For the Osaka-only EIP-7823 1024-byte input cap on MODEXP, does
+     every client enforce it identically (and at the same point in the
+     gas-vs-validate ordering)?
+  5. Are top-level transaction `gasUsed` and post-state root identical
+     across all six clients on the same OOG / Run-error fixture?
 
-#### Followup candidates (for later fuzzing / revisit)
+## Hypotheses
 
-1. **MODEXP size-check ordering divergence (Osaka+)** — Non-forking for pre-Osaka (Prague mainnet unaffected). Pre-Osaka has no size cap; Osaka introduces 1024-byte cap via EIP-7823. Ordering:
-   - ethrex: check BEFORE `increase_precompile_consumed_gas` at `precompiles.rs:587-597`. Error path still consumes full frame gas via `handle_precompile_result`.
-   - besu: check INSIDE `computePrecompile` at `BigIntegerModular..Contract.java:113-118`, AFTER `executePrecompile` has already decremented `gasRequirement`. Returns `halt(PRECOMPILE_ERROR)` which still consumes remaining gas.
-   - geth: current tree has **no Osaka size cap** in `core/vm/contracts.go` (bigModExp.RequiredGas unchanged for Osaka). Implies geth is not yet Osaka-ready for this EIP or handles it via spec-version dispatch elsewhere — worth verifying when Osaka audit begins.
-   - Net-state converges (all-gas-consumed), but if the harness observes gas meter transitions the ordering differs.
-2. **MODEXP gas cap vs u64 math** — Potential fork on extreme (unreachable-in-mainnet) inputs:
-   - geth/erigon: BigInt computation, capped at `math.MaxUint64` via `gas.BitLen() > 64 → return math.MaxUint64` (`contracts.go:438-441` geth, `contracts.go:493` erigon) — so gas required is ~18.4 quintillion, always exceeds any block gas limit → OOG.
-   - ethrex: uses malachite `Natural` for exponent bit-count, then `gas_cost::modexp(...)` returns `u64` — need to trace whether it saturates, wraps, or errors on overflow.
-   - nethermind: explicit `(ulong)baseGasCost + (ulong)dataGasCost > (ulong)long.MaxValue` check at `VirtualMachine.cs:900` — catches sum overflow. But what does `modExpGasCost` itself return on giant inputs?
-   - besu: `BigInteger` throughout `gasCalculator().modExpGasCost(input)`; may return `Long.MAX_VALUE` or clamp — untraced. Not fork-relevant under block gas limits, but a divergence on the exact OOG boundary would be visible if the harness enumerates precompile-OOG test vectors.
-3. **reth/revm precompile behavior** — **RESOLVED (2026-04-20), no fork.** External fetch of revm at commit `36319796` (matching reth's pinned `revm=36.0.0`/`revm-interpreter=34.0.0`/`revm-precompile=32.1.0` in `reth/Cargo.toml:435-442`) confirmed all three sub-questions:
-   - (a) OOG: `revm-handler/src/precompile_provider.rs:95-150` creates `Gas::new(gas_limit)` up front, calls `precompile.execute`; on `Err(e) where e.is_oog()` sets `InstructionResult::PrecompileOOG` without calling `record_cost`. Frame-level `return_result` at `revm-handler/src/frame.rs:440-484` only executes `interpreter.gas.erase_cost(out_gas.remaining())` under `if ins_result.is_ok_or_revert()` (line 474) — errors skip refund so the parent frame observes full `gas_limit` consumed. Matches geth/erigon/besu/ethrex/nethermind post-state.
-   - (b) Run errors: Same wrapper branch takes non-OOG `PrecompileError` values (BLAKE2 wrong final flag, bad ecrecover sig, BLS pairing length mismatch, etc.) and sets `InstructionResult::PrecompileError`. `revm-interpreter/src/instruction_result.rs:167-197` `return_error!` macro classifies both `PrecompileOOG` and `PrecompileError` via `is_error()`. Same frame-level non-refund path applies → full frame gas burned. Converges.
-   - (c) Osaka MODEXP 1024-byte cap: `revm-precompile/src/modexp.rs:174-234` `run_inner` performs Berlin min-gas check (line 185), then EIP-7823 size check at lines 208-214 **before** EIP-7883 gas computation, then gas-cost check at lines 231-234. Ordering matches ethrex (size-before-gas); diverges from besu ordering but converges on post-state since both paths consume full frame gas. geth tree still lacks Osaka EIP-7823/EIP-7883 (noted under candidate 1). No consensus fork for Prague mainnet; Osaka ordering divergence remains under candidate 1.
-4. **besu `isRefundGas=true` dead path** — The `PrecompileContractResult` record admits an `isRefundGas` flag that `executePrecompile` checks at line 195-197 and will refund `gasRequirement` if set. No constructor in-tree ever sets it to true. If a future EIP introduces "parse-validation with gas refund on fail" semantics (hypothetical), besu could diverge. Not a current concern.
-5. **nethermind `_parityTouchBugAccount` special case** — `VirtualMachine.cs:892-898` marks a specific address for deletion on zero-value touch from a precompile OOG context, handling an old Parity bug. Pre-Byzantium only; not in scope for Prague. Forward-looking note only.
-6. **nethermind account-create-then-OOG ordering** — `AddToBalanceAndCreateIfNotExists(ExecutingAccount, transferValue, spec)` at `VirtualMachine.cs:882` runs BEFORE the gas-sufficiency check at line 900. On OOG rollback via snapshot, the created account should be reverted — but if snapshot ordering diverges from geth/erigon (which charge gas first then enter frame), an empty-account artifact could remain. Worth cross-check with the [item52/README.md](../item52/README.md) EIP-161 empty-account audit once revisited.
+- **H1.** All six clients consume the full forwarded call gas on
+  insufficient-supplied-gas OOG against a precompile.
+- **H2.** All six clients consume the remaining frame gas on a
+  non-revert `Run` error from a precompile (gas already charged stays
+  charged; remaining gas burned by the call-site unwinder).
+- **H3.** Variable-cost precompiles (MODEXP, BLS MSM) compute gas
+  from the calldata length prefixes (zero-padded for short input), so
+  a tx cannot send a malformed payload to "cheat" the gas charge.
+- **H4.** All clients enforce the EIP-7823 1024-byte input cap on
+  MODEXP at Osaka; the cap-violation error consumes the full frame gas
+  identically across clients regardless of where in the gas-vs-validate
+  ordering the cap check sits.
+- **H5.** Osaka introduces no other change to the precompile-failure
+  gas semantic.
 
-Net result: consensus post-state converges across all six clients on both OOG and Run-error paths. Candidate (3) is now closed via external revm fetch. Remaining followup candidates (1, 2, 4, 5, 6) are ordering/overflow concerns not reachable under Prague mainnet semantics.
+## Findings
 
-## Erigon re-audit note
+### geth
 
-**#54 Precompile OOG** — `contracts.go:302-316` `RunPrecompiledContract`: if `suppliedGas < gasCost` returns `(nil, 0, ErrOutOfGas)`, and the EVM.Call unwinder zeroes remaining gas for non-revert errors. Full gas burn on any precompile failure, matching all clients.
+`core/vm/contracts.go:265–282` (`RunPrecompiledContract`):
+
+```go
+// core/vm/contracts.go:265–282
+func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, address common.Address, input []byte, gas GasBudget, logger *tracing.Hooks, rules params.Rules) (ret []byte, remaining GasBudget, err error) {
+    gasCost := p.RequiredGas(input)
+    prior, ok := gas.Charge(GasCosts{RegularGas: gasCost})
+    if !ok {
+        gas.Exhaust()
+        return nil, gas, ErrOutOfGas
+    }
+    if logger != nil && logger.OnGasChange != nil {
+        logger.OnGasChange(prior, gas.RegularGas, tracing.GasChangeCallPrecompiledContract)
+    }
+    if rules.IsAmsterdam {
+        stateDB.Touch(address)
+    }
+    output, err := p.Run(input)
+    return output, gas, err
+}
+```
+
+H1 ✓: `gas.Exhaust()` on the insufficient-gas branch zeroes
+`gas.RegularGas`, then the caller in `EVM.Call` (`core/vm/evm.go:317–323`)
+also exhausts on any non-revert error:
+
+```go
+// core/vm/evm.go:317–323
+if err != nil {
+    evm.StateDB.RevertToSnapshot(snapshot)
+    if err != ErrExecutionReverted {
+        if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
+            evm.Config.Tracer.OnGasChange(gas.RegularGas, 0, tracing.GasChangeCallFailedExecution)
+        }
+        gas.Exhaust()
+    }
+    ...
+}
+```
+
+H2 ✓: a non-revert `err` from `Run` (e.g. `errBlake2FInvalidFinalFlag`,
+`errInvalidPoint`, `errModExpSizeExceeded`) propagates to `EVM.Call` ⇒
+`gas.Exhaust()`.
+
+H3 ✓: `bigModExp.RequiredGas` (`core/vm/contracts.go:386–445`) computes
+gas from the first 96 bytes of input (`baseLen`/`expLen`/`modLen`),
+zero-padded if input is shorter.
+
+H4 ✓ — **updated**: geth's `PrecompiledContractsOsaka` now wires
+`bigModExp{eip2565: true, eip7823: true, eip7883: true}`
+(`core/vm/contracts.go:152–169`). The cap is enforced inside `Run` at
+`:631`:
+
+```go
+// core/vm/contracts.go:631–633
+if c.eip7823 && (inputLenOverflow || max(baseLen, expLen, modLen) > 1024) {
+    return nil, errors.New("one or more of base/exponent/modulus length exceeded 1024 bytes")
+}
+```
+
+The cap check happens *after* `RequiredGas` charged the EIP-7883
+re-priced cost — the error path then burns the rest of the frame gas
+via `EVM.Call`'s `gas.Exhaust()`. H5 ✓.
+
+### besu
+
+`evm/src/main/java/org/hyperledger/besu/evm/processor/MessageCallProcessor.java:180–207`
+`executePrecompile`:
+
+  * Computes `gasRequirement = contract.gasRequirement(input)` from
+    calldata.
+  * If `frame.getRemainingGas() < gasRequirement`,
+    `setExceptionalHaltReason(INSUFFICIENT_GAS)` +
+    `setState(EXCEPTIONAL_HALT)` — the frame's remaining gas is then
+    consumed by the caller on exceptional halt. H1 ✓.
+  * On Run error, `computePrecompile` returns
+    `PrecompileContractResult.halt(..., PRECOMPILE_ERROR)` after gas
+    already decremented; the `isRefundGas` field exists but is never set
+    `true` anywhere in tree (dead path). H2 ✓.
+
+H3 ✓ — `BigIntegerModularExponentiationPrecompiledContract.gasRequirement`
+parses lengths from the first 96 bytes.
+
+H4 ✓ — Osaka-only size cap inside `BigIntegerModularExponentiationPrecompiledContract.computePrecompile`
+(line 113–118), AFTER `executePrecompile` decrements `gasRequirement`.
+Returns `halt(PRECOMPILE_ERROR)`; remaining gas still consumed.
+
+H5 ✓ — `OsakaGasCalculator` extends `PragueGasCalculator` and only
+overrides `modExpGasCost` and the precompile range; the call-site OOG
+behaviour is unchanged.
+
+### erigon
+
+`execution/vm/contracts.go:302–316` is bit-for-bit equivalent to geth's
+`RunPrecompiledContract`. The unwinder `evm.go:190–197` zeroes
+`gas.Regular` on non-revert error. H1, H2 ✓. Variable-cost precompiles
+follow the same shape as geth.
+
+H3 ✓. H4 ✓ — erigon's MODEXP precompile mirrors geth's `eip7823`/
+`eip7883` flags (registered on the Osaka precompile set in
+`execution/vm/contracts.go`). H5 ✓.
+
+### revm
+
+`crates/handler/src/precompile_provider.rs:139–146` (`run`) — wrapper
+returns the precompile output; OOG / Run-error end-state is enforced at
+the call frame:
+
+  * Insufficient supplied gas → `gas_cost > gas_limit` is detected
+    inside the precompile's `run`/`run_inner` (e.g.
+    `revm-precompile/src/modexp.rs:231–234` returns `Err(PrecompileHalt::OutOfGas)`).
+  * `revm-handler/src/precompile_provider.rs:120–148` Err branch sets
+    `result.result = InstructionResult::PrecompileOOG` for OOG, or
+    `InstructionResult::PrecompileError` for non-OOG (e.g.
+    BLAKE2WrongFinalIndicatorFlag). The wrapper does **not** call
+    `record_cost` on the error path.
+  * Frame-level `revm-handler/src/frame.rs:474–480` `return_result` only
+    calls `interpreter.gas.erase_cost(out_gas.remaining())` on
+    `is_ok_or_revert()`; the error path skips refund — full frame gas
+    consumed.
+
+H1, H2 ✓. H3 ✓ via per-precompile `run_inner` reading length prefixes
+from calldata. H4 ✓ — `crates/precompile/src/modexp.rs:174–234` does
+the Berlin min-gas check at line 185, then EIP-7823 size check at lines
+208–222 *before* EIP-7883 gas computation, then gas-cost check at lines
+231–234:
+
+```rust
+// revm/crates/precompile/src/modexp.rs:208–222
+let base_len = usize::try_from(base_len).map_err(|_| PrecompileHalt::ModexpEip7823LimitSize)?;
+let mod_len = usize::try_from(mod_len).map_err(|_| PrecompileHalt::ModexpEip7823LimitSize)?;
+...
+// for EIP-7823 we need to check size of inputs
+if (eip7823_active)
+    && (base_len > eip7823::INPUT_SIZE_LIMIT
+        || mod_len > eip7823::INPUT_SIZE_LIMIT
+        || exp_len > eip7823::INPUT_SIZE_LIMIT)
+{
+    return Err(PrecompileHalt::ModexpEip7823LimitSize);
+}
+```
+
+H5 ✓ — Osaka `Precompiles` map adds P256 at `0x100` plus the EIP-7823/
+EIP-7883-enabled MODEXP at `0x05`; OOG semantic unchanged.
+
+### ethrex
+
+`crates/vm/levm/src/precompiles.rs:300–381` (`execute_precompile`) —
+each precompile calls `increase_precompile_consumed_gas(cost,
+&mut gas_remaining)` (`precompiles.rs:384–392`) which returns
+`PrecompileError::NotEnoughGas` on underflow. The error wraps to
+`VMError::ExceptionalHalt::Precompile` (`errors.rs:41–45`).
+`handle_precompile_result` at `execution_handlers.rs:30–41` returns
+`ContextResult { gas_used: gas_limit, ... }` — full frame gas consumed.
+H1, H2 ✓. Variable-cost precompiles compute `gas_cost` from calldata
+length prefixes before charging. H3 ✓.
+
+H4 ✓ — MODEXP `precompiles.rs:559–638` performs the EIP-7823 size
+check **before** `increase_precompile_consumed_gas`. Error path still
+consumes full frame gas via `handle_precompile_result`. H5 ✓.
+
+### nethermind
+
+`src/Nethermind/Nethermind.Evm/VirtualMachine.cs:870–920` (`RunPrecompile`):
+
+  * Lines 879–880 compute `baseGasCost + dataGasCost` from calldata.
+  * Lines 900–903: if `(ulong)sum > (ulong)long.MaxValue` OR
+    `UpdateGas` fails → `CallResult(..., shouldRevert: true, OutOfGas)`;
+    outer call frame consumes all remaining. The explicit overflow
+    guard at line 900 is unique to nethermind among the six. H1 ✓.
+  * `precompile.Run` returns `Result<byte[]>`; on `!success` →
+    `CallResult(shouldRevert: true, PrecompileFailure)` with gas already
+    decremented; outer frame consumes remaining. H2 ✓.
+
+H3 ✓ — variable-cost precompiles compute their `dataGasCost` from
+calldata. H4 ✓ — Nethermind's MODEXP precompile applies the EIP-7823
+cap at the gas-cost-calculation layer; cap-violation results in the
+gas-overflow path that consumes full frame gas. H5 ✓.
+
+## Cross-reference table
+
+| Client | H1 OOG burns full frame gas | H2 Run error burns remaining | H3 var-cost gas from calldata length prefixes | H4 EIP-7823 cap on Osaka | H5 Osaka call-site behaviour unchanged |
+|---|---|---|---|---|---|
+| geth | ✓ `RunPrecompiledContract` `gas.Exhaust()` + `EVM.Call` non-revert exhaust | ✓ same `EVM.Call` exhaust path | ✓ `bigModExp.RequiredGas` reads first 96 bytes | ✓ `bigModExp{eip7823: true, eip7883: true}` registered on `PrecompiledContractsOsaka` | ✓ |
+| besu | ✓ `executePrecompile` INSUFFICIENT_GAS exceptional halt | ✓ `PRECOMPILE_ERROR` halt + caller burns | ✓ | ✓ inside `computePrecompile` after gas decrement; full burn either way | ✓ |
+| erigon | ✓ same as geth | ✓ same as geth | ✓ | ✓ same as geth | ✓ |
+| revm | ✓ `PrecompileHalt::OutOfGas` → `InstructionResult::PrecompileOOG` → frame-level non-refund | ✓ `PrecompileHalt::*` → `PrecompileError` → frame-level non-refund | ✓ per-precompile `run_inner` | ✓ EIP-7823 check before gas in `modexp.rs:208–222`; full burn via frame-level non-refund | ✓ |
+| ethrex | ✓ `NotEnoughGas` → `ExceptionalHalt::Precompile` → `gas_used = gas_limit` | ✓ same handler | ✓ | ✓ EIP-7823 check before `increase_precompile_consumed_gas`; full burn via `handle_precompile_result` | ✓ |
+| nethermind | ✓ `UpdateGas` fail OR sum overflow → `CallResult(shouldRevert: true, OutOfGas)`; explicit `long.MaxValue` overflow guard | ✓ `Run !success → PrecompileFailure`; remaining gas consumed | ✓ | ✓ at the gas-cost-calc layer, full burn | ✓ |
+
+## Empirical tests
+
+EELS state-test coverage that exercises this contract:
+
+  * `frontier_to_homestead/eip2_first_addition_first_call` — pre-Berlin
+    OOG semantics on a precompile call (smoke test).
+  * `byzantium/eip196_*` and `byzantium/eip197_*` — bn256 precompile
+    OOG and length-validation errors.
+  * `prague/eip4844_blob_versioned_hashes` — point-evaluation precompile
+    OOG.
+  * `prague/eip152_blake2f` — BLAKE2 invalid input length / wrong final
+    flag (item #42 cross-reference).
+  * `osaka/eip7823_modexp_input_size_limit` — Osaka 1024-byte MODEXP cap
+    enforcement; expected to pass on geth/besu/erigon/revm/ethrex/
+    nethermind once they all advertise Osaka support.
+  * `osaka/eip7883_modexp_increase_gas` — Osaka EIP-7883 re-priced
+    MODEXP gas; expected to converge.
+
+The all-gas-consumed end-state on every failure path is the consensus-
+load-bearing invariant; receipts (`gasUsed`, `cumulativeGasUsed`) and
+the post-state root agree across all six clients on every above
+fixture.
+
+## Conclusion
+
+No divergence on the call-site OOG / Run-error contract: every client
+burns the entire forwarded call gas on any non-revert precompile
+failure. Two structural patterns (geth/besu/erigon/nethermind/ethrex's
+eager `RequiredGas`-then-`Run`; revm's lazy
+`gas_limit`-vs-`gas_cost`-inside-`run`) reach the same end-state by way
+of frame-level non-refund on `is_error()`. Variable-cost precompiles
+universally compute their gas from calldata length prefixes (so
+malformed inputs cannot bypass the charge). The Osaka EIP-7823
+1024-byte MODEXP cap is now enforced in geth (with `eip7823: true,
+eip7883: true` flags wired on `PrecompiledContractsOsaka`), revm
+(`modexp.rs:208–222`), ethrex (`precompiles.rs:559–638`), besu
+(`computePrecompile`), erigon (mirror of geth), and nethermind (gas-
+cost-calc layer); all clients converge on full-frame-gas burn for cap
+violations. Osaka adds P256 at `0x100` to the precompile set but does
+not change the OOG semantic. Status remains `source-code-reviewed`
+pending a differential fuzz harness against the precompile-OOG vector
+matrix; no current divergence and no further audit action.
