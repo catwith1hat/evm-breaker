@@ -1,62 +1,326 @@
 ---
-item: 56
-title: SSTORE refund rollback across call-frame REVERT boundaries
-status: no-divergence-pending-fuzzing
-date_audited: 2026-04-20
-clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-05
+builds_on: [55]
+eips: [EIP-2200, EIP-3529, EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
 
-# 56. SSTORE refund rollback across call-frame REVERT boundaries
+# 56: SSTORE-refund rollback across call-frame REVERT boundaries
 
-**Status: Closed (2026-04-20) — all six clients correctly isolate reverted-frame refunds. Five minor follow-up candidates recorded.**
+## Summary
 
-Spec (EIP-2200 + EIP-3529 + EIP-158/161 journalling): when a nested CALL executes SSTORE that triggers a clear refund (+4800 post-3529) and then REVERTs, the refund counter contribution from that frame must be undone — only un-reverted SSTORE refunds count toward the tx-end refund cap `min(refund, gasUsed/5)`. The same applies to EIP-7702 12500 per-existing-auth refunds accumulated *outside* the call frame (which should survive nested REVERT — see [item55/README.md](../item55/README.md) candidate 2) and SELFDESTRUCT refunds (zeroed post-3529, not applicable in Prague).
+When a nested CALL writes an SSTORE that triggers a clear-refund (post-
+EIP-3529: 4800 gas added to `state.refund`) and then REVERTs, the
+refund counter contribution from that frame must be undone — only
+un-reverted clears count toward the tx-end refund cap. Item #56 is the
+deeper sister of item #55: while #55 audited the *cap* application, #56
+audits the *accumulation* of the cap input across nested REVERT
+boundaries. Re-checked source-level on the current six client trees:
+all six clients correctly isolate reverted-frame refunds via four
+structurally distinct mechanisms (geth/erigon shared-counter +
+journal; revm/nethermind per-frame counter + commit-on-success-only;
+besu tx-level `UndoScalar` + per-frame `undoMark`; ethrex linked-list
+substate `push_backup`/`revert_backup`). EIP-7702 12500-per-existing-
+authority refunds are correctly isolated from inner-call vmerr in
+every client (cross-checked with item #55 candidate 2). No consensus
+divergence; status `source-code-reviewed` pending a differential fuzz
+harness on deeply-nested SSTORE-clear/REVERT vectors.
 
-Two structural families emerge across the six clients:
+## Question
 
-- **Shared-counter + journal** (geth, erigon, ethrex pre-substate): a single `state.refund` counter on the world-state/substate object, with every mutation pushing a journal entry that carries the previous value. On CALL boundary, a snapshot captures journal length; on REVERT, entries above the snapshot are replayed in reverse, restoring the pre-frame counter.
-- **Per-frame counter + commit-on-success** (revm, nethermind): each call-frame/interpreter carries its own `gas.refunded` / `VmState.Refund` field. Refunds accumulate within the frame; on frame-end, the value is `record_refund`'d / `CommitToParent`'d to the parent *only* when the child returned ok (not revert, not halt).
-- **Hybrid** (besu): tx-level `UndoScalar<Long> gasRefunds` with per-frame `undoMark`. On revert/halt, `undoChanges(mark)` rolls back every UndoScalar/UndoSet mutation above that mark.
-- **Linked-list substate** (ethrex LEVM): parent `Substate` is pushed onto a linked list at CALL entry (`push_backup`) preserving `refunded_gas`; on revert, `revert_backup` swaps the parent back into place.
+For a transaction that executes nested CALL sequences containing
+`SSTORE` clears (which add `4800` per slot to the refund counter) and
+some of those calls REVERT or hit an exceptional halt:
 
-#### Per-client audit (source-reviewed 2026-04-20)
+  1. Does every client roll back **only** the reverted/halted frame's
+     SSTORE-refund contribution from the tx-level refund counter, while
+     preserving the un-reverted siblings' contributions?
+  2. Does every client correctly isolate the EIP-7702 existing-authority
+     `12500`-per-tuple refund from inner-call vmerr (i.e. the 7702
+     refund survives even if the main call frame fails)?
+  3. Is the consensus end-state — `state.refund` (or equivalent) at
+     tx-post-execution — identical across all six clients on every
+     `(call-tree shape, refund-emitting opcode mix)` fixture?
 
-| Client | Refund storage | Snapshot / rollback primitive | CALL-success commit | CALL-revert behavior | File:line refs |
-|---|---|---|---|---|---|
-| go-ethereum | `StateDB.refund uint64` (global per-tx) | `journal.refundChange{prev: s.refund}` pushed on every `AddRefund`/`SubRefund`; snapshot = journal length; `RevertToSnapshot` replays `refundChange.revert(s) { s.refund = ch.prev }` in reverse | Implicit: refund counter remains mutated on parent; no per-frame isolation needed | `evm.Call`/`Call*` on vmerr calls `RevertToSnapshot(snapshot)` → journal unwinds every refund delta added during the child frame | `core/state/statedb.go:278-292` `AddRefund`; `core/state/journal.go:430-432` `refundChange.revert`; `core/vm/evm.go:245-253` revert-on-err |
-| erigon | `IntraBlockState.refund Refund{Regular, State}` (split for Amsterdam 2D; Prague uses `.Regular`) | Same journal pattern — `refundChange{prev: ibs.refund}` on every mutation; `RevertToSnapshot` unwinds | Implicit, same as geth | `CALL`/`CREATE` vmerr triggers `RevertToSnapshot`; both `.Regular` and `.State` fields restored atomically | `execution/state/intra_block_state.go:463-492` `AddRefund`/`SubRefund` + journal; `execution/state/journal.go` `refundChange.revert` |
-| besu | `TxValues.gasRefunds UndoScalar<Long>` (tx-level), surfaced via `MessageFrame.getGasRefund()`; each frame also calls `clearGasRefund()` on exceptional-halt reset | `UndoScalar` records every `set` with an `undoMark`. `MessageFrame.advanceUndoMark()` captures a mark at frame entry (via `MainnetTransactionProcessor:433` for the initial frame); `undoChanges(mark)` rolls back all mutations ≥ mark | `completeSuccess` path: frame's refund stays in the `gasRefunds` UndoScalar, mark not rewound | `AbstractMessageProcessor.clearAccumulatedStateBesidesGasAndOutput` (called from both `revert()` and `exceptionalHalt()`) runs `worldUpdater.revert(); frame.clearGasRefund(); frame.rollback()` — `rollback` invokes `undoChanges(childMark)` undoing refund increments in that child | `evm/.../frame/MessageFrame.java:839-855` `incrementGasRefund`; `evm/.../frame/TxValues.java:75,131-140` `gasRefunds` / `undoChanges`; `evm/.../AbstractMessageProcessor.java:100-135,195-210` clear-on-revert; `ethereum/.../MainnetTransactionProcessor.java:433` `initialFrame.advanceUndoMark()` |
-| reth (revm) | `Gas.refunded i64` per-frame (`Interpreter.gas`); no global per-tx counter | Snapshotless: each frame's `gas` is a fresh struct. On child-frame end, `frame.rs:475-484` conditionally merges: `if ins_result.is_ok_or_revert() { interpreter.gas.erase_cost(out_gas.remaining()) }` **but** `if ins_result.is_ok() { interpreter.gas.record_refund(out_gas.refunded()) }` | `record_refund(out_gas.refunded())` adds child refund into parent `gas.refunded` | Refund silently discarded — parent's `gas.refunded` is never touched when child reverts/halts. Cleanest isolation of any client | `revm-interpreter/src/gas.rs:117-120` `set_final_refund` (cap); `revm-handler/src/frame.rs:475-484` commit-or-discard; `revm-handler/src/pre_execution.rs:218-283` tx-level EIP-7702 accum via `record_refund` on the initial frame post-Call |
-| ethrex (LEVM) | `VM.substate.refunded_gas u64` (current frame); parent substates live in a linked list via `substate.parent: Option<Box<Substate>>` | `push_backup` at CALL entry: takes parent into `self.parent = Some(Box::new(parent))`; child's `refunded_gas` starts pre-populated from parent. `commit_backup` merges deltas on success; `revert_backup` swaps parent back wholesale, discarding child mutations | `commit_backup` (opcode_handlers/system.rs:~1063): on `ctx_result.is_success()`, merges child-only deltas while preserving the summed `refunded_gas` | `revert_backup`: `*self = mem::take(parent)` — parent's refund counter restored exactly, child's SSTORE-clear refund discarded. Also calls `restore_cache_state()` to undo storage writes | `crates/vm/levm/src/vm.rs:89-145` `push_backup`/`commit_backup`/`revert_backup`; `crates/vm/levm/src/opcode_handlers/system.rs:1060-1070` `handle_state_backup` dispatch |
-| nethermind | `VmState.Refund long` per-frame (lives on each call frame's state object) | Per-frame field; no journalling. `VirtualMachine.cs` tracks a stack of `VmState`s | `previousState.CommitToParent(_currentState)` at `VirtualMachine.cs:285-297` — only called when `previousStateSucceeded == true`. Does `parentState.Refund += Refund; _canRestore = false` | When `previousStateSucceeded == false`: `CommitToParent` is **not** invoked; instead `HandleRevert(previousState, callResult, ...)` runs. Child's `Refund` field is simply dropped with the frame. No rollback needed — parent's field was never mutated | `src/Nethermind/Nethermind.Evm/VmState.cs:228-233` `CommitToParent`; `src/Nethermind/Nethermind.Evm/VirtualMachine.cs:285-297` commit-gating branch |
+## Hypotheses
 
-All six clients implement the same consensus rule — **only non-reverted SSTORE clears and non-reverted EIP-7702 existing-authority credits contribute to the tx-end refund counter** — but arrive there via four different structural patterns. No behavioral divergence surfaced in source review for the case of arbitrary-depth nested CALL → SSTORE(clear) → REVERT.
+- **H1.** All six clients implement frame-scoped refund isolation:
+  refunds added inside a frame that subsequently REVERTs / halts do
+  not contribute to the tx-end cap input.
+- **H2.** The four structural patterns used (shared journal,
+  per-frame commit-on-success, tx-level UndoScalar + frame mark,
+  linked-list substate backup) are semantically equivalent on every
+  call-tree shape.
+- **H3.** EIP-7702 refunds are accumulated *outside* the main call's
+  scope (pre-execution in geth/erigon/ethrex/revm; in a separate
+  tx-level counter in besu/nethermind), so they survive inner-call
+  vmerr.
+- **H4.** Osaka does not change refund accumulation, journal, or
+  commit/revert semantics.
 
-#### EIP-7702 refund isolation under outer-call vmerr (cross-checks [item55/README.md](../item55/README.md) candidate 2)
+## Findings
 
-- **geth**: `state_transition.go:495-509` calls `applyAuthorization` BEFORE `evm.Call`; `AddRefund(12500)` pushes a journal entry. Tx-level snapshot is outside the Call's snapshot, so Call failure does NOT revert the 7702 refund. Confirmed convergent.
-- **erigon**: `txn_executor.go::verifyAuthorities` (lines ~720-817) adds to `.Regular` refund pre-Call; same journal scope as geth.
-- **besu**: `MainnetTransactionProcessor.java:480,502-506` computes `codeDelegationRefund = existingAccountGasRefund * alreadyExistingAccounts` independently of `initialFrame.getGasRefund()`; only zeroed on Amsterdam `regularGasLimitExceeded`. Not affected by inner-frame revert.
-- **revm**: `pre_execution.rs:218-283` `apply_auth_list` returns authority-count; `post_execution.rs:34-40` adds `record_refund(eip7702_refund)` AFTER the call result is known. On halt, the refund is still recorded to the result-gas struct before `eip7623_check_gas_floor`. Confirmed convergent.
-- **ethrex**: `default_hook.rs:120` processes authorizations pre-execution; `utils.rs:358-361,389-393` commits to substate BEFORE frame entry. `push_backup`/`revert_backup` only affects nested-frame scope, not the tx-root substate populated pre-Call.
-- **nethermind**: `TransactionProcessor.cs:958-982` has an explicit `if (!substate.IsError)` gate on `substate.Refund`, but `codeInsertRegularRefund` (EIP-7702 path) is claimed on BOTH branches. Error-branch at 971-982 re-applies the cap using only `codeInsertRegularRefund`.
+### geth
 
-All six clients correctly isolate the tx-level EIP-7702 refund from inner-frame execution failure.
+Shared per-tx counter on `StateDB`, journalled per mutation:
 
-#### Followup candidates (for later fuzzing / revisit)
+```go
+// core/state/statedb.go:295–309
+// AddRefund adds gas to the refund counter
+func (s *StateDB) AddRefund(gas uint64) {
+    s.journal.refundChange(s.refund)
+    s.refund += gas
+}
 
-1. **Besu's redundant `clearGasRefund() + rollback()` pair on exceptional-halt** — `AbstractMessageProcessor.clearAccumulatedStateBesidesGasAndOutput` calls both `frame.clearGasRefund()` (explicitly writing 0 to the current-frame view) AND `frame.rollback()` (which undoes UndoScalar mutations above the mark). The sequence is order-dependent: if `clearGasRefund` happens before the rollback, it inserts a 0-write into the UndoScalar history, and the rollback then undoes both. Zero-risk under current ordering, but refactor-fragile. Worth a differential test that triggers exceptional halt inside a nested CREATE with multiple SSTORE clears — if any future refactor reorders the two calls or replaces `rollback` with a deeper mark, the contribution from the clears could leak into the parent frame.
+// SubRefund removes gas from the refund counter.
+// This method will panic if the refund counter goes below zero
+func (s *StateDB) SubRefund(gas uint64) {
+    s.journal.refundChange(s.refund)
+    if gas > s.refund {
+        panic(fmt.Sprintf("Refund counter below zero (gas: %d > refund: %d)", gas, s.refund))
+    }
+    s.refund -= gas
+}
+```
 
-2. **Ethrex's linked-list substate backup semantics under deep recursion** — `push_backup` at line 89 does `let parent = mem::take(self); self.refunded_gas = parent.refunded_gas; self.parent = Some(Box::new(parent));`. At depth 1024 (EVM call limit) this creates a 1024-deep `Box` chain, each heap-allocated. Benign functionally, but worth verifying: (a) `revert_backup` at arbitrary depth correctly restores the full chain state; (b) the `commit_backup` merge at line 113+ doesn't accidentally double-count `refunded_gas` from the parent into the grandparent when the current frame was itself entered by CALL. Fuzzing hook: nest CALL/REVERT/CALL/STOP sequences and compare refund counter against geth's journal-based reference.
+Journal entry's `revert` simply restores the previous value:
 
-3. **Revm's silent refund-discard on halt vs geth's journal replay** — In revm, when a child frame halts (OOG etc), `frame.rs:475-484` simply skips the `record_refund` call; there is no visible operation on parent's `gas.refunded`. In geth, the same scenario triggers `RevertToSnapshot` which replays `refundChange.revert` for every journal entry in the child frame. Semantically equivalent, but revm's path uses 0 CPU on discard while geth pays O(n). Interesting only for DoS/perf fuzzing — shouldn't manifest as consensus divergence. Verify with a test vector that does CREATE→1000 SSTORE-clears→REVERT: both should yield identical post-state refund (0) but with wildly different perf profiles.
+```go
+// core/state/journal.go:432–434
+func (ch refundChange) revert(s *StateDB) {
+    s.refund = ch.prev
+}
+```
 
-4. **Nethermind `VmState.Refund` is never rolled back — only not-committed** — This is a structurally clean but subtly different pattern from geth: on child revert, `CommitToParent` is skipped and `HandleRevert` is called. If any future code path inside `HandleRevert` or `ExceptionalHalt` accidentally reads `_currentState.Refund` from the failed child and merges it into the parent (e.g., for tracing or metric purposes), it would silently fork. Currently safe; audit-flag if tracer hooks are added that touch `previousState.Refund` outside the `previousStateSucceeded` branch at `VirtualMachine.cs:285-297`.
+CALL boundary: snapshot = journal length captured at frame entry. On
+vmerr, `evm.Call` (`core/vm/evm.go:317–323`) does
+`evm.StateDB.RevertToSnapshot(snapshot)`, which iterates journal entries
+above the snapshot in reverse and replays each `revert(s)` — restoring
+the pre-frame refund counter exactly.
 
-5. **SubRefund underflow divergence** — geth's `SubRefund` at `statedb.go:290-295` **panics** on underflow (`panic(fmt.Sprintf("Refund counter below zero (gas: %d > refund: %d)", gas, s.refund))`), while erigon's returns `ErrUnderflow`. Other clients: besu's `incrementGasRefund(-x)` on tx-level UndoScalar cannot underflow silently (Long arithmetic); revm's `i64` can go negative without panicking; ethrex's `u64 - u64` wraps (debug) or panics (release) — depends on overflow checks; nethermind's `long` can go negative. **SSTORE handler logic in all clients ensures SubRefund is only called when refund ≥ amount**, so in practice no underflow is reachable. But a malformed SSTORE sequence (via custom opcode or a future fork change that alters EIP-2200 rules) could expose geth's panic vs others' silent-wrap. Not reachable in Prague spec; flagged for forward-looking forks.
+H1 ✓ via journal-replay rollback. H3 ✓: EIP-7702 refund is added by
+`applyAuthorization` (`core/state_transition.go:600` —
+`state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)` =
+`12500`) *before* `evm.Call`, so the journal entry sits above the
+tx-root snapshot and is **not** rolled back when the inner Call
+reverts. H4 ✓ — Osaka inherits Prague's journal mechanics unchanged.
 
-All six clients converge on current Prague consensus for SSTORE-refund accumulation across arbitrary REVERT nesting. No new forking divergence vector surfaced; candidates 1–5 are structural/defensive concerns, not bugs.
+### besu
 
-## Erigon re-audit note
+Tx-level `UndoScalar<Long> gasRefunds` lives on `TxValues`; per-frame
+mutations are gated by an `undoMark` captured at frame entry.
 
-No Erigon re-audit bullet for item #56 — the re-audit covered items #1–#54 only (commit `c17602c77175ad4c2ac0143761f74d86448be03d`). Item #56 was audited after the re-audit was written.
+```java
+// evm/src/main/java/org/hyperledger/besu/evm/frame/TxValues.java:131–145
+public void undoChanges(final long mark) {
+  warmedUpAddresses.undo(mark);
+  warmedUpStorage.undo(mark);
+  transientStorage.undo(mark);
+  creates.undo(mark);
+  selfDestructs.undo(mark);
+  gasRefunds.undo(mark);
+  stateGasUsed.undo(mark);
+  stateGasReservoir.undo(mark);
+}
+```
+
+`MainnetTransactionProcessor.java:433` calls
+`initialFrame.advanceUndoMark()` to fix the tx-root mark. On
+exceptional halt or REVERT, `AbstractMessageProcessor.clearAccumulatedStateBesidesGasAndOutput`
+runs `worldUpdater.revert(); frame.clearGasRefund(); frame.rollback()`
+where `rollback()` invokes `txValues.undoChanges(childMark)` — undoing
+every refund increment recorded above the child's mark.
+
+H1 ✓. H3 ✓: `codeDelegationRefund = existingAccountGasRefund *
+alreadyExistingAccounts` is computed independently of the tx frame's
+`gasRefunds` UndoScalar (`MainnetTransactionProcessor.java:480`,
+`502–506`); it is not subject to the frame's rollback. H4 ✓ — Osaka
+inherits Prague's `TxValues`/`UndoScalar` machinery.
+
+### erigon
+
+Identical shape to geth. `IntraBlockState.refund` is split into a
+`Refund{Regular, State}` struct for Amsterdam (Prague uses `.Regular`
+only); same `refundChange{prev}` journal pattern; same
+`RevertToSnapshot` rollback. EIP-7702 refunds are added pre-Call in
+`verifyAuthorities` (`execution/protocol/txn_executor.go:720–817`) and
+posted to `.Regular` *before* the main `evm.Call` snapshot. H1, H3 ✓.
+H4 ✓.
+
+### revm
+
+Per-frame `Gas.refunded i64` (lives on each `Interpreter.gas`); no
+global per-tx counter. Refunds accumulate within the child frame and
+are merged into the parent **only** if the child returned ok:
+
+```rust
+// revm/crates/handler/src/frame.rs:482–495 (excerpted)
+// Return unspend gas.
+if ins_result.is_ok_or_revert() {
+    interpreter.gas.erase_cost(out_gas.remaining());
+    interpreter
+        .memory
+        .set(mem_start, &interpreter.return_data.buffer()[..target_len]);
+}
+
+// handle reservoir remaining gas
+handle_reservoir_remaining_gas(&mut interpreter.gas, &out_gas, ins_result);
+
+if ins_result.is_ok() {
+    interpreter.gas.record_refund(out_gas.refunded());
+}
+```
+
+Note the subtle distinction: gas-remaining is refunded on
+`is_ok_or_revert()` (revert returns gas), but the **refund counter** is
+merged only on `is_ok()` (revert silently discards the child's refund
+contribution). Cleanest isolation of any client. H1 ✓.
+
+H3 ✓: tx-level EIP-7702 refund is computed by `apply_eip7702_auth_list`
+(`revm-handler/src/pre_execution.rs:218–283`) which returns the
+authority count; `revm-handler/src/post_execution.rs:34–40` adds
+`gas.record_refund(eip7702_refund)` *after* the call result is known
+— survives any inner-call halt because it goes into the result-gas
+struct, not the failed child frame's gas. H4 ✓.
+
+### ethrex
+
+Linked-list substate via `Box<Substate>`-chained `parent`. CALL entry
+calls `push_backup`; CALL exit either `commit_backup` (success) or
+`revert_backup` (revert/halt):
+
+```rust
+// crates/vm/levm/src/vm.rs:115–145 (excerpted)
+pub fn commit_backup(&mut self) {
+    if let Some(parent) = self.parent.as_mut() {
+        let mut delta = mem::take(parent);
+        mem::swap(self, &mut delta);
+        ...
+        self.refunded_gas = delta.refunded_gas;
+        ...
+    }
+}
+
+pub fn revert_backup(&mut self) {
+    if let Some(parent) = self.parent.as_mut() {
+        *self = mem::take(parent);
+    }
+}
+```
+
+`revert_backup` swaps the parent back into place wholesale — discarding
+the child's `refunded_gas` mutations without trace. `commit_backup`
+keeps the child's accumulated `refunded_gas` (which already includes
+the parent's pre-Call value via the `push_backup` snapshot). H1 ✓.
+
+H3 ✓: EIP-7702 refunds are committed to the substate during
+`prepare_execution` (`hooks/default_hook.rs:120` →
+`utils.rs:358–393`) BEFORE `push_backup` for the main call frame;
+they sit on the tx-root substate which `revert_backup` of the inner
+frame cannot reach. H4 ✓.
+
+### nethermind
+
+Per-frame `VmState.Refund long`; no journalling. Commit gated on
+success at the frame-pop site:
+
+```csharp
+// src/Nethermind/Nethermind.Evm/VmState.cs:278–283
+public void CommitToParent(VmState<TGasPolicy> parentState)
+{
+    ObjectDisposedException.ThrowIf(_isDisposed, this);
+    parentState.Refund += Refund;
+    _canRestore = false; // we can't restore if we committed
+}
+```
+
+```csharp
+// src/Nethermind/Nethermind.Evm/VirtualMachine.cs:279–297 (excerpted)
+if (previousStateSucceeded)
+{
+    previousState.CommitToParent(_currentState);
+}
+else
+{
+    HandleRevert(previousState, callResult, ...);
+}
+```
+
+When `previousStateSucceeded == false`, `CommitToParent` is **not**
+invoked; the child's `Refund` field is dropped with the frame.
+Parent's `Refund` was never mutated, so no rollback is needed.
+H1 ✓.
+
+H3 ✓: `codeInsertRegularRefund` (EIP-7702 path) is claimed on **both**
+the success and the error branch of `Refund` at
+`TransactionProcessor.cs:958–982`; only `substate.Refund` is gated by
+`if (!substate.IsError)`. H4 ✓.
+
+## Cross-reference table
+
+| Client | Refund storage | Rollback primitive | Behaviour on child REVERT/halt | EIP-7702 refund isolation |
+|---|---|---|---|---|
+| geth | `StateDB.refund` (per-tx) | `journal.refundChange.revert` replayed by `RevertToSnapshot` | child refund deltas reverted from shared counter | ✓ pre-Call `AddRefund(12500)` outside main snapshot |
+| besu | `TxValues.gasRefunds: UndoScalar<Long>` | `frame.rollback()` → `txValues.undoChanges(mark)` | child refund deltas undone above frame's mark | ✓ `codeDelegationRefund` independent of `gasRefunds` UndoScalar |
+| erigon | `IntraBlockState.refund: Refund{Regular, State}` | journal pattern identical to geth | same | ✓ pre-Call `verifyAuthorities` adds to `.Regular` outside main snapshot |
+| revm | `Interpreter.gas.refunded: i64` (per-frame) | snapshotless: child `gas` is a fresh struct | `record_refund` only on `is_ok()`; revert silently discards | ✓ post-Call `record_refund(eip7702_refund)` on result-gas struct |
+| ethrex | `Substate.refunded_gas: u64` (linked-list backup) | `revert_backup` swaps parent back wholesale | child refund mutations discarded | ✓ tx-root substate populated pre-`push_backup` |
+| nethermind | `VmState.Refund: long` (per-frame) | `CommitToParent` gated on `previousStateSucceeded` | parent's `Refund` never mutated when child fails | ✓ `codeInsertRegularRefund` claimed on both success and error branches |
+
+All six clients converge on the consensus rule: **only non-reverted
+SSTORE clears and non-reverted EIP-7702 existing-authority credits
+contribute to the tx-end refund counter**.
+
+## Empirical tests
+
+Run the existing EELS state-test fixtures that exercise nested
+CALL/SSTORE/REVERT shapes:
+
+  * `prague/eip3529_*` — basic refund cap with cleared slots.
+  * `cancun/eip5656_*` — MCOPY-adjacent SSTORE patterns inside CALLs.
+  * `prague/eip7702_set_code_tx/test_authority_existing_refund` —
+    EIP-7702 refund accumulation under success.
+
+Suggested follow-up vectors (high-yield residual surface, none
+currently flagged as bug-likely):
+
+  * **Deep nested SSTORE-clear-then-REVERT**: outer CREATE → 5 inner
+    CALLs each doing 10 SSTORE-clears, half of them ending in REVERT.
+    Compare per-client `state.GetRefund()` (or equivalent) immediately
+    before the cap is applied. Off-by-one in journal rollback for any
+    client surfaces here.
+  * **EIP-7702 refund + outer-call vmerr**: type-4 tx with several
+    valid + several invalid authorizations; the main call frame faults
+    via `INVALID` opcode. All six clients should still credit the
+    `12500 * existingAuthorities` refund (source-level confirmed for
+    all six; explicit empirical confirmation pending).
+  * **SubRefund-underflow stress**: synthetic test where SSTORE
+    sequence emits more `SubRefund` than `AddRefund` in a single
+    frame. geth panics; erigon returns `ErrUnderflow`; besu's
+    `incrementGasRefund(-x)` on `Long` cannot underflow silently; revm
+    `i64` allows negative; ethrex `u64 - u64` wraps (debug) or panics
+    (release); nethermind `long` allows negative. Spec ensures
+    `SubRefund` is only called when refund ≥ amount, so unreachable in
+    Prague — flagged for future-fork audit hygiene.
+
+## Conclusion
+
+No consensus divergence. All six clients implement frame-scoped
+SSTORE-refund isolation correctly; the four structural patterns
+(shared journal in geth/erigon, tx-level UndoScalar + frame mark in
+besu, per-frame `Gas.refunded` with commit-on-success in revm, linked-
+list `Substate` backup in ethrex, per-frame `VmState.Refund` with
+`CommitToParent` in nethermind) all reach the same end-state. EIP-7702
+existing-authority refunds are uniformly isolated from inner-call
+vmerr. Osaka inherits Prague's refund-accumulation mechanics
+unchanged. Status remains `source-code-reviewed` pending a
+differential fuzz harness on deeply-nested SSTORE-clear/REVERT
+vectors and the suggested EIP-7702 + vmerr vector; no current
+divergence and no further audit action.
