@@ -62,6 +62,31 @@ Storing the top-of-stack value to storage via `SSTORE` yields different state ro
 
 Best harness path for a proof-of-concept: EF state test (`.json` with `env.currentExcessBlobGas = 284284039`, a type-3 tx in `transactions[]`, compare post-state across clients).
 
+#### Mainnet exploitation paths
+
+**Path 1 — Organic (0 ETH, passive):** `excess_blob_gas` is a moving average of blob demand.
+If organic blob activity sustains above the 3-blob-per-block target long enough to push
+`excess_blob_gas ≥ 284,284,039`, any reth/revm validator scheduled to propose at that
+moment will automatically produce a diverging block — without intent or awareness. The
+divergence is structural: reth computes the wrong (lower) blob base fee, accepts txs other
+clients reject, and proposes an invalid block. This path requires no ETH beyond the
+validator's existing 32 ETH stake, and no adversarial action.
+
+**Path 2 — Deliberate (32 ETH + spam cost):** An adversary with a validator slot:
+1. Spams blob transactions to push `excess_blob_gas` above the threshold (~362 consecutive
+   max-blob blocks ≈ 72 minutes of saturated blob demand).
+2. Submits a type-3 tx with `max_fee_per_blob_gas` in the gap between reth's wrapped value
+   and the true value. Reth accepts; all other clients reject.
+3. Proposes the block in their scheduled slot → fork.
+
+The threshold is a **one-way ratchet**: once `excess_blob_gas` crosses 284,284,039 and
+blob activity falls, it decays back below the threshold at the same rate. But the window
+can persist for many slots under continued blob pressure.
+
+**Conclusion:** the bug activates passively under organic high-blob-demand conditions.
+A malicious actor can force it with 32 ETH and ~72 minutes of blob spam. Either way,
+any reth validator proposing at that moment triggers the fork involuntarily.
+
 #### Additional notes / potential divergences observed during the research
 
 - **Loop-body style differs across clients but mathematically converges for BigInt**:
