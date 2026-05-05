@@ -1,42 +1,82 @@
 #!/usr/bin/env bash
 # driver/get_versions.sh — print the current version tag for each audited client.
 #
-# Most clients: git describe --tags (lightweight tags included).
+# Three clients require special handling because their release tags are placed
+# on hotfix/release branches that are not ancestors of main:
 #
-# ethrex special case: ethrex release tags (v10.0.0 etc.) are placed on
-# hotfix branches that diverge from main before being published, so they
-# are never ancestors of origin/main and git describe walks back to a
-# stale v4.x tag.  Instead we extract the version from the most recent
-# "bump version" commit on the current branch and count commits ahead of it.
+#   ethrex     — extract version from the most recent "bump version" commit
+#                on the current branch; count commits ahead of it.
+#   erigon     — version is injected at build time via ldflags (no static
+#                constant); use the most recent tag by creation date and count
+#                commits ahead of its tagged commit.
+#   nethermind — canonical version lives in
+#                src/Nethermind/Directory.Build.props (VersionPrefix/Suffix).
+#
+# All other clients: git describe --tags --always (works correctly).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# ── generic clients ──────────────────────────────────────────────────────────
-for client in go-ethereum besu erigon nethermind reth revm; do
-    dir="$ROOT/$client"
-    tag=$(git -C "$dir" describe --tags --always 2>/dev/null || echo "unknown")
-    printf "%-18s %s\n" "$client" "$tag"
-done
+version_from_describe() {
+    git -C "$1" describe --tags --always 2>/dev/null || echo "unknown"
+}
 
-# ── ethrex (special case) ────────────────────────────────────────────────────
+# ── go-ethereum ───────────────────────────────────────────────────────────────
+printf "%-18s %s\n" "go-ethereum" "$(version_from_describe "$ROOT/go-ethereum")"
+
+# ── besu ──────────────────────────────────────────────────────────────────────
+printf "%-18s %s\n" "besu" "$(version_from_describe "$ROOT/besu")"
+
+# ── reth ──────────────────────────────────────────────────────────────────────
+printf "%-18s %s\n" "reth" "$(version_from_describe "$ROOT/reth")"
+
+# ── revm ──────────────────────────────────────────────────────────────────────
+printf "%-18s %s\n" "revm" "$(version_from_describe "$ROOT/revm")"
+
+# ── erigon (special: build-time version injection, tags not on main) ──────────
+dir="$ROOT/erigon"
+latest_tag=$(git -C "$dir" tag --sort=-creatordate 2>/dev/null | head -1)
+if [[ -z "$latest_tag" ]]; then
+    printf "%-18s %s\n" "erigon" "$(git -C "$dir" rev-parse --short HEAD)"
+else
+    tag_commit=$(git -C "$dir" rev-list -1 "$latest_tag" 2>/dev/null)
+    ahead=$(git -C "$dir" rev-list "${tag_commit}..HEAD" 2>/dev/null | wc -l | tr -d ' ')
+    head_short=$(git -C "$dir" rev-parse --short HEAD)
+    if [[ "$ahead" -eq 0 ]]; then
+        printf "%-18s %s\n" "erigon" "$latest_tag"
+    else
+        printf "%-18s %s-%s-g%s\n" "erigon" "$latest_tag" "$ahead" "$head_short"
+    fi
+fi
+
+# ── nethermind (special: version in Directory.Build.props) ───────────────────
+dir="$ROOT/nethermind"
+props="$dir/src/Nethermind/Directory.Build.props"
+if [[ -f "$props" ]]; then
+    prefix=$(grep -oPm1 '(?<=<VersionPrefix>)[^<]+' "$props" 2>/dev/null || echo "")
+    suffix=$(grep -oPm1 '(?<=<VersionSuffix>)[^<]+' "$props" 2>/dev/null || echo "")
+    head_short=$(git -C "$dir" rev-parse --short HEAD)
+    if [[ -n "$suffix" ]]; then
+        printf "%-18s %s-%s-g%s\n" "nethermind" "$prefix" "$suffix" "$head_short"
+    else
+        printf "%-18s %s-g%s\n" "nethermind" "$prefix" "$head_short"
+    fi
+else
+    printf "%-18s %s\n" "nethermind" "$(version_from_describe "$dir")"
+fi
+
+# ── ethrex (special: release tags on hotfix branches, not on main) ────────────
 dir="$ROOT/ethrex"
-
-# Find the most recent commit whose subject line contains a version bump.
-bump_line=$(git -C "$dir" log --oneline | grep -iE "bump version to v?[0-9]+\.[0-9]+\.[0-9]+" | head -1)
-
+bump_line=$(git -C "$dir" log --oneline 2>/dev/null | \
+    grep -iE "bump version to v?[0-9]+\.[0-9]+\.[0-9]+" | head -1)
 if [[ -z "$bump_line" ]]; then
-    # Fallback: git describe --tags
-    tag=$(git -C "$dir" describe --tags --always 2>/dev/null || echo "unknown")
-    printf "%-18s %s\n" "ethrex" "$tag"
+    printf "%-18s %s\n" "ethrex" "$(version_from_describe "$dir")"
 else
     bump_hash=$(echo "$bump_line" | cut -d' ' -f1)
     version=$(echo "$bump_line" | grep -oE 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -1)
     [[ "$version" != v* ]] && version="v$version"
-
-    ahead=$(git -C "$dir" rev-list "${bump_hash}..HEAD" | wc -l | tr -d ' ')
+    ahead=$(git -C "$dir" rev-list "${bump_hash}..HEAD" 2>/dev/null | wc -l | tr -d ' ')
     head_short=$(git -C "$dir" rev-parse --short HEAD)
-
     if [[ "$ahead" -eq 0 ]]; then
         printf "%-18s %s\n" "ethrex" "$version"
     else
