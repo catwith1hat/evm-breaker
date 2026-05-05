@@ -1,0 +1,72 @@
+Recheck item ${ITEM}. Note that
+* We have updated the client code in the checked out directories.
+* Consider that we are now targeting the Fusaka fork (Fulu on the CL, Osaka on the EL)
+* When analyzing code, add those code snippets and directly mention the backing file. If this is not already present.
+
+Also update the item header to almost match the following layout:
+
+# <item number>: <item description>
+---
+status: <drafting|hypotheses-formed|source-code-reviewed|fuzzed|final>
+impact: <unknown|none|contained|synthetic-state|custom-chain|mainnet-proposer|mainnet-everyone>
+last_update: <YYYY-MM-DD>
+builds_on: [<item-number>, <item-number>, ...]
+eips: [EIP-<number>, EIP-<number>, ...]
+go_ethereum_version: <version_tag>
+ethrex_version: <version_tag>
+besu_version: <version_tag>
+reth_version: <version_tag>
+erigon_version: <version_tag>
+nethermind_version: <version_tag>
+---
+## Summary
+<short summary>
+
+## Question
+<broad description of the research question>
+
+## Hypotheses
+<concrete hypotheses, numerated H1, H2, etc>
+
+## Findings
+<source code findings>
+### geth
+### besu
+### erigon
+### revm
+### ethrex
+### nethermind
+
+## Cross-reference table
+<a table with the rows being the clients and columns being the hypotheses, and the cell being a comment on what was found>
+
+## Empirical tests
+<suggested empirical tests, or when we actually carried out tests put the results>
+
+## Mainnet reachability
+<only include this section when impact is mainnet-proposer or mainnet-everyone — describe who can exploit this and how>
+
+## Conclusion
+<conclusions and suggestions for next steps>
+
+Notes on the front matter:
+* `impact` ladder: `none` = no divergence anywhere; `contained` = divergence
+  in EVM/state code but caught by an upstream layer (newPayload validation,
+  RLP decoding, tx-pool admission) before it can produce a state-root
+  mismatch; `synthetic-state` = would fork given crafted state with no
+  upstream guard; `custom-chain` = exists but only triggerable on a custom
+  chain configuration, or on mainnet only at thresholds unreachable given
+  realistic capital; `mainnet-proposer` = mainnet-reachable by a block
+  proposer; `mainnet-everyone` = mainnet-reachable by any tx sender.
+* `builds_on` lists item numbers this audit assumes findings from. Use `[]`
+  if none.
+* `eips` lists the relevant EIP numbers (e.g. `[EIP-4844, EIP-7702]`). Use
+  `[]` if none.
+* `## Mainnet reachability` is only present when `impact` is one of the
+  `mainnet-*` values; omit the heading entirely otherwise.
+* H3 client headings under `## Findings` use the short codebase names:
+  `geth`, `besu`, `erigon`, `revm`, `ethrex`, `nethermind`. No file names
+  or other parenthetical detail in the heading itself — put those in the
+  body of the section.
+
+git commit when done.
