@@ -2,6 +2,11 @@ Recheck item ${ITEM}. Note that
 * We have updated the client code in the checked out directories.
 * Consider that we are now targeting the Fusaka fork (Fulu on the CL, Osaka on the EL)
 * When analyzing code, add those code snippets and directly mention the backing file. If this is not already present.
+* For the `*_version` front-matter fields, run `driver/get_versions.sh` from
+  the repo root and copy the version string it prints for each client
+  verbatim — do not derive versions from `git describe` or any other
+  source. The script handles the per-client quirks (build-time injection,
+  release tags on hotfix branches, props files) that ad-hoc commands miss.
 
 Also update the item header to almost match the following layout:
 
