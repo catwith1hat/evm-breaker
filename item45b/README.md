@@ -83,19 +83,37 @@ The threshold is a **one-way ratchet**: once `excess_blob_gas` crosses 284,284,0
 blob activity falls, it decays back below the threshold at the same rate. But the window
 can persist for many slots under continued blob pressure.
 
-**Attack cost estimate:**
-- **Blob spam to threshold**: `excess_blob_gas` grows by 786,432/block at max load.
-  Reaching 284,284,039 from 0 takes ~362 blocks (~72 min). The blob base fee is near-zero
-  at the start and rises gradually along the way. Integrating the EIP-4844 fee schedule
-  over this ramp gives a total blob fee cost on the order of **~10 ETH** (dominant cost;
-  regular gas adds ~0.7 ETH at 10 gwei). Organic blob traffic reduces this further.
-- **As a malicious proposer**: 32 ETH validator stake; spam cost is optional if threshold
-  is already reached organically.
+**Attack cost — corrected assessment (see `estimate_cost.py`):**
 
-**Conclusion:** the bug activates passively under organic high-blob-demand conditions.
-Attack cost is approximately **~10 ETH** in blob fees to reach the threshold, or **32 ETH**
-as a malicious proposer. Either way, any reth validator proposing at that moment triggers
-the fork involuntarily.
+The blob base fee grows as `e^(excess_blob_gas / 3,338,477)`. The fee schedule:
+
+| excess_blob_gas | fee/blob-gas | fee for 9 blobs | cumul. cost from 0 |
+|---|---|---|---|
+| 10M | 19 wei | ~0.02 gwei | ~0.09 gwei |
+| 50M | 3,194,333 wei | 3,768 gwei | 16,224 gwei |
+| 100M | 10,203 gwei | 12 ETH | **55 ETH** |
+| 150M | 32 ETH/blob-gas | 38M ETH | 160M ETH |
+| 284M | astronomical | astronomical | astronomical |
+
+By `excess ≈ 100M` the blob base fee already exceeds 10,000 gwei per blob-gas — well above
+any rational market price. EIP-4844's fee mechanism is designed to prevent exactly this:
+sustained above-target demand raises fees until demand returns to target. The 284M threshold
+requires an actor willing to burn **exponentially growing fees** — effectively unlimited
+capital — making it unreachable through organic demand on mainnet.
+
+**Revised reachability:** the divergence is **D** on mainnet (not Active as originally labelled).
+It IS reachable on testnets, custom chains, or via EF state tests where `currentExcessBlobGas`
+can be set directly in the genesis/test env without paying the ramp cost.
+
+**Note on proposer:** the fork does not require the proposer to be running reth. Any block
+containing a blob tx at or above the threshold produces diverging state roots: reth validators
+deduct the wrong (lower) blob base fee from the sender, producing a different state root than
+all other clients and rejecting the block. The proposer can be any client.
+
+**Conclusion:** confirmed divergence, confirmed by state test and Kurtosis devnet.
+Mainnet severity is lower than initially assessed due to the exponential fee barrier.
+The fix (`estimate_cost.py`, `fix_fake_exponential_revm.patch`) remains important for
+testnets, future high-blob-demand scenarios, and protocol correctness.
 
 #### Additional notes / potential divergences observed during the research
 
