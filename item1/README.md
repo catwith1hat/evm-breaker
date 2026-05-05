@@ -1,4 +1,3 @@
-# 1: BLS12-381 G1Add / G2Add cross-client correctness
 ---
 status: final
 impact: none
@@ -12,6 +11,8 @@ reth_version: v2.2.0-26-ga60c3ee340
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
+
+# 1: BLS12-381 G1Add / G2Add cross-client correctness
 
 ## Summary
 
