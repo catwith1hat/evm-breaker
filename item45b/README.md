@@ -117,3 +117,22 @@ Test plan:
 ## Erigon re-audit note
 
 **#45b `fake_exponential` overflow at `excess_blob_gas = 284,284,039`** — `execution/protocol/misc/eip4844.go:80-106` uses `uint256.Int` with `MulOverflow`, `AddOverflow`, `MulDivOverflow` guards returning errors on overflow. Previously confirmed empirically: erigon returns the truth value `0x3bbda7948f00dc18b8f7c = 4,513,890,120,847,598,646,169,468` at the threshold; reth wraps u128. Erigon is on the 5-client majority side of the D5 fork.
+
+## Recheck 2026-05-04
+
+Verified against **revm `bd898624`** / **reth `a60c3ee340`** (reth v2.2.0-26).
+
+**Status: UNPATCHED.**
+
+`fake_exponential` is unchanged at `crates/context/interface/src/block/blob.rs:83-96`:
+
+```rust
+pub fn fake_exponential(factor: u64, numerator: u64, denominator: u64) -> u128 {
+    let factor = factor as u128;
+    let numerator = numerator as u128;
+    let denominator = denominator as u128;
+    // ...
+    numerator_accum = (numerator_accum * numerator) / (denominator * i);  // plain u128 *, no overflow guard
+```
+
+Still u128 arithmetic, still wraps silently on intermediate overflow. Divergence threshold (`excess_blob_gas = 284,284,039`) unchanged.

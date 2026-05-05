@@ -27,7 +27,7 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#45b](item45b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | 5-vs-1 | revm/reth | **Active** — sustained blob spam | [Kurtosis demo](item45b/kurtosis/) · [state test](item45b/blobbasefee_divergence.json) |
 | [#89](item89/) | Second overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split | 4-way | revm wraps; erigon/ethrex error; nethermind MaxValue | **Active** — extreme blob spam | [state test](item89/fixture/test_second_overflow.json) |
 | [#52](item52/) | ethrex `!was_empty` guard: pre-existing empty accounts not deleted by EIP-161 | 5-vs-1 | ethrex | D — synthetic state | [state tests](item52/) |
-| [#62](item62/) | revm/reth missing EIP-7610 storage-root collision check in CREATE | 5-vs-1 | revm/reth | D — custom genesis | [Kurtosis demo](item62/kurtosis_demo/) · [state test](item62/fixture/) |
+| [#62](item62/) | revm/reth missing EIP-7610 storage-root collision check in CREATE | 4-vs-2 | revm/reth + geth (allowlist) | D — custom genesis | [Kurtosis demo](item62/kurtosis_demo/) · [state test](item62/fixture/) |
 | [#99](item99/) | `codeHash=0` in EIP-161 predicate: 3-vs-3 split | 3-vs-3 | revm, erigon, besu | D — synthetic state | [code-level](item99/fixture/) |
 | [#96](item96/) | ethrex skips zero-amount withdrawal; pre-existing empty account not deleted | 5-vs-1 | ethrex | D — validators don't issue zero-amount | [blockchain test](item96/fixture/test_preexisting_empty_account_withdrawal.json) |
 | [#107](item107/) | geth has no empty-code pre-check for EIP-7002/7251 system calls | 1-vs-4 | geth | D — custom chain | [code-level](item107/fixture/empty_code_check.go) |

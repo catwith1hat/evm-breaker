@@ -548,3 +548,11 @@ Deploys `BLOBBASEFEE PUSH0 SSTORE STOP` (0x4a5f5500) and calls it at
 | **erigon** | **FAIL** | error: overflow in AddOverflow → tx failed |
 | **ethrex** | expected FAIL | error: checked_mul None → tx fails |
 | **nethermind** | expected FAIL | MaxValue stored → different state root |
+
+## Recheck 2026-05-04
+
+Verified against **revm `bd898624`** / **reth `a60c3ee340`**.
+
+**Status: UNPATCHED.**
+
+Same `fake_exponential` at `crates/context/interface/src/block/blob.rs:83-96` — u128 wraps at ~900M `excess_blob_gas`. 4-way split (geth BigInt truncates, revm wraps, erigon/ethrex error, nethermind MaxValue) is unchanged.

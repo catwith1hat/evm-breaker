@@ -256,3 +256,22 @@ No arithmetic, address-derivation, or gas divergence at Prague. **One D-class co
 Go-ethereum's implementation changed between the March 2025 snapshot (generic `GetStorageRoot` check) and the current HEAD (hardcoded allowlist of 28 mainnet addresses, `core/vm/eip7610.go`). On mainnet go-ethereum and all other clients agree. On non-mainnet chains, go-ethereum now also skips the storage check, making it co-divergent with reth against erigon/besu/nethermind/ethrex.
 
 The divergence is **unreachable on canonical mainnet** under Keccak-256 preimage resistance. It is reachable on custom chains via genesis pre-alloc and in the EF state-test corpus (which erigon PASS / revme+reth FAIL). Reproduced live as a consensus fork on a kurtosis devnet — see [`kurtosis_demo/`](kurtosis_demo/). Twelve fuzzing vectors recorded.
+
+## Recheck 2026-05-04
+
+Verified against **revm `bd898624`** / **reth `a60c3ee340`**.
+
+**Status: UNPATCHED in revm/reth.**
+
+CREATE collision check at `revm/crates/context/src/journal/inner.rs:529` still only tests `code_hash != KECCAK_EMPTY || nonce != 0` — no storage-root check:
+
+```rust
+if target_acc.info.code_hash != KECCAK_EMPTY || target_acc.info.nonce != 0 {
+    self.checkpoint_revert(checkpoint);
+    return Err(TransferError::CreateCollision);
+}
+```
+
+`AccountInfo` has no `storage_root` field, making the EIP-7610 check structurally impossible to implement without a data model change.
+
+**Note on geth**: as of current `go-ethereum` (`efd6cdcff1`, v1.17.2-107) the EIP-7610 check is now a hardcoded allowlist of 28 historical mainnet addresses (`core/vm/eip7610.go`) rather than a generic `GetStorageRoot` call. On non-mainnet chains geth now also skips the check, making geth co-divergent with revm/reth against erigon/besu/nethermind/ethrex on custom chains.

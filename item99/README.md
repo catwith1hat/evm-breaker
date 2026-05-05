@@ -413,3 +413,20 @@ Fixtures at `fixture/` — `make all` runs everything.
 | `evm_run.rs` | Full SpuriousDragon state transition: TARGET.code_hash=0 touched via CALL, `is_empty=true` in revm post-state → EIP-161 Finalise deletes it; geth would retain | `cargo run --bin evm_run` |
 
 **Key finding**: `InMemoryDB::insert_account_info` normalises `code_hash=0 → KECCAK_EMPTY` at lines 130-132 of `revm/crates/database/src/in_memory_db.rs`. A naive EVM test masks the divergence. `evm_run.rs` uses a `RawCodeHashDB` wrapper that bypasses this normalisation, preserving the anomalous codeHash=0 through EVM execution.
+
+## Recheck 2026-05-04
+
+Verified against **revm `bd898624`** / **reth `a60c3ee340`**.
+
+**Status: UNPATCHED in revm.**
+
+`AccountInfo::is_empty` at `revm/crates/state/src/account_info.rs:273-275` still explicitly treats `codeHash=0` as empty:
+
+```rust
+pub fn is_empty(&self) -> bool {
+    let code_empty = self.is_empty_code_hash() || self.code_hash.is_zero();
+    code_empty && self.balance.is_zero() && self.nonce == 0
+}
+```
+
+The `|| self.code_hash.is_zero()` branch is unchanged — 3-vs-3 split (revm/erigon/besu permissive; geth/nethermind/reth strict) persists.
