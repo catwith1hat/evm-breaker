@@ -64,24 +64,19 @@ Best harness path for a proof-of-concept: EF state test (`.json` with `env.curre
 
 #### Mainnet exploitation paths
 
-**Path 1 — Organic (0 ETH, passive):** `excess_blob_gas` is a moving average of blob demand.
-If organic blob activity sustains above the 3-blob-per-block target long enough to push
-`excess_blob_gas ≥ 284,284,039`, any reth/revm validator scheduled to propose at that
-moment will automatically produce a diverging block — without intent or awareness. The
-divergence is structural: reth computes the wrong (lower) blob base fee, accepts txs other
-clients reject, and proposes an invalid block. This path requires no ETH beyond the
-validator's existing 32 ETH stake, and no adversarial action.
+`excess_blob_gas` is a **derived header field** validated by every client:
+```
+expected = max(0, parent.excess_blob_gas + parent.blob_gas_used − TARGET_BLOB_GAS_PER_BLOCK)
+assert block.excess_blob_gas == expected   # geth: eip4844.go:122-124
+```
+A proposer cannot forge this field — any block with an incorrect `excess_blob_gas` is
+rejected at header validation before execution. The only path to the 284M threshold is
+natural accumulation over many blocks of sustained above-target blob demand.
 
-**Path 2 — Deliberate (32 ETH + spam cost):** An adversary with a validator slot:
-1. Spams blob transactions to push `excess_blob_gas` above the threshold (~362 consecutive
-   max-blob blocks ≈ 72 minutes of saturated blob demand).
-2. Submits a type-3 tx with `max_fee_per_blob_gas` in the gap between reth's wrapped value
-   and the true value. Reth accepts; all other clients reject.
-3. Proposes the block in their scheduled slot → fork.
-
-The threshold is a **one-way ratchet**: once `excess_blob_gas` crosses 284,284,039 and
-blob activity falls, it decays back below the threshold at the same rate. But the window
-can persist for many slots under continued blob pressure.
+**Only path — organic accumulation:** sustained blob demand above the 3-blob/block
+target is required. This cannot be shortcut by a malicious proposer with 32 ETH. The
+blob base fee rises exponentially along the ramp (see cost table below), making
+deliberate accumulation to 284M economically impractical on mainnet.
 
 **Attack cost — corrected assessment (see `estimate_cost.py`):**
 
@@ -99,21 +94,23 @@ By `excess ≈ 100M` the blob base fee already exceeds 10,000 gwei per blob-gas 
 any rational market price. EIP-4844's fee mechanism is designed to prevent exactly this:
 sustained above-target demand raises fees until demand returns to target. The 284M threshold
 requires an actor willing to burn **exponentially growing fees** — effectively unlimited
-capital — making it unreachable through organic demand on mainnet.
+capital — making it unreachable through deliberate spam on mainnet.
 
 **Revised reachability:** the divergence is **D** on mainnet (not Active as originally labelled).
 It IS reachable on testnets, custom chains, or via EF state tests where `currentExcessBlobGas`
 can be set directly in the genesis/test env without paying the ramp cost.
 
-**Note on proposer:** the fork does not require the proposer to be running reth. Any block
-containing a blob tx at or above the threshold produces diverging state roots: reth validators
-deduct the wrong (lower) blob base fee from the sender, producing a different state root than
-all other clients and rejecting the block. The proposer can be any client.
+**Note on proposer:** once the threshold is reached (however it got there), the fork does not
+require the proposer to be running reth. Any block containing a blob tx produces diverging
+state roots: reth validators deduct the wrong (lower) blob base fee from the sender,
+yielding a different state root than all other clients → reth rejects the block. The
+proposer can be any client.
 
 **Conclusion:** confirmed divergence, confirmed by state test and Kurtosis devnet.
-Mainnet severity is lower than initially assessed due to the exponential fee barrier.
-The fix (`estimate_cost.py`, `fix_fake_exponential_revm.patch`) remains important for
-testnets, future high-blob-demand scenarios, and protocol correctness.
+Mainnet severity is lower than initially assessed: `excess_blob_gas` is a derived field
+validated by every client, so a malicious proposer cannot fake it; the only attack path
+is economically impractical organic accumulation. The fix (`fix_fake_exponential_revm.patch`)
+remains important for testnets and protocol correctness.
 
 #### Additional notes / potential divergences observed during the research
 
