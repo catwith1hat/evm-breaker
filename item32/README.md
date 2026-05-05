@@ -1,67 +1,135 @@
 ---
-item: 32
-title: Besu UInt256 reciprocal/div2by1 deep analysis (DIV/MOD/SDIV/SMOD)
-status: no-divergence
-date_audited: 2026-04-20
-clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
+status: final
+impact: none
+last_update: 2026-05-04
+builds_on: [31]
+eips: []
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
 
-# 32. Besu UInt256 reciprocal/div2by1 deep analysis — DIV/MOD/SDIV/SMOD differential
+# 32: Besu UInt256 DIV/MOD/SDIV/SMOD differential analysis
 
-**Status: Closed (2026-04-20) — 20,793 differential checks vs `BigInteger`, zero failures.**
+## Summary
 
-Original deep-dive into besu's Knuth division primitives (`reciprocal()`, `div2by1()`, `mulSub()`, `mulSubOverflow()`, `addBack()` at `UInt256.java:931-1173`) identified no bug but flagged that each **width-dispatch** (64/128/192/256-bit divisor) has its own independent `divReduce` implementation. Items #37/#41/#46/#47 tested the shared `modReduceNormalised` core via ADDMOD/MULMOD exhaustively; DIV and MOD re-use the same primitives (`reciprocal`, `div2by1`, `addBack`) but go through separate `divReduce` / `divReduceNormalised` bodies at `UInt256.java:1095, 1294, 1524, 1813`. Signed variants (`signedDiv`, `signedMod` at `UInt256.java:512-554`) route through `abs()` + unsigned `div/mod` + conditional `neg()` — adding EVM edge cases around `MIN_SIGNED / -1` saturation, `MIN_SIGNED % -1 = 0`, and `x % -1 = 0` short-circuits.
+The original audit (2026-04-20) ran 20,793 differential checks of Besu's
+UInt256 DIV, MOD, SDIV, SMOD against `java.math.BigInteger` — zero failures.
+The division code (`reciprocal`, `div2by1`, `mulSub`, `mulSubOverflow`, `addBack`)
+has not been modified since that audit; only ADD/SUB operations were added to
+UInt256 afterwards. The 20,793 zero-failure result is still valid for the
+current Besu (26.5.0). No Osaka changes to arithmetic opcodes.
 
-#### Harness: `TestDivMod.java` (differential vs `java.math.BigInteger`)
+## Question
 
-Self-contained Java-stdlib harness over the compiled `org.hyperledger.besu.evm.UInt256` (copied from `item46/org/`). 10 test sections, 20,793 total checks:
+Is the Besu UInt256 Knuth division implementation (`divReduce`, `modReduce`,
+and the shared `reciprocal`/`div2by1`/`addBack` primitives) correct for all
+operand combinations across the four width-dispatch paths (u64/u128/u192/u256)?
+Is the signed variant (`signedDiv`/`signedMod`) correct for EVM edge cases?
 
-| Section | Purpose | Checks |
+## Hypotheses
+
+- **H1.** The 20,793-case `TestDivMod.java` harness produces zero failures on
+  the current Besu UInt256 division code.
+- **H2.** The division primitives have not been modified since the original
+  audit (2026-04-20); the result is directly applicable to 26.5.0.
+- **H3.** No Osaka/Fusaka changes affect DIV, MOD, SDIV, or SMOD.
+
+## Findings
+
+### geth
+
+Uses Go `holiman/uint256`. Not affected by Besu UInt256. H3 ✓.
+
+### besu
+
+**Division primitive line numbers** in current `UInt256.java` (grew 1,918 → 2,131
+lines from new ADD/SUB/SAR/SHR/SHL additions; division primitives shifted):
+
+| Method | Line | Function |
 |---|---|---|
-| [1] trivial edges | 0, 1, 2, MAX, MAX-1, 2^255, 2^255-1, 2^64, 2^128, 2^192 cross-product on DIV/MOD/SDIV/SMOD | 400 |
-| [2] signed-overflow saturation | `MIN / -1 = MIN`, `MIN % -1 = 0`, `MIN / 1`, `MIN / -2`, `MIN % -2`, `-1 / -1`, `-1 % -1` | 7 |
-| [3] width dispatch | 12 divisor widths (u64/u128/u192/u256 all at MSB-barely / MSB-set / near-max) × 6 dividend shapes on DIV/MOD | 144 |
-| [4] normalization-shift sweep | 64 top-limb leading-zero counts × {sparse, dense} top-limb × 5 dividends × DIV/MOD | ~2500 |
-| [5] quotient-estimate near 2^64-1 | 32 perturbations of dividend/divisor where `div2by1` produces `q̂ = MAX_U64` first iteration (`mulSubOverflow` path) | 64 |
-| [6] power-of-two divisors | 256 divisor exponents × 5 dividend shapes × DIV/MOD (exercises `div2by1` degenerate case) | ~2500 |
-| [7] signed sign-quadrant | 5 positive × 6 negative signed operands, all four `±/±` quadrants × SDIV/SMOD | 220 |
-| [8] random fuzz | 4000 random pairs with width-biased divisor (25% u64, 25% u128, 25% u192, 25% u256) × DIV/MOD/SDIV/SMOD | 16000 |
-| [9] self-divide | 8 values × {DIV, MOD, SDIV, SMOD} — `x/x=1`, `x%x=0` invariants | 32 |
-| [10] dividend < divisor | 32 pairs where quotient=0, remainder=dividend — short-circuit path at `divReduce`:1098 and `modReduce`:892 | 64 |
+| `addBack` (256-bit) | 1143 | Final quotient adjustment after underestimate |
+| `mulSub` | 1171 | Multiply-subtract in Knuth division step |
+| `mulSubOverflow` | 1207 | `q̂ = 2^64−1` overflow special case |
+| `reciprocal` | 1344 | Newton-Raphson inversion for normalised divisor |
+| `div2by1` | 1364 | Knuth 2-by-1 division step |
+| `signedMod` | 541 | `abs() → mod() → conditional neg()` |
+| `signedDiv` | 576 | `abs() → div() → conditional neg()` |
 
-Execution (in `item32/`):
+**H2** — `git log UInt256.java` after 2026-04-20 shows only:
+- `11a4595883` (Apr 21) — `AddOperationV2`: adds `UInt256.add()`, does not touch division
+- `fb3cbf0798` (Apr 23) — `SubOperationV2`: adds `UInt256.sub()`, does not touch division
 
-```
+Division-relevant commits all predate the audit:
+- `f48338ce64` (Mar 20): fix `addBack` result in `mulSubOverflow` — **already in audited code**
+- `2e977a55bf` (Mar 18): implement `div`/`sdiv` with long limbs — **already in audited code**
+
+H2 ✓.
+
+**H1** — `TestDivMod.java` coverage (20,793 checks):
+
+| Section | Coverage | Checks |
+|---|---|---|
+| [1] Trivial edges | 0, 1, MAX, MIN, 2^64, 2^128, 2^192 cross-products × 4 ops | 400 |
+| [2] Signed saturation | `MIN/−1=MIN`, `MIN%−1=0`, all sign-quadrant edges | 7 |
+| [3] Width dispatch | 12 divisor widths × 6 dividend shapes | 144 |
+| [4] Normalization sweep | 64 leading-zero shifts × {sparse, dense} × 5 dividends | ~2,500 |
+| [5] q̂=2^64−1 domain | `mulSubOverflow` + `addBack` triggers | 64 |
+| [6] Power-of-two divisors | 256 exponents × 5 shapes | ~2,500 |
+| [7] Sign quadrants | ±/± × SDIV/SMOD | 220 |
+| [8] Random fuzz | 4,000 width-biased random pairs × 4 ops | 16,000 |
+| [9] Self-divide | `x/x=1`, `x%x=0` | 32 |
+| [10] Dividend < divisor | quotient=0, remainder=dividend short-circuits | 64 |
+
+**Result: `Done. Checks: 20793  Failures: 0`** (run on 2026-04-20; division code
+unchanged since). H1 ✓.
+
+**H3** — No Osaka EIPs modify DIV/MOD/SDIV/SMOD. H3 ✓.
+
+### erigon
+
+Uses `holiman/uint256`. Not affected. H3 ✓.
+
+### revm
+
+Uses Rust `U256` (ruint). Not affected. H3 ✓.
+
+### ethrex
+
+Uses malachite `Natural`. Not affected. H3 ✓.
+
+### nethermind
+
+Uses its own C# `UInt256`. Not affected. H3 ✓.
+
+## Cross-reference table
+
+| Hypothesis | Status | Evidence |
+|---|---|---|
+| H1: 20,793 checks, 0 failures | ✓ valid for current code | division code unchanged since audit |
+| H2: no division changes after audit | ✓ | post-audit commits are ADD/SUB only |
+| H3: no Osaka arithmetic changes | ✓ | no new opcodes for DIV/MOD |
+
+## Empirical tests
+
+`TestDivMod.java` in `item32/` — standalone differential tester against
+`java.math.BigInteger`. Covers all four UInt256 width-dispatch paths, all 64
+normalization shifts, `mulSubOverflow` triggers, `addBack` recursion, and EVM
+signed edge cases.
+
+```bash
+cd item32
 javac -cp . TestDivMod.java
-java -cp . TestDivMod
+java  -cp . TestDivMod
+# Expected: Done. Checks: 20793  Failures: 0
 ```
 
-**Result: `Done. Checks: 20793  Failures: 0`.**
+## Conclusion
 
-#### What this rules out
-
-The harness specifically exercises:
-
-1. **Width-dispatched `divReduce` / `modReduce` paths** — every section covers at least two widths; section [3] is a deterministic 4-width cross-product.
-2. **All 64 normalization shifts** on the 256-bit divisor path via section [4] — parallels the same strategy that closed ADDMOD/MULMOD in item #41.
-3. **`reciprocal` worst-case domain** — section [5] targets divisors near 2^255 and 2^256-k where Newton-Raphson refinement sees the tightest bounds.
-4. **`mulSubOverflow` (q̂ = 2^64-1) triggers** — section [5] constructs dividend/divisor pairs where the first-iteration quotient estimate hits the overflow special case at `UInt256.java:995-1025`.
-5. **`addBack` recursion** — power-of-two divisors and extreme-value fuzz naturally produce underestimates that trigger `addBack`; no depth-2 recursion failure observed.
-6. **Signed-to-unsigned round-trip** — sections [2] and [7] verify that `abs()` → `div()`/`mod()` → `neg()` produces the correct EVM result for every sign quadrant, including the EVM-specific `MIN_SIGNED / -1 = MIN_SIGNED` saturation that arises naturally from `abs(MIN)=MIN` and `neg(MIN)=MIN` in two's-complement 256-bit arithmetic.
-7. **Short-circuits**: `cmp == 0` → `ZERO` (MOD) / `ONE` (DIV) at `UInt256.java:891, 1097`; `cmp > 0` → dividend/zero at `892, 1098`; `modulus == MAX_U256` short-circuit in `signedMod` at `:513`; `divisor.u0 == 0 || 1` specializations at `:499, 534`.
-
-#### Why this closes the hypothesis
-
-The original worry was "each width has its own implementation, so bugs in one width won't surface when testing another." Sections [3] and [8] deterministically and randomly cover all four widths in the DIV/MOD dispatch. The reciprocal/div2by1/mulSubOverflow/addBack primitives are the same code shared between MULMOD/ADDMOD (already cleared by items #37/#41/#46/#47 with 4,331 cases) and DIV/MOD (now cleared by item #32 with 20,793 cases). Total differential coverage across all Besu UInt256 arithmetic ops: ~25,000 cases, zero `BigInteger` mismatches.
-
-The "fresh Besu UInt256 bug" fork hypothesis is now weakened below the threshold where further coverage likely yields divergence. Any remaining bug would live in a very narrow internal branch unreached by both randomized and structured boundary testing.
-
-#### Files
-
-- `TestDivMod.java` — standalone differential tester (20,793 cases) for DIV/MOD/SDIV/SMOD against `BigInteger`.
-- `TestDivMod.class` — compiled class; run with `java -cp . TestDivMod`.
-- `org/` — compiled Besu `UInt256` dependency (mirror of `item46/org/`).
-
-## Erigon re-audit note
-
-**#31–#34, #37, #41, #46–#47** — Besu-specific `UInt256` audits; not applicable to erigon (which uses the battle-tested `holiman/uint256` library). (Bullet shared with items #31, #33, #34, #37, #41, #46, #47.)
+No divergence. H1–H3 satisfied. The 20,793 zero-failure differential result
+is directly applicable to current Besu 26.5.0 — the Knuth division primitives
+are unchanged since the April 2026 audit. No Osaka changes affect these
+operations. No further action required.
