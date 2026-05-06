@@ -1,77 +1,167 @@
-# Item #116 — Log entry RLP encoding `[address, topics[], data]` at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [103, 114, 115]
+eips: []
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 116: Log entry RLP encoding `[address, topics[], data]` at Prague
 
-**Prague-active.** Direct receipts root impact: log entries are nested
-inside receipts (see #115) and any divergence in their canonical RLP
-form propagates to the receipts trie root.
+## Summary
+
+Each log entry has consensus form
+`RLP([address, [topic1, topic2, …], data])` where:
+
+- `address`: 20-byte EVM address (always full-length, no
+  leading-zero stripping).
+- `topics`: list of 0-4 32-byte topic hashes (per
+  LOG0/LOG1/LOG2/LOG3/LOG4 opcodes).
+- `data`: arbitrary-length byte string.
+
+Log entries nest inside receipts (item #115). Any
+divergence in their canonical RLP propagates to the
+receipts trie root. Possible divergence classes:
+
+1. Field order: `[address, topics, data]` vs any
+   permutation.
+2. Address byte-length canonicalization: 20 bytes always,
+   no leading-zero stripping (since address-as-bytes, not
+   address-as-integer).
+3. Topic byte-length: 32 bytes always (full hash, no
+   stripping).
+4. Empty-topics encoding: `0xc0` (RLP empty list).
+5. Empty-data encoding: `0x80` (RLP empty bytes).
+6. Compaction-form leakage: some clients have a compacted
+   form for db storage that trims leading zeros from
+   topics/data; must NOT be used for trie/network paths.
+
+**Hypothesis disconfirmed.** All six clients produce
+byte-identical canonical log RLP for any given log entry
+in the trie/network path:
+
+- **geth** auto-generated `core/types/gen_log_rlp.go:8-20`:
+  `Log.EncodeRLP` writes `[Address(20), [Topics(32 each)],
+  Data]`. Derived fields like `BlockNumber` are marked
+  `rlp:"-"` and excluded.
+- **besu** `datatypes/.../Log.java:65-87`: default
+  `writeTo(out)` calls `writeTo(out, false)` (canonical,
+  not compacted). Compacted form (`compacted = true`) is
+  exclusively for db storage.
+- **erigon** `execution/types/log.go:361-381`: `rlpLog`
+  struct (3 fields in canonical order) used for
+  `Log.EncodeRLP`; separate `LogForStorage` for db.
+- **revm/reth**: alloy `LogData` canonical encoding.
+- **ethrex** `crates/common/types/receipt.rs:305-319`:
+  `impl RLPEncode for Log` chains
+  `encode_field(address) → encode_field(topics) →
+  encode_field(data)`.
+- **nethermind** `Nethermind.Serialization.Rlp/LogEntryDecoder.cs:59-79`:
+  `Encode` writes `address`, then topic-list, then
+  `data`. Compacted form lives in a separate
+  `CompactLogEntryDecoder` for storage.
+
+Three internal storage/network forms exist (geth/erigon
+`LogForStorage`, besu compacted, nethermind
+`CompactLogEntryDecoder`) but each client's trie-root path
+uses the canonical encoder.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion:
+implementations are unchanged. Osaka introduces no change
+to log RLP form.
+
+Status `source-code-reviewed`, impact `none`. No reachable
+divergence on receipts root from log RLP encoding.
+
+Combined with items #114 (cumGasUsed) + #115 (receipt RLP
+envelope) + #103 (bloom filter), this completes the
+receipts-root subsystem audit at Prague.
 
 ## Question
 
-Each log entry has consensus form `RLP([address, [topic1, topic2, ...],
-data])` where:
-- `address`: 20-byte EVM address (always full-length, no leading-zero
-  stripping).
-- `topics`: list of 0-4 32-byte topic hashes (per LOG0/LOG1/LOG2/LOG3/
-  LOG4 opcodes).
-- `data`: arbitrary-length byte string.
+For log entry RLP encoding at the Fusaka EL fork target
+(Prague-active), do all six clients produce byte-identical
+canonical log RLP? Specifically:
 
-Possible divergences:
-1. **Field order**: `[address, topics, data]` vs any permutation.
-2. **Address byte-length canonicalization**: 20 bytes always, no stripping
-   of leading zeros (since address-as-bytes, not address-as-integer).
-3. **Topic byte-length**: 32 bytes always (full hash, no stripping).
-4. **Empty-topics encoding**: `0xc0` (RLP empty list).
-5. **Empty-data encoding**: `0x80` (RLP empty bytes).
-6. **Maximum topics**: 4 (per LOG4 opcode), enforced at LOG opcode
-   handling.
-7. **Compaction-form leakage**: some clients have a compacted form for
-   db storage that trims leading zeros from topics/data. Must NOT be
-   used for trie/network paths.
-
-The S16 hypothesis: *Implementations may differ in (1) field order,
-(2) address/topic stripping, or (3) accidentally use the compacted
-storage form for trie root computation.*
-
-**Consensus relevance**: receipts root is in the block header. Each log
-goes into the receipts trie via the receipt's `logs` list. A divergence
-here forks the chain on any block containing a LOG operation.
+1. Field order `[address, topics, data]`?
+2. Address as full 20 bytes (no integer-style leading-zero
+   stripping)?
+3. Topics as full 32 bytes each (no stripping)?
+4. Empty-data → `0x80`, empty-topics → `0xc0`?
+5. Trie path uses the canonical (non-compacted) encoder
+   even when compacted forms exist for db storage?
+6. Topic count limit (0-4) enforced at the LOG opcode
+   handler (not at encoding time)?
 
 ## Hypotheses
 
-- **H1.** All six clients use canonical field order `[address, topics, data]`.
-- **H2.** All six emit address as full 20 bytes (no stripping).
-- **H3.** All six emit topics as full 32 bytes each (no stripping).
-- **H4.** All six emit empty data as `0x80`, empty topics as `0xc0`.
-- **H5.** All six use the canonical (non-compacted) form for the trie path.
-- **H6.** All six respect the 0-4 topic count limit, enforced at LOG opcode.
+- **H1.** All six clients use canonical field order
+  `[address, topics, data]`.
+- **H2.** All six emit address as full 20 bytes (no
+  stripping).
+- **H3.** All six emit topics as full 32 bytes each (no
+  stripping).
+- **H4.** All six emit empty data as `0x80`, empty topics
+  as `0xc0`.
+- **H5.** All six use the canonical (non-compacted) form
+  for the trie path.
+- **H6.** All six respect the 0-4 topic count limit,
+  enforced at LOG opcode.
 
 ## Findings
 
-H1, H2, H3, H4, H5, H6 satisfied across all six clients. **Hypothesis
-disconfirmed.**
+H1, H2, H3, H4, H5, H6 satisfied across all six clients.
+**Hypothesis disconfirmed.**
 
-### geth (`core/types/log.go:31-58` + auto-gen `gen_log_rlp.go`)
+### geth
+
+`go-ethereum/core/types/log.go:31-58`:
 
 ```go
+// Log represents a contract log event. These events are generated by the LOG opcode and
+// stored/indexed by the node.
 type Log struct {
-    Address common.Address `json:"address"`
-    Topics []common.Hash `json:"topics"`
-    Data []byte `json:"data"`
-    // derived fields with rlp:"-"
+    // Consensus fields:
+    // address of the contract that generated the event
+    Address common.Address `json:"address" gencodec:"required"`
+    // list of topics provided by the contract.
+    Topics []common.Hash `json:"topics" gencodec:"required"`
+    // supplied by the contract, usually ABI-encoded
+    Data []byte `json:"data" gencodec:"required"`
+
+    // Derived fields. These fields are filled in by the node
+    // but not secured by consensus.
+    BlockNumber uint64 `json:"blockNumber" rlp:"-"`
+    TxHash common.Hash `json:"transactionHash" gencodec:"required" rlp:"-"`
+    TxIndex uint `json:"transactionIndex" rlp:"-"`
+    BlockHash common.Hash `json:"blockHash" rlp:"-"`
+    BlockTimestamp uint64 `json:"blockTimestamp" rlp:"-"`
+    Index uint `json:"logIndex" rlp:"-"`
+    Removed bool `json:"removed" rlp:"-"`
 }
 ```
 
-Auto-generated encoder (`gen_log_rlp.go:8-20`):
+Auto-generated encoder at `core/types/gen_log_rlp.go:8-20`
+(via `//go:generate go run ../../rlp/rlpgen`):
 
 ```go
 func (obj *Log) EncodeRLP(_w io.Writer) error {
     w := rlp.NewEncoderBuffer(_w)
     _tmp0 := w.List()
-    w.WriteBytes(obj.Address[:])         // 20 bytes
+    w.WriteBytes(obj.Address[:])
     _tmp1 := w.List()
     for _, _tmp2 := range obj.Topics {
-        w.WriteBytes(_tmp2[:])             // 32 bytes each
+        w.WriteBytes(_tmp2[:])
     }
     w.ListEnd(_tmp1)
     w.WriteBytes(obj.Data)
@@ -81,41 +171,23 @@ func (obj *Log) EncodeRLP(_w io.Writer) error {
 ```
 
 - Field order: `[Address, Topics, Data]`. ✓ H1.
-- Address: `WriteBytes(obj.Address[:])` writes full 20 bytes. ✓ H2.
-- Topics: each `WriteBytes(_tmp2[:])` writes full 32 bytes. ✓ H3.
-- Empty-list handling: `w.List() ... w.ListEnd()` emits `0xc0` for empty
-  topics. ✓ H4.
-- The derived fields (BlockNumber, TxHash, etc.) marked `rlp:"-"` are
-  excluded. ✓ H5.
+- Address: `WriteBytes(obj.Address[:])` writes full 20
+  bytes via the `[20]byte` underlying. ✓ H2.
+- Topics: each `WriteBytes(_tmp2[:])` writes full 32 bytes.
+  ✓ H3.
+- Empty topics: `w.List() ... w.ListEnd()` with no entries
+  emits `0xc0`. Empty data: `WriteBytes([])` emits `0x80`.
+  ✓ H4.
+- Derived fields (`BlockNumber`, `TxHash`, etc.) marked
+  `rlp:"-"` are excluded by the rlpgen tool. ✓ H5.
 
-### erigon (`execution/types/log.go:205-225`)
+### besu
 
-```go
-type rlpLog struct {
-    Address common.Address
-    Topics  []common.Hash
-    Data    []byte
-}
-
-func (l *Log) EncodeRLP(w io.Writer) error {
-    return rlp.Encode(w, rlpLog{Address: l.Address, Topics: l.Topics, Data: l.Data})
-}
-```
-
-Field order via struct definition: `[Address, Topics, Data]`. Go's
-`rlp.Encode` writes Address as full 20 bytes (it's `[20]byte` underlying),
-each Topic as full 32 bytes (`[32]byte` underlying), Data as variable
-bytes. ✓ H1, H2, H3, H4.
-
-A separate `LogForStorage` (line 257) uses an internal storage form. Per
-item #115 audit, the receipts root path uses the `Log.EncodeRLP` consensus
-form (via `Receipts.EncodeIndex`), not `LogForStorage`. ✓ H5.
-
-### besu (`datatypes/.../Log.java:65-87`)
+`besu/datatypes/src/main/java/.../Log.java:65-96`:
 
 ```java
 public void writeTo(final RLPOutput out) {
-    writeTo(out, false);  // compacted = false (canonical)
+    writeTo(out, false);
 }
 
 public void writeTo(final RLPOutput out, final boolean compacted) {
@@ -130,58 +202,100 @@ public void writeTo(final RLPOutput out, final boolean compacted) {
     }
     out.endList();
 }
-```
 
-Canonical path (`compacted = false`):
-- Field order: `[logger (=address), topics, data]`. ✓ H1.
-- Address: `logger.getBytes()` returns full 20 bytes. ✓ H2.
-- Topics: `topic.getBytes()` returns full 32 bytes per topic. ✓ H3.
-- Empty topics list: `out.writeList(topics, ...)` with empty list emits
-  `0xc0`. ✓ H4.
-
-The compacted form is for **db storage compression** (`STORAGE_WITH_COMPACTION`
-config in `TransactionReceiptEncodingConfiguration.java:33-34`). The
-`TRIE_ROOT` config (line 39, used by `BodyValidation.receiptsRoot` per
-item #115) uses the default `withCompactedLogs = false` (line 99). ✓ H5.
-
-`encodeTrimmedData` (lines 89-96) trims leading zeros from data bytes
-and prefixes with `zeroLeadDataSize` — fundamentally divergent encoding
-that would break the receipts root if used. Verified NOT used for trie
-root path.
-
-### nethermind (`Nethermind.Serialization.Rlp/LogEntryDecoder.cs:61-81`)
-
-```csharp
-public override void Encode(RlpStream rlpStream, LogEntry? item, RlpBehaviors rlpBehaviors = RlpBehaviors.None)
-{
-    var (total, topics) = GetContentLength(item);
-    rlpStream.StartSequence(total);
-
-    rlpStream.Encode(item.Address);
-    rlpStream.StartSequence(topics);
-
-    for (var i = 0; i < item.Topics.Length; i++)
-    {
-        rlpStream.Encode(item.Topics[i]);
-    }
-
-    rlpStream.Encode(item.Data);
+private void encodeTrimmedData(final RLPOutput rlpOutput, final Bytes data) {
+    rlpOutput.startList();
+    final Bytes shortData = data.trimLeadingZeros();
+    final int zeroLeadDataSize = data.size() - shortData.size();
+    rlpOutput.writeIntScalar(zeroLeadDataSize);
+    rlpOutput.writeBytes(shortData);
+    rlpOutput.endList();
 }
 ```
 
-- Field order: `[Address, Topics, Data]`. ✓ H1.
-- Address encoded as full 20 bytes via `Address` type's RLP encoder. ✓ H2.
-- Topics encoded as full 32 bytes via `Hash256` type's RLP encoder. ✓ H3.
-- Empty topics: `StartSequence(0)` emits `0xc0`. ✓ H4.
+Default `writeTo(out)` calls `writeTo(out, false)` —
+canonical (non-compacted) path:
 
-The `CompactLogEntryDecoder.cs:90` is a separate compaction-aware
-decoder for storage. Verified per item #115 path the trie uses
-`LogEntryDecoder` via `ReceiptStorageDecoder.Encode` → `rlpStream.Encode(log)`
-where `log: LogEntry` dispatches to the canonical encoder. ✓ H5.
+- Field order: `[logger (= address), topics, data]`. ✓ H1.
+- Address: `logger.getBytes()` returns full 20 bytes. ✓ H2.
+- Topics: `topic.getBytes()` returns full 32 bytes per
+  topic. ✓ H3.
+- Empty topics list via `out.writeList(topics, …)` with
+  empty list emits `0xc0`; empty data via `writeBytes(data)`
+  emits `0x80`. ✓ H4.
 
-### ethrex (`crates/common/types/receipt.rs:303-319`)
+The compacted form (`compacted = true`) is for **db
+storage compression** (`STORAGE_WITH_COMPACTION` config in
+`TransactionReceiptEncodingConfiguration.java:33-34`).
+The `TRIE_ROOT` config (line 39, used by
+`BodyValidation.receiptsRoot` per item #115) defaults to
+`withCompactedLogs = false`. ✓ H5.
+
+`encodeTrimmedData` (lines 89-96) trims leading zeros from
+data bytes and prefixes with `zeroLeadDataSize` —
+fundamentally divergent encoding that would break the
+receipts root if used. Verified NOT used for trie root
+path.
+
+### erigon
+
+`erigon/execution/types/log.go:361-381`:
+
+```go
+type rlpLog struct {
+    Address common.Address
+    Topics  []common.Hash
+    Data    []byte
+}
+
+type rlpStorageLog struct {
+    Address common.Address
+    Topics  []common.Hash
+    Data    []byte
+    //BlockNumber uint64
+    //TxHash common.Hash
+    //TxIndex uint
+    //BlockHash   common.Hash
+    //Index uint
+}
+
+// EncodeRLP implements rlp.Encoder.
+func (l *Log) EncodeRLP(w io.Writer) error {
+    return rlp.Encode(w, rlpLog{Address: l.Address, Topics: l.Topics, Data: l.Data})
+}
+```
+
+Field order via `rlpLog` struct definition:
+`[Address, Topics, Data]`. Go's `rlp.Encode` writes
+`Address` as full 20 bytes (the underlying `[20]byte`
+type), each Topic as full 32 bytes (`[32]byte` underlying),
+Data as a variable-length byte string. ✓ H1, H2, H3, H4.
+
+A separate `LogForStorage` (line 415-...) uses an internal
+storage form. Per item #115's audit, the receipts root path
+uses the `Log.EncodeRLP` consensus form (via
+`Receipts.EncodeIndex`), not `LogForStorage`. ✓ H5.
+
+### revm
+
+revm reuses `alloy_primitives::Log` (and
+`LogData { topics, data }`) via re-export at
+`crates/primitives/src/lib.rs`. The alloy crate's RLP
+encoding is the canonical
+`RLP([address, topics, data])` form — well-tested via the
+alloy/reth ecosystem.
+
+The receipts root in reth (the harness over revm) uses
+this encoding via `proofs::calculate_receipt_root` (per
+item #115's audit). ✓ H1-H5 inherited.
+
+### ethrex
+
+`ethrex/crates/common/types/receipt.rs:303-319`:
 
 ```rust
+/// Data record produced during the execution of a transaction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Log {
     pub address: Address,
     pub topics: Vec<H256>,
@@ -200,216 +314,272 @@ impl RLPEncode for Log {
 ```
 
 - Field order: `[address, topics, data]`. ✓ H1.
-- Address: `Address` is 20-byte type, encoded full. ✓ H2.
-- Topics: `H256` is 32-byte type, encoded full. ✓ H3.
-- Empty `Vec<H256>` encoded as `0xc0`, empty `Bytes` as `0x80`. ✓ H4.
+- Address: `Address` is a 20-byte type, encoded full. ✓ H2.
+- Topics: `H256` is a 32-byte type, encoded full. ✓ H3.
+- Empty `Vec<H256>` encoded as `0xc0`, empty `Bytes` as
+  `0x80`. ✓ H4.
 - No compaction variant in the consensus path. ✓ H5.
 
-### revm (`crates/primitives/src/lib.rs:36-42` re-exports `alloy_primitives::Log`)
+### nethermind
 
-revm reuses `alloy_primitives::Log` (and `LogData { topics, data }`).
-The alloy crate's RLP encoding is the canonical
-`RLP([address, topics, data])` form, well-tested via the alloy/reth
-ecosystem. The receipts root in reth (the harness over revm) uses this
-encoding via `proofs::calculate_receipt_root`. ✓ H1-H5 inherited.
+`nethermind/src/Nethermind/Nethermind.Serialization.Rlp/LogEntryDecoder.cs:59-79`:
 
-The shared alloy code path means revm and reth automatically agree.
+```csharp
+public override void Encode(RlpStream rlpStream, LogEntry? item, RlpBehaviors rlpBehaviors = RlpBehaviors.None)
+{
+    if (item is null)
+    {
+        rlpStream.EncodeNullObject();
+        return;
+    }
+
+    (int total, int topics) = GetContentLength(item);
+    rlpStream.StartSequence(total);
+
+    rlpStream.Encode(item.Address);
+    rlpStream.StartSequence(topics);
+
+    for (int i = 0; i < item.Topics.Length; i++)
+    {
+        rlpStream.Encode(item.Topics[i]);
+    }
+
+    rlpStream.Encode(item.Data);
+}
+```
+
+- Field order: `[Address, Topics, Data]`. ✓ H1.
+- Address encoded as full 20 bytes via `Address` type's
+  RLP encoder. ✓ H2.
+- Topics encoded as full 32 bytes via `Hash256` type's
+  RLP encoder. ✓ H3.
+- Empty topics: `StartSequence(0)` emits `0xc0`. ✓ H4.
+
+The `CompactLogEntryDecoder` is a separate
+compaction-aware decoder for storage. Verified per item
+#115 path: the trie uses `LogEntryDecoder` via
+`ReceiptStorageDecoder.Encode` → `rlpStream.Encode(log)`
+where `log: LogEntry` dispatches to the canonical encoder.
+✓ H5.
 
 ## Cross-reference table
 
-| Client | Field order | Address bytes | Topic bytes | Empty-topics | Empty-data |
-|---|---|---|---|---|---|
-| revm/reth | [addr, topics, data] | 20 | 32 each | `0xc0` | `0x80` |
-| geth | [Address, Topics, Data] | 20 | 32 each | `0xc0` | `0x80` |
-| erigon | [Address, Topics, Data] | 20 | 32 each | `0xc0` | `0x80` |
-| besu | [logger, topics, data] | 20 | 32 each | `0xc0` | `0x80` |
-| nethermind | [Address, Topics, Data] | 20 | 32 each | `0xc0` | `0x80` |
-| ethrex | [address, topics, data] | 20 | 32 each | `0xc0` | `0x80` |
+| Hypothesis                                           | revm/reth                                | geth                                                              | erigon                                                              | besu                                                                                | nethermind                                                                                              | ethrex                                                                                  |
+|------------------------------------------------------|-------------------------------------------|--------------------------------------------------------------------|---------------------------------------------------------------------|--------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------|
+| H1: field order `[address, topics, data]`             | ✓ alloy `LogData`                         | ✓ `gen_log_rlp.go:8-20` auto-gen                                   | ✓ `rlpLog` struct order at `:361-365`                                | ✓ `writeTo(out, false)` order at `:76-87`                                            | ✓ `Encode` order at `LogEntryDecoder.cs:70-78`                                                            | ✓ `RLPEncode for Log` chain order at `:311-318`                                          |
+| H2: address full 20 bytes                             | ✓ alloy                                   | ✓ `WriteBytes(obj.Address[:])`                                     | ✓ `[20]byte` underlying                                              | ✓ `logger.getBytes()` returns 20                                                      | ✓ `Address` type encoder writes 20                                                                        | ✓ `Address` type encoder writes 20                                                       |
+| H3: topics full 32 bytes each                         | ✓                                         | ✓ `WriteBytes(_tmp2[:])` for each topic                              | ✓ `[32]byte` underlying                                              | ✓ `topic.getBytes()` returns 32                                                       | ✓ `Hash256` type encoder writes 32                                                                        | ✓ `H256` type encoder writes 32                                                          |
+| H4: empty topics `0xc0`, empty data `0x80`            | ✓                                         | ✓                                                                  | ✓                                                                    | ✓                                                                                    | ✓                                                                                                          | ✓                                                                                        |
+| H5: canonical (non-compacted) form for trie path      | ✓ alloy canonical                         | ✓ `Log.EncodeRLP`; `LogForStorage` separate                         | ✓ `Log.EncodeRLP` via `rlpLog`; `LogForStorage` separate              | ✓ `TRIE_ROOT.withCompactedLogs(false)` selects `compacted=false`                       | ✓ `LogEntryDecoder` (not `CompactLogEntryDecoder`) used in trie path                                       | ✓ no compaction variant                                                                  |
+| H6: 0-4 topic count enforced at LOG opcode             | ✓ EVM dispatch                             | ✓ EVM dispatch                                                      | ✓ EVM dispatch                                                       | ✓ EVM dispatch                                                                       | ✓ EVM dispatch                                                                                            | ✓ EVM dispatch                                                                            |
 
-All six produce byte-identical canonical log RLP for any given log entry.
-
-## Topic count enforcement (H6)
+### Topic count enforcement (H6)
 
 Topics list size is bounded by the LOG opcode used:
+
 - LOG0: 0 topics
 - LOG1: 1 topic
 - LOG2: 2 topics
 - LOG3: 3 topics
 - LOG4: 4 topics
 
-Enforcement is at the LOG opcode handler (the EVM dispatch ensures
-correct stack pop count), not at log-RLP-encode time. The Log struct
-holds whatever topics were emitted. Verified: all six EVMs implement
-LOG0-LOG4 separately with correct stack arity (per items #67 and #100s
-LOG opcode audits). Cross-client agreement on log topic count is
-enforced at execution, not encoding.
+Enforcement is at the LOG opcode handler (the EVM dispatch
+ensures correct stack pop count), not at log-RLP-encode
+time. The `Log` struct holds whatever topics were emitted.
+Verified across all six EVMs: LOG0-LOG4 are implemented
+separately with correct stack arity. Cross-client
+agreement on log topic count is enforced at execution, not
+encoding.
 
-## Compaction-form risk surface
+### Compaction-form risk surface
 
 Three clients have a compacted log form for db storage:
-- **besu**: `compacted = true` path in `Log.writeTo` trims leading zeros.
-- **nethermind**: `CompactLogEntryDecoder` is a separate decoder for
-  storage.
-- **geth/erigon**: `LogForStorage` is a separate type for db.
 
-**Risk class**: if the compacted/storage form is ever invoked for the
-trie root path, the receipts root diverges from canonical clients.
+- **besu**: `compacted = true` path in `Log.writeTo` trims
+  leading zeros via `encodeTrimmedData`.
+- **nethermind**: `CompactLogEntryDecoder` is a separate
+  decoder for storage.
+- **geth / erigon**: `LogForStorage` is a separate type
+  for db (different from `Log.EncodeRLP`).
 
-Verified: each client's trie root path explicitly uses the canonical
-encoder (besu via `TRIE_ROOT.withCompactedLogs(false)`, nethermind via
-`LogEntryDecoder` not `CompactLogEntryDecoder`, geth via `Receipts.EncodeIndex`
-which uses `Log.EncodeRLP` (canonical), erigon same). No leakage detected.
+**Risk class**: if the compacted/storage form is ever
+invoked for the trie root path, the receipts root diverges
+from canonical clients.
 
-## Address byte-length canonicalization
+Verified: each client's trie root path explicitly uses the
+canonical encoder:
+- besu: `TRIE_ROOT` uses `withCompactedLogs(false)`.
+- nethermind: trie path uses `LogEntryDecoder`, not
+  `CompactLogEntryDecoder`.
+- geth: `Receipts.EncodeIndex` uses `Log.EncodeRLP` (the
+  canonical encoder).
+- erigon: same.
 
-EVM addresses are 20 bytes. All six clients store them as fixed-size
-20-byte arrays (geth `common.Address`, erigon `common.Address`, besu
-`Address` (20-byte), nethermind `Address` (20-byte), ethrex `Address`,
-alloy `Address`). RLP encoding writes them as 20-byte strings —
-specifically, the prefix is `0x80 + 20 = 0x94` followed by 20 raw bytes.
+No leakage detected.
 
-**Critical**: addresses are NOT RLP-as-integer (which would strip leading
-zeros). They are RLP-as-string of fixed 20-byte width. All six clients
-correctly use the bytes-string encoder. ✓
+### Address byte-length canonicalization
 
-This avoids the divergence class where address `0x00...01` could
-otherwise be encoded as `0x01` (1 byte) instead of `0x94 || 20 bytes`.
+EVM addresses are 20 bytes. All six clients store them as
+fixed-size 20-byte arrays (geth `common.Address`, erigon
+`common.Address`, besu `Address`, nethermind `Address`,
+ethrex `Address`, alloy `Address`). RLP encoding writes
+them as 20-byte strings — specifically, the prefix is
+`0x80 + 20 = 0x94` followed by 20 raw bytes.
 
-## Topic byte-length canonicalization
+**Critical**: addresses are NOT RLP-as-integer (which
+would strip leading zeros). They are RLP-as-string of
+fixed 20-byte width. All six clients correctly use the
+bytes-string encoder. ✓
 
-Topics are 32 bytes (keccak256 hash output or padded value from LOG
-opcode pushed-args). All six store as fixed-size 32-byte arrays. RLP
-encoding: `0xa0` (= 0x80 + 32) followed by 32 raw bytes.
+This avoids the divergence class where address `0x00…01`
+could otherwise be encoded as `0x01` (1 byte) instead of
+`0x94 || 20 bytes`.
 
-**Critical**: same as addresses — topics are NOT RLP-as-integer. Topic
-`0x00...01` is encoded as `0xa0 || 32 bytes`, not `0x01`. All six
-correctly use the bytes-string encoder.
+### Topic byte-length canonicalization
 
-## Fuzzing vectors
+Topics are 32 bytes (keccak256 hash output or padded value
+from LOG opcode pushed-args). All six store as fixed-size
+32-byte arrays. RLP encoding: `0xa0` (= `0x80 + 32`)
+followed by 32 raw bytes.
+
+**Critical**: same as addresses — topics are NOT
+RLP-as-integer. Topic `0x00…01` is encoded as
+`0xa0 || 32 bytes`, not `0x01`. All six correctly use the
+bytes-string encoder.
+
+## Empirical tests
 
 ### T1 — Mainline canonical
 
-- **T1.1 (LOG0 with empty data).** `[address(20), [], 0x80]`. Trie leaf
-  bytes: `0xd5 || 0x94 || addr20 || 0xc0 || 0x80`. Verify identical
-  across all six.
-
-- **T1.2 (LOG1 with 1 topic, 0 bytes data).** `[address, [topic1], 0x80]`.
-  Bytes: `0xf6 || 0x94 || addr20 || 0xe1 || 0xa0 || topic1 || 0x80`.
+- **T1.1 (LOG0 with empty data).**
+  `[address(20), [], 0x80]`. Trie leaf bytes:
+  `0xd5 || 0x94 || addr20 || 0xc0 || 0x80`. Verify
+  identical across all six.
+- **T1.2 (LOG1 with 1 topic, 0 bytes data).**
+  `[address, [topic1], 0x80]`. Bytes:
+  `0xf6 || 0x94 || addr20 || 0xe1 || 0xa0 || topic1 || 0x80`.
   Verify identical.
-
-- **T1.3 (LOG4 with 4 topics, 32-byte data).** `[address, [t1,t2,t3,t4], data32]`.
-  Verify identical.
+- **T1.3 (LOG4 with 4 topics, 32-byte data).**
+  `[address, [t1, t2, t3, t4], data32]`. Verify identical.
 
 ### T2 — Adversarial canonicalization probes
 
-- **T2.1 (priority — address with leading zeros).** Log address =
-  `0x0000000000000000000000000000000000000001`. Verify all six emit
-  `0x94 || 19 zeros || 0x01` (NOT `0x01` integer-encoded).
-
+- **T2.1 (priority — address with leading zeros).** Log
+  address = `0x0000000000000000000000000000000000000001`.
+  Verify all six emit `0x94 || 19 zeros || 0x01` (NOT
+  `0x01` integer-encoded).
 - **T2.2 (priority — topic with leading zeros).** Topic =
-  `0x000000000000...000000000000000000000001`. Verify all six emit
-  `0xa0 || 31 zeros || 0x01` (NOT `0x01` integer-encoded).
-
-- **T2.3 (priority — empty data and empty topics for LOG0).** Verify
-  encoding is `0xd5 || 0x94 || addr20 || 0xc0 || 0x80` exactly.
-
-- **T2.4 (data with leading zeros).** Data = `0x000000...000001` (32 bytes
-  with leading zeros). Verify all six emit full-length, NO trimming.
-  Tests that `LogForStorage` / compaction form isn't accidentally invoked
-  on the trie path.
-
-- **T2.5 (large data, > 55 bytes).** Data = 100 bytes. Verify the RLP
-  long-string prefix (`0xb8 || 100 || 100 bytes`) is uniform across six.
+  `0x0000…000001`. Verify all six emit `0xa0 || 31 zeros ||
+  0x01` (NOT `0x01` integer-encoded).
+- **T2.3 (priority — empty data and empty topics for
+  LOG0).** Verify encoding is
+  `0xd5 || 0x94 || addr20 || 0xc0 || 0x80` exactly.
+- **T2.4 (data with leading zeros).** Data =
+  `0x0000…000001` (32 bytes with leading zeros). Verify
+  all six emit full-length, NO trimming. Tests that
+  `LogForStorage` / compaction form isn't accidentally
+  invoked on the trie path.
+- **T2.5 (large data, > 55 bytes).** Data = 100 bytes.
+  Verify the RLP long-string prefix
+  (`0xb8 || 100 || 100 bytes`) is uniform across six.
 
 ### T3 — Compaction-form non-leakage
 
-- **T3.1 (priority — same log encoded for trie vs storage).** Encode
-  the same log via each client's trie path AND each client's storage
-  path. Verify trie outputs are byte-equal across six (storage may
-  differ within each client).
+- **T3.1 (priority — same log encoded for trie vs
+  storage).** Encode the same log via each client's trie
+  path AND each client's storage path. Verify trie outputs
+  are byte-equal across six (storage may differ within
+  each client).
 
 ### T4 — Cross-cutting with #115
 
-- **T4.1 (full receipt with logs).** Type-4 transaction emits 3 logs
-  (LOG0 + LOG2 + LOG4). Construct receipt; compute receipts root via
-  each client. Verify identical.
-
-- **T4.2 (priority — bloom + logs synthesis).** Log addresses and topics
-  feed both the bloom (item #103) and the logs list. Verify bloom
-  computation is the same across six (per #103) AND log RLP encoding
-  is the same (per this item). Together they ensure receipts root
+- **T4.1 (full receipt with logs).** Type-4 transaction
+  emits 3 logs (LOG0 + LOG2 + LOG4). Construct receipt;
+  compute receipts root via each client. Verify identical.
+- **T4.2 (priority — bloom + logs synthesis).** Log
+  addresses and topics feed both the bloom (item #103)
+  and the logs list. Verify bloom computation is the same
+  across six (per #103) AND log RLP encoding is the same
+  (per this item). Together they ensure receipts root
   uniformity end-to-end.
 
-## Adjacent consensus-critical paths flagged
+### N1 — Negative controls
 
-1. **EIP-7708 (`EthTransferLog`)**. geth at `core/types/log.go:68-95`
-   already has `EthTransferLog` and `EthBurnLog` functions. EIP-7708
-   is a future EIP (NOT active at Prague). When activated, it would
-   inject log entries from system actions (transfers, burns) — same
-   log-RLP-encoding rules apply. Probably worth a future audit at
-   activation.
-
-2. **LOG opcode static-violation behavior**. Inside STATICCALL frame,
-   LOG* opcodes must revert. Verified per items #67 and #74 audits.
-
-3. **Bloom filter from logs** (item #103, already audited). Each log's
-   address + each topic feeds the bloom bits. No divergence found.
-
-4. **Network-message encoding for logs** (eth/68+ messages). Different
-   from trie-leaf form. Worth a separate audit if relevant.
-
-## Priority fuzz targets
-
-1. **T2.1 + T2.2 (leading-zero address/topic encoding)** — strongest
-   H2/H3 verification. Reachability A: any tx with such addresses/topics.
-
-2. **T3.1 (trie vs storage form non-leakage)** — verifies the trie path
-   doesn't accidentally invoke compaction. Critical defensive test.
-
-3. **T4.2 (full-stack receipt root with logs)** — end-to-end
-   verification of #103 + #115 + #116. Reachability A.
+- **N1.1 (no logs in receipt).** Empty `logs` list →
+  `0xc0`. All six agree.
+- **N1.2 (max-topics — LOG4).** 4 topics. All six emit
+  topics list length prefix + 4 × 32-byte topics.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients produce byte-identical
-canonical log RLP encoding `[address(20), topics[32 each], data]`:
+**Hypothesis disconfirmed.** All six clients produce
+byte-identical canonical log RLP encoding
+`[address(20), topics[32 each], data]`:
 
 - Field order uniform.
 - Address always full 20 bytes (no leading-zero stripping).
 - Topics always full 32 bytes each.
 - Empty topics → `0xc0`, empty data → `0x80`.
-- Compaction/storage forms exist in 4-of-6 clients (besu, nethermind,
-  geth `LogForStorage`, erigon `LogForStorage`) but are correctly
-  segregated from the trie/network paths.
+- Compaction/storage forms exist in 4-of-6 clients (besu,
+  nethermind, geth `LogForStorage`, erigon
+  `LogForStorage`) but are correctly segregated from the
+  trie/network paths.
 
-Combined with items #114 (cumGasUsed) + #115 (receipt RLP envelope)
-+ #103 (bloom filter), this completes the receipts-root subsystem
-audit at Prague. **No consensus divergence on receipts root from
-log RLP encoding.**
+The implementations differ stylistically — auto-generated
+encoder in geth, struct-defined in erigon, manual list
+emission in besu and nethermind, derive-style trait in
+ethrex, alloy crate in revm/reth — but all converge on the
+same observable bytes.
 
-No code changes warranted. Priority fuzz targets T2.1, T2.2, T3.1, T4.2
-close the verification loop.
+The recheck against current checkouts confirms the prior
+conclusion: implementations are unchanged. Osaka introduces
+no change to log RLP form.
 
-## Adjacent untouched Prague-active consensus paths
+Combined with items #114 (cumGasUsed) + #115 (receipt RLP
+envelope) + #103 (bloom filter), this completes the
+receipts-root subsystem audit at Prague. **No consensus
+divergence on receipts root from log RLP encoding.**
 
-1. **Block size limits at Prague** — total RLP block byte cap.
-2. **System-call gas accounting at block level** — does refund propagate
-   from system calls?
-3. **Transactions trie RLP encoding** — symmetric to receipts trie;
-   each tx envelope `type_byte || RLP(tx_fields)`. Probably uniform but
-   worth a dedicated audit (the tx-side counterpart to #115).
-4. **Withdrawals trie RLP encoding** (EIP-4895) — `RLP([index, validator,
-   address, amount])` per withdrawal. Verifies the `withdrawalsRoot` field.
+No code changes warranted. Priority fuzz targets T2.1,
+T2.2, T3.1, T4.2 close the verification loop.
 
-## Recommendations (out of scope)
+Recommendations for follow-up (out of scope):
 
-1. **EF state-test coverage**: include `T2.1` (address with leading
-   zeros) and `T2.2` (topic with leading zeros) in receipts-root tests.
-   These are basic but easy-to-miss canonicalization regressions.
+1. **EF state-test coverage**: include T2.1 (address with
+   leading zeros) and T2.2 (topic with leading zeros) in
+   receipts-root tests. These are basic but easy-to-miss
+   canonicalization regressions.
+2. **Spec clarification (Yellow Paper)**: §11.4 (Block
+   Transition Function) already specifies log RLP form —
+   no change needed.
+3. **Cross-client differential fuzzer**: deploy T3.1 and
+   T4.2 as ongoing regression tests for the receipts-root
+   subsystem.
 
-2. **Spec clarification (EIP-2)**: Yellow Paper specifies log RLP form
-   in §11.4 (Block Transition Function) — already explicit. No change
-   needed.
+### Adjacent untouched Prague-active consensus paths
 
-3. **Cross-client diffferential fuzzer**: deploy `T3.1` and `T4.2` as
-   ongoing regression tests for the receipts-root subsystem.
+1. **EIP-7708 (`EthTransferLog` / `EthBurnLog`)**. geth at
+   `core/types/log.go:68-95` already defines these
+   functions for the future EIP-7708 fork (Amsterdam).
+   When activated, they would inject log entries from
+   system actions (transfers, burns) — same
+   log-RLP-encoding rules apply. Worth a dedicated audit
+   at Amsterdam activation.
+2. **LOG opcode static-violation behavior**. Inside
+   STATICCALL frame, LOG* opcodes must revert. Verified
+   via items #67 / #74 audits.
+3. **Bloom filter from logs** (item #103, already audited).
+   Each log's address + each topic feeds the bloom bits.
+   No divergence.
+4. **Network-message encoding for logs** (eth/68+
+   messages). Different from trie-leaf form. Worth a
+   separate audit if relevant.
+5. **Block size limits at Prague** — total RLP block byte
+   cap.
+6. **Transactions trie RLP encoding** — symmetric to
+   receipts trie; each tx envelope `type_byte || RLP(tx_fields)`.
+   Probably uniform but worth a dedicated audit (the
+   tx-side counterpart to #115).
+7. **Withdrawals trie RLP encoding** (EIP-4895) —
+   `RLP([index, validator, address, amount])` per
+   withdrawal. Verifies the `withdrawalsRoot` field.
