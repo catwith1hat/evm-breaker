@@ -1,210 +1,188 @@
-# Item #88 — SELFDESTRUCT with `beneficiary == self` (S2.2)
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [81, 82, 83]
+eips: [EIP-3529, EIP-6780, EIP-7708, EIP-8037]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-30.
+# 88: SELFDESTRUCT with `beneficiary == self` under EIP-6780 at Prague/Osaka
+
+## Summary
+
+Six-client audit of `SELFDESTRUCT(address(this))` (the
+`beneficiary == self` case) under EIP-6780 (Cancun+) at the
+Prague/Osaka (Fusaka EL) target. EIP-6780 split SELFDESTRUCT
+into two semantic regimes based on whether the executing
+contract was created in the current transaction (item #81 audits
+the `created_in_tx` predicate plumbing). When `beneficiary == self`,
+the two regimes produce observationally distinct outcomes:
+
+| Pre-state                                | `beneficiary == self` outcome                                       |
+|------------------------------------------|---------------------------------------------------------------------|
+| Same-tx-created (`created_in_tx = true`) | Balance burned (set to zero), account marked for deletion           |
+| Non-same-tx (`created_in_tx = false`)    | **No-op** — balance preserved, account NOT marked for deletion      |
+
+Five distinct conditional structures encode the spec — all
+converge on identical observable state for both cases:
+
+| Client      | Structure                                                                                                                                              |
+|-------------|--------------------------------------------------------------------------------------------------------------------------------------------------------|
+| revm/reth   | `if address != target { transfer }` + three-arm conditional `is_created_locally \|\| !cancun ⇒ burn; address != target ⇒ zero; else ⇒ no-op`           |
+| geth        | `if newContract { if this != beneficiary { Add }; Sub; SelfDestruct }` + `if !newContract && this != beneficiary { Sub; Add }`                          |
+| erigon      | `if newContract { Sub; if this != beneficiary { Add }; Selfdestruct } else if self != beneficiaryAddr { Sub; Add }` (same as geth, Sub/Add order swapped) |
+| besu        | unconditional `decrementBalance(self) + incrementBalance(beneficiary)` (sweep) + conditional `if willBeDestroyed { setBalance(ZERO); addSelfDestruct }` |
+| nethermind  | explicit early-out `if selfdestructOnlyOnSameTx && !createInSameTx && inheritor.Equals(executingAccount) goto Stop` + skip-self `AddToBalance` when `inheritor == executing` |
+| ethrex      | unconditional `vm.transfer(to, beneficiary, balance)` (decrement-then-increment with zero-balance short-circuit) + conditional `if is_account_created(to) { balance = 0; add_selfdestruct(to) }` |
+
+Status `source-code-reviewed`, impact `none`. Osaka introduces
+no change to EIP-6780 semantics. EIP-7708 burn-vs-transfer log
+emission (Amsterdam+) is gated on `balance != 0` and the
+appropriate same-tx-vs-non-same-tx predicate in all six.
 
 ## Question
 
-EIP-6780 (Cancun) restricted SELFDESTRUCT semantics:
+For `SELFDESTRUCT(address(this))` under EIP-6780 at the Fusaka
+EL fork target, do all six clients agree on:
 
-- If the account being destroyed was **created in the current transaction**: full
-  delete behavior — balance transferred to beneficiary, account marked for deletion at
-  end of tx, storage and code wiped.
-- If the account was **not** created in the current transaction: SELFDESTRUCT becomes
-  a "send-all" — balance transferred to beneficiary, but the account is **not**
-  deleted. Storage and code remain.
-
-The interesting edge is `beneficiary == self` (i.e., the executing contract is also
-the inheritor):
-
-- **Same-tx-created + self-target**: balance is "transferred" to self then zeroed by
-  the deletion semantics → **balance burned**. Account deleted.
-- **Non-same-tx + self-target**: balance is "transferred" to self → **no-op** (balance
-  preserved). Account not deleted.
-
-These are observationally distinct outcomes that any client must agree on. The
-divergence surface lies in the conditional structure used by each client to express
-the spec — five distinct patterns are in play:
-
-1. **Geth / Erigon — "skip-self-Add + conditional-Sub + conditional-delete"**: explicit
-   `if this != beneficiary { AddBalance(beneficiary) }`, `if newContract { SubBalance,
-   SelfDestruct }`.
-2. **revm — "skip-self-transfer + conditional-zero-and-journal"**: `if address !=
-   target { target.balance += balance }`, then a three-arm conditional on
-   `created_locally`.
-3. **Besu — "always-decrement + always-increment + conditional-zero"**: unconditional
-   `decrementBalance(self) + incrementBalance(beneficiary)`, then `if willBeDestroyed
-   { setBalance(ZERO); addSelfDestruct }`. Net algebraic effect matches geth, but the
-   journal trail has three entries instead of one.
-4. **Nethermind — "explicit early-out for non-same-tx-self"**: explicit `if
-   selfdestructOnlyOnSameTx && !createInSameTx && inheritor == executing { goto Stop
-   }` before any balance manipulation; otherwise `AddToBalance(inheritor)` only when
-   inheritor != executing, and unconditional `SubtractFromBalance(executing)`.
-5. **Ethrex — "transfer-then-conditional-zero"**: unconditional `vm.transfer(to,
-   beneficiary, balance)` (which is decrement-then-increment), then `if
-   is_account_created(to) { balance = 0 }`.
-
-A bug in any of these conditional structures could land:
-
-- on the same-tx-created + self path: balance preserved (instead of burned), or
-  account NOT deleted, or balance doubled (if increment fires on a stale snapshot).
-- on the non-same-tx + self path: balance burned (instead of preserved), or account
-  deleted (instead of preserved), or balance set to zero by a stray decrement.
+  1. Same-tx-created + self-target: balance burned (set to 0),
+     account marked for deletion at end of tx?
+  2. Non-same-tx + self-target: no-op (balance preserved,
+     account NOT marked for deletion)?
+  3. The `created_in_tx` predicate is consulted from the same
+     journaled / undo-tracked source as item #81?
+  4. Revert from a child frame correctly restores both balance
+     and selfdestruct status when the SELFDESTRUCT(self) was
+     in the reverted frame?
+  5. Gas: SELFDESTRUCT charges identical gas in both regimes;
+     beneficiary self-target is always warm (no cold-access
+     surcharge)?
+  6. Refund: post-EIP-3529, no refund for SELFDESTRUCT
+     regardless of regime; pre-3529, 24,000 gas refund applied
+     uniformly?
+  7. EIP-7708 (Amsterdam+) log emission: same-tx + self with
+     balance > 0 emits an `EthBurnLog`; non-same-tx + self with
+     balance > 0 emits NO log; non-self target with balance > 0
+     emits an `EthTransferLog`?
+  8. Zero-balance same-tx + self: account still marked for
+     deletion; no log emission?
+  9. Static-context check: SELFDESTRUCT in STATICCALL frame
+     reverts uniformly (`WriteProtection` /
+     `OpcodeNotAllowedInStaticContext` / `ILLEGAL_STATE_CHANGE` /
+     `StaticCallViolation`)?
+  10. Osaka introduces no change?
 
 ## Hypotheses
 
-- **H1.** All six clients identify "created in current tx" via a journal/substate flag
-  that survives nested-frame commits and reverts correctly.
-- **H2 (same-tx + self).** All six set the source balance to zero AND mark the
-  account for deletion. Final balance is zero. Account deletion deferred to end-of-tx.
-- **H3 (non-same-tx + self).** All six leave the source balance unchanged AND do NOT
-  mark the account for deletion. Final balance equals initial balance.
-- **H4 (revertibility).** A SELFDESTRUCT(self) inside a child frame that REVERTs
-  must restore the original balance (and original deletion status — which was None).
-- **H5 (gas).** All six charge identical gas for the SELFDESTRUCT instruction in
-  both same-tx and non-same-tx scenarios. Cold-access cost on beneficiary is paid
-  even when beneficiary == self if self isn't already warm (in practice, self IS
-  always warm because executing it makes it accessed).
-- **H6 (refund).** Pre-EIP-3529: SELFDESTRUCT refunds 24,000 gas. Post-3529: no
-  refund. EIP-6780 didn't reintroduce the refund. All six must agree on this for
-  both `beneficiary == self` and `beneficiary != self` cases.
-- **H7 (EIP-7708 logs).** At Amsterdam (active in some clients), self-destructs emit
-  EthBurnLog (for self-target burn) or EthTransferLog (for non-self-target).
-  Both events are included in receipts and contribute to the receipts root.
-- **H8 (zero balance).** SELFDESTRUCT(self) on a same-tx-created account with **zero
-  initial balance** still triggers deletion at end of tx; no log emission for
-  zero-value transfer.
+- **H1.** All six clients identify "created in current tx" via
+  a journal/substate flag that survives nested-frame commits
+  and reverts correctly. Item #81 covers the journal-replay
+  audit; this item builds on it.
+- **H2.** Same-tx + self: source balance set to zero AND
+  account marked for deletion. Final balance is zero.
+- **H3.** Non-same-tx + self: source balance unchanged AND
+  account NOT marked for deletion. Final balance equals
+  initial balance.
+- **H4.** Revert from a child frame containing the
+  SELFDESTRUCT(self) restores the original balance and
+  un-marks for deletion.
+- **H5.** Gas charge identical in both regimes;
+  self-beneficiary is always warm.
+- **H6.** EIP-3529 refund (24,000 gas) applies pre-London;
+  post-London (including Cancun/Prague/Osaka) refund is 0.
+- **H7.** EIP-7708 logs (Amsterdam+) emit
+  `EthBurnLog` for self-target + same-tx + non-zero balance;
+  no log for self-target + non-same-tx; `EthTransferLog` for
+  non-self target.
+- **H8.** Zero-balance same-tx + self still marks for
+  deletion; no log emission.
+- **H9.** Static-context check fires uniformly.
+- **H10.** Osaka introduces no change.
 
 ## Findings
 
-H1 through H8 satisfied by source inspection. All six clients arrive at the same
-final state for both scenarios (same-tx-self → burn + delete; non-same-tx-self →
-preserve + no-delete). Five distinct conditional structures observed, all
-semantically equivalent.
+### geth
 
-### revm
-
-`revm/crates/interpreter/src/instructions/host.rs:349-396` is the instruction handler;
-the heavy lifting happens in `crates/context/src/journal/inner.rs:628-717`:
-
-```rust
-if address != target {
-    let acc_balance = self.state.get(&address).unwrap().info.balance;
-    let target_account = self.state.get_mut(&target).unwrap();
-    Self::touch_account(&mut self.journal, target, target_account);
-    target_account.info.balance += acc_balance;
-}
-
-let acc = self.state.get_mut(&address).unwrap();
-let balance = acc.info.balance;
-// ...
-let journal_entry = if acc.is_created_locally() || !is_cancun_enabled {
-    if destroyed_status == GloballySelfdestroyed && !eip7708_delayed_burn_disabled {
-        self.selfdestructed_addresses.push(address);
-    }
-    acc.mark_selfdestructed_locally();
-    acc.info.balance = U256::ZERO;
-    if target != address {
-        self.eip7708_transfer_log(address, target, balance);
-    } else {
-        self.eip7708_selfdestruct_to_self_log(address, balance);
-    }
-    Some(ENTRY::account_destroyed(address, target, destroyed_status, balance))
-} else if address != target {
-    acc.info.balance = U256::ZERO;
-    self.eip7708_transfer_log(address, target, balance);
-    Some(ENTRY::balance_transfer(address, target, balance))
-} else {
-    // State is not changed: post-Cancun + not-created-locally + target == self
-    None
-};
-```
-
-For **same-tx + self** (`address == target, acc.is_created_locally() == true`):
-- Line 640 `if address != target` false → skip transfer.
-- Line 664 `acc.is_created_locally() == true` → enter first arm.
-- Line 673: `mark_selfdestructed_locally()`.
-- Line 674: `acc.info.balance = U256::ZERO` → BURN.
-- Line 681: `eip7708_selfdestruct_to_self_log(address, balance)`.
-- Line 684-689: push `account_destroyed` journal entry.
-
-For **non-same-tx + self** (`address == target, !is_created_locally`, Cancun):
-- Line 640 false → skip.
-- Line 664 false → next arm.
-- Line 690 `address != target` false → skip.
-- Line 696 else arm: `journal_entry = None`. **State unchanged.**
-
-Revert: `account_destroyed` journal entry stores `balance` and is rolled back via
-`JournalEntry::account_destroyed` undo logic (restores `balance` and `is_selfdestructed`
-flag). ✓ H4.
-
-### go-ethereum
-
-`go-ethereum/core/vm/instructions.go:912-948` `opSelfdestruct6780`:
+geth's `opSelfdestruct6780` lives at
+`core/vm/instructions.go:908-950`:
 
 ```go
-newContract := evm.StateDB.IsNewContract(this)
-if newContract {
-    if this != beneficiary {
-        evm.StateDB.AddBalance(beneficiary, balance, ...)
+func opSelfdestruct6780(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    if evm.readOnly {
+        return nil, ErrWriteProtection
     }
-    evm.StateDB.SubBalance(this, balance, ...)
-    evm.StateDB.SelfDestruct(this)
-}
-if !newContract && this != beneficiary {
-    evm.StateDB.SubBalance(this, balance, ...)
-    evm.StateDB.AddBalance(beneficiary, balance, ...)
+    var (
+        this        = scope.Contract.Address()
+        balance     = evm.StateDB.GetBalance(this)
+        top         = scope.Stack.pop()
+        beneficiary = common.Address(top.Bytes20())
+        newContract = evm.StateDB.IsNewContract(this)
+    )
+    // Contract is new and will actually be deleted.
+    if newContract {
+        if this != beneficiary { // Skip no-op transfer when self-destructing to self.
+            evm.StateDB.AddBalance(beneficiary, balance, tracing.BalanceIncreaseSelfdestruct)
+        }
+        evm.StateDB.SubBalance(this, balance, tracing.BalanceDecreaseSelfdestruct)
+        evm.StateDB.SelfDestruct(this)
+    }
+
+    // Contract already exists, only do transfer if beneficiary is not self.
+    if !newContract && this != beneficiary {
+        evm.StateDB.SubBalance(this, balance, tracing.BalanceDecreaseSelfdestruct)
+        evm.StateDB.AddBalance(beneficiary, balance, tracing.BalanceIncreaseSelfdestruct)
+    }
+    if evm.chainRules.IsAmsterdam && !balance.IsZero() {
+        if this != beneficiary {
+            evm.StateDB.AddLog(types.EthTransferLog(this, beneficiary, balance))
+        } else if newContract {
+            evm.StateDB.AddLog(types.EthBurnLog(this, balance))
+        }
+    }
+    // ... tracer hooks ...
+    return nil, errStopToken
 }
 ```
 
-For **same-tx + self** (`newContract=true, this==beneficiary`):
-- First `if newContract`: enter.
-  - `if this != beneficiary` false → skip AddBalance.
-  - `SubBalance(this, balance)` → BURN.
-  - `SelfDestruct(this)` → mark for delete.
-- Second `if !newContract && this != beneficiary`: false (newContract=true) → skip.
+Two cases for `this == beneficiary`:
 
-For **non-same-tx + self** (`newContract=false, this==beneficiary`):
-- First if false → skip.
-- Second if: `!newContract=true && this != beneficiary` → false (this==beneficiary)
-  → skip.
-- **No state change.** ✓
+- **same-tx + self** (`newContract = true, this == beneficiary`):
+  - First `if newContract` enters.
+    - `if this != beneficiary` is false → skip `AddBalance`.
+    - `SubBalance(this, balance)` → balance becomes zero (BURN).
+    - `SelfDestruct(this)` → mark for deletion.
+  - Second `if !newContract && this != beneficiary`:
+    `newContract = true` → false → skip.
+  - EIP-7708 (Amsterdam): `this == beneficiary && newContract` →
+    emit `EthBurnLog`.
+- **non-same-tx + self** (`newContract = false, this == beneficiary`):
+  - First if false → skip.
+  - Second if: `!newContract = true && this != beneficiary = false` →
+    false → skip.
+  - **No state change.** EIP-7708 (Amsterdam): both
+    `this != beneficiary` and `newContract` are false → no log.
 
-Geth's pattern is the cleanest expression of the spec — explicit `if this !=
-beneficiary` skip-self for both Add and the second-block Sub.
-
-### erigon
-
-`erigon/execution/vm/instructions.go:1328-1372` `opSelfdestruct6780`:
-
-```go
-if newContract {
-    ibs.SubBalance(self, balance, ...)
-    if self != beneficiaryAddr {
-        ibs.AddBalance(beneficiaryAddr, balance, ...)
-    }
-    _, err = ibs.Selfdestruct(self)
-} else if self != beneficiaryAddr {
-    ibs.SubBalance(self, balance, ...)
-    ibs.AddBalance(beneficiaryAddr, balance, ...)
-}
-```
-
-Structurally same as geth, with `Sub` ordered before `Add` (geth has them swapped in
-the newContract branch but both arms are atomic from the EVM's perspective).
-
-For **same-tx + self**: SubBalance(self, balance) → 0; skip AddBalance (self==bene);
-Selfdestruct(self) → mark. ✓
-
-For **non-same-tx + self**: First if false; second `else if self != beneficiaryAddr`
-false → no-op. ✓
+`IsNewContract` is the journaled `newContract` bool on
+`stateObject` (item #81 audited the journal-replay path).
 
 ### besu
 
-`besu/evm/src/main/java/org/hyperledger/besu/evm/operation/SelfDestructOperation.java:120-150`:
+besu's `SelfDestructOperation.execute` at
+`evm/.../operation/SelfDestructOperation.java:120-150`:
 
 ```java
+// We passed preliminary checks, get mutable accounts.
 final MutableAccount beneficiaryAccount = getOrCreateAccount(beneficiaryAddress, frame);
 
+// Determine if the account will actually be destroyed (pre-Cancun or same-tx-create)
+// or if only a SENDALL will be executed
 final boolean willBeDestroyed =
     !eip6780Semantics || frame.wasCreatedInTransaction(originatorAccount.getAddress());
 
@@ -212,123 +190,289 @@ final boolean willBeDestroyed =
 originatorAccount.decrementBalance(originatorBalance);
 beneficiaryAccount.incrementBalance(originatorBalance);
 
+// EIP-7708: if the contract will actually be destroyed and it is not a self transfer emit
+// Burn log
 if (!originatorAddress.equals(beneficiaryAddress) || willBeDestroyed) {
     transferLogEmitter.emitSelfDestructLog(
         frame, originatorAddress, beneficiaryAddress, originatorBalance);
 }
 
+// If we are actually destroying the originator (pre-Cancun or same-tx-create) we need to
+// explicitly zero out the account balance (destroying ether/value if the originator is the
+// beneficiary) as well as tag it for later self-destruct cleanup.
 if (willBeDestroyed) {
     frame.addSelfDestruct(originatorAccount.getAddress());
     originatorAccount.setBalance(Wei.ZERO);
 }
+
+// Add refund in message frame.
+frame.addRefund(beneficiaryAddress, originatorBalance);
 ```
 
-Besu always does the "sweep" (decrement + increment) regardless of beneficiary
-identity, then conditionally zeros the originator if it will be destroyed.
+besu unconditionally does the "sweep" (decrement + increment)
+regardless of beneficiary identity, then conditionally zeros
+the originator if it will be destroyed.
 
-For **same-tx + self** (`willBeDestroyed=true, originator==beneficiary`):
+For **same-tx + self** (`willBeDestroyed = true,
+originator == beneficiary`):
 - `decrementBalance(originator, balance)` → originator.balance = 0.
-- `incrementBalance(beneficiary, balance)` (same account) → originator.balance =
-  balance (back to original).
-- log emitted (`originator == beneficiary || willBeDestroyed` → willBeDestroyed=true).
+- `incrementBalance(beneficiary, balance)` (same account) →
+  originator.balance = balance (back to original).
+- Log emitted via `transferLogEmitter.emitSelfDestructLog`
+  because `willBeDestroyed = true`.
 - `setBalance(Wei.ZERO)` → balance = 0. **BURN.**
 - `addSelfDestruct(originator)`.
 
-For **non-same-tx + self** (`willBeDestroyed=false, originator==beneficiary`):
-- decrement → 0, increment → balance.
-- Log emission: `!equals=false || willBeDestroyed=false` → false, NO log.
-- `if (willBeDestroyed)` false → skip zero and addSelfDestruct.
-- **Final state: balance unchanged at `balance`.** ✓
+For **non-same-tx + self** (`willBeDestroyed = false,
+originator == beneficiary`):
+- decrement → 0, increment → balance (net unchanged).
+- Log emission: `!equals = false || willBeDestroyed = false`
+  → false, NO log.
+- `if (willBeDestroyed)`: false → skip zero and addSelfDestruct.
+- **Final state: balance unchanged.**
 
-Besu's algebraic identity is correct (decrement+increment net to zero on the same
-account when same address), and the explicit `setBalance(ZERO)` makes the burn
-unambiguous. Three balance mutations vs geth's one — observationally identical.
+Algebraically correct, with the sweep canceling out when
+`originator == beneficiary`. Three balance mutations vs geth's
+one — observationally identical.
 
-**Note on MutableAccount identity**: line 92 `getAccount(beneficiaryAddress, frame)`
-and line 94 `getMutableAccount(originatorAddress, frame)` both delegate to the
-WorldUpdater. Line 120 `getOrCreateAccount(beneficiaryAddress, frame)` returns a
-MutableAccount. Within a single frame, repeated calls for the same address return
-the same MutableAccount instance, so the decrement+increment hits the same
-underlying state. This is invariant by design of besu's `WorldUpdater` pattern.
+The besu `MutableAccount` invariant ensures repeated
+`getOrCreateAccount(addr, frame)` /
+`getMutableAccount(addr, frame)` calls within a single frame
+return the *same* `MutableAccount` instance for the same
+address. So the unconditional sweep hits the same underlying
+state.
 
-### nethermind
+`willBeDestroyed = !eip6780Semantics || frame.wasCreatedInTransaction(originatorAddress)`
+— at Cancun+, `eip6780Semantics = true`, so the predicate is
+purely whether the contract was created-in-tx (item #81's
+`UndoSet<Address> creates`).
 
-`nethermind/src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.ControlFlow.cs:196-282`:
+### erigon
 
-```csharp
-bool createInSameTx = vmState.AccessTracker.CreateList.Contains(executingAccount);
-bool selfdestructOnlyOnSameTx = spec.SelfdestructOnlyOnSameTransaction;
-if (!selfdestructOnlyOnSameTx || createInSameTx)
-    vmState.AccessTracker.ToBeDestroyed(executingAccount);
+erigon's `opSelfdestruct6780` at
+`execution/vm/instructions.go:1329-1373`:
 
-UInt256 result = state.GetBalance(executingAccount);
-// ...
-if (!inheritorAccountExists)
-    state.CreateAccount(inheritor, result);
-else if (!inheritor.Equals(executingAccount))
-    state.AddToBalance(inheritor, result, spec);
-
-// Special handling when SELFDESTRUCT is limited to the same transaction.
-if (selfdestructOnlyOnSameTx && !createInSameTx && inheritor.Equals(executingAccount))
-    goto Stop;
-
-vm.AddSelfDestructLog<TEip8037, TEip7708>(executingAccount, inheritor, result);
-state.SubtractFromBalance(executingAccount, result, spec);
+```go
+func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+    if evm.readOnly {
+        return pc, nil, ErrWriteProtection
+    }
+    beneficiaryAddr := scope.peekAddress()
+    scope.Stack.pop()
+    self := scope.Contract.Address()
+    ibs := evm.IntraBlockState()
+    balance, err := ibs.GetBalance(self)
+    if err != nil {
+        return pc, nil, err
+    }
+    newContract, err := ibs.IsNewContract(self)
+    if err != nil {
+        return pc, nil, err
+    }
+    if newContract { // Contract is new and will actually be deleted.
+        ibs.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct)
+        if self != beneficiaryAddr {
+            ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct)
+        }
+        _, err = ibs.Selfdestruct(self)
+        if err != nil {
+            return pc, nil, err
+        }
+    } else if self != beneficiaryAddr { // Contract already exists, only do transfer if beneficiary is not self.
+        ibs.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct)
+        ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct)
+    }
+    if evm.ChainRules().IsAmsterdam && !balance.IsZero() { // EIP-7708
+        if self != beneficiaryAddr {
+            ibs.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
+        } else if newContract {
+            ibs.AddLog(misc.EthBurnLog(self.Value(), balance))
+        }
+    }
+    // ... tracer hooks ...
+    return pc, nil, errStopToken
+}
 ```
 
-Nethermind explicitly distinguishes both axes:
-1. `if (!selfdestructOnlyOnSameTx || createInSameTx) ToBeDestroyed` — destroy only if
-   pre-Cancun OR same-tx.
-2. `if !inheritor.Equals(executingAccount) AddToBalance` — skip-self for AddToBalance.
-3. `if (selfdestructOnlyOnSameTx && !createInSameTx && inheritor == executing) goto
-   Stop` — early-out specifically for "non-same-tx + self".
+Structurally equivalent to geth, with two differences:
 
-For **same-tx + self** (`selfdestructOnlyOnSameTx=true, createInSameTx=true,
-inheritor=executing`):
-- ToBeDestroyed (createInSameTx=true).
-- `inheritor.Equals(executing)` → skip AddToBalance.
-- Early-out check: `true && false && true` → false (because `!createInSameTx` is
-  false). Don't goto Stop.
-- AddSelfDestructLog.
-- SubtractFromBalance(executing, balance) → 0. **BURN.** ✓
+1. Sub/Add ordering swapped in the `newContract` branch (Sub
+   first, then conditional Add). The other branch is identical.
+2. erigon's `IsNewContract` returns false for delegated
+   accounts (item #81) — adds an explicit EIP-7702
+   delegation guard that the other clients achieve
+   structurally.
 
-For **non-same-tx + self** (Cancun, `createInSameTx=false, inheritor=executing`):
-- ToBeDestroyed skipped (selfdestructOnlyOnSameTx && !createInSameTx).
-- AddToBalance skipped (inheritor == executing).
-- Early-out check: `true && true && true` → **goto Stop**. SubtractFromBalance NOT
-  called.
-- **State unchanged.** ✓
+Same-tx + self → `SubBalance(self)` → 0; skip `AddBalance`
+(self == beneficiary); `Selfdestruct(self)` → mark. ✓
 
-Nethermind is the only client with an *explicit* early-out for the non-same-tx + self
-case. The other five reach no-op via cascading conditional skips.
+Non-same-tx + self → first if false; `else if self !=
+beneficiaryAddr` false → no-op. ✓
 
-### ethrex (LEVM)
+### revm
 
-`ethrex/crates/vm/levm/src/opcode_handlers/system.rs:597-624` (Cancun branch):
+revm's `selfdestruct` at
+`crates/context/src/journal/inner.rs:628-717`:
 
 ```rust
-if vm.env.config.fork >= Fork::Cancun {
-    vm.transfer(to, beneficiary, balance)?;
+pub fn selfdestruct<DB: Database>(
+    &mut self,
+    db: &mut DB,
+    address: Address,
+    target: Address,
+    skip_cold_load: bool,
+) -> Result<StateLoad<SelfDestructResult>, JournalLoadError<DB::Error>> {
+    let spec = self.cfg.spec;
+    let account_load = self.load_account_optional(db, target, false, skip_cold_load)?;
+    let is_cold = account_load.is_cold;
+    let is_empty = account_load.state_clear_aware_is_empty(spec);
 
-    if vm.substate.is_account_created(&to) {
-        vm.get_account_mut(to)?.info.balance = U256::zero();
-        // ...
-        vm.substate.add_selfdestruct(to);
+    if address != target {
+        // Both accounts are loaded before this point, `address` as we execute its contract.
+        // and `target` at the beginning of the function.
+        let acc_balance = self.state.get(&address).unwrap().info.balance;
+
+        let target_account = self.state.get_mut(&target).unwrap();
+        Self::touch_account(&mut self.journal, target, target_account);
+        target_account.info.balance += acc_balance;
     }
 
-    if vm.env.config.fork >= Fork::Amsterdam && !balance.is_zero() {
-        if to != beneficiary {
-            let log = create_eth_transfer_log(to, beneficiary, balance);
-            vm.substate.add_log(log);
-        } else if vm.substate.is_account_created(&to) {
-            let log = create_burn_log(to, balance);
-            vm.substate.add_log(log);
+    let acc = self.state.get_mut(&address).unwrap();
+    let balance = acc.info.balance;
+
+    let destroyed_status = if !acc.is_selfdestructed() {
+        SelfdestructionRevertStatus::GloballySelfdestroyed
+    } else if !acc.is_selfdestructed_locally() {
+        SelfdestructionRevertStatus::LocallySelfdestroyed
+    } else {
+        SelfdestructionRevertStatus::RepeatedSelfdestruction
+    };
+
+    let is_cancun_enabled = spec.is_enabled_in(CANCUN);
+
+    // EIP-6780 (Cancun hard-fork): selfdestruct only if contract is created in the same tx
+    let journal_entry = if acc.is_created_locally() || !is_cancun_enabled {
+        if destroyed_status == SelfdestructionRevertStatus::GloballySelfdestroyed
+            && !self.cfg.eip7708_delayed_burn_disabled
+        {
+            self.selfdestructed_addresses.push(address);
         }
+
+        acc.mark_selfdestructed_locally();
+        acc.info.balance = U256::ZERO;
+
+        // EIP-7708: emit appropriate log for selfdestruct
+        if target != address {
+            self.eip7708_transfer_log(address, target, balance);
+        } else {
+            self.eip7708_burn_log(address, balance);
+        }
+        Some(ENTRY::account_destroyed(address, target, destroyed_status, balance))
+    } else if address != target {
+        acc.info.balance = U256::ZERO;
+        self.eip7708_transfer_log(address, target, balance);
+        Some(ENTRY::balance_transfer(address, target, balance))
+    } else {
+        // State is not changed:
+        // * if we are after Cancun upgrade and
+        // * Selfdestruct account that is created in the same transaction and
+        // * Specify the target is same as selfdestructed account. The balance stays unchanged.
+        None
+    };
+    // ...
+}
+```
+
+The `if address != target` guard at line 640 skips the
+beneficiary balance increment when self-targeting. The
+post-decision is a three-arm conditional:
+
+- **Same-tx + self** (`is_created_locally() = true,
+  address == target`):
+  - Top guard at line 640 false → skip transfer.
+  - First arm at line 664 fires (`is_created_locally() = true`).
+  - `mark_selfdestructed_locally()`.
+  - `acc.info.balance = U256::ZERO` → BURN.
+  - `eip7708_burn_log(address, balance)` (since
+    `target == address`).
+  - Push `account_destroyed` journal entry.
+- **Non-same-tx + self** (`!is_created_locally()` at Cancun+,
+  `address == target`):
+  - Top guard false → skip.
+  - First arm false (`is_cancun_enabled = true` AND
+    `is_created_locally = false`).
+  - Second arm: `address != target` false → skip.
+  - Else arm: `journal_entry = None`. **State unchanged.**
+
+reth wires this revm via the standard reuse pattern; no
+overrides.
+
+Revert: `account_destroyed` journal entry stores `balance` and
+is rolled back via the standard `JournalEntry` undo logic
+(restores `balance` and unmarks `selfdestructed`). ✓ H4.
+
+### ethrex
+
+ethrex's `OpSelfDestructHandler` at
+`crates/vm/levm/src/opcode_handlers/system.rs:517-635`:
+
+```rust
+pub struct OpSelfDestructHandler;
+impl OpcodeHandler for OpSelfDestructHandler {
+    #[inline(always)]
+    fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        if vm.current_call_frame.is_static {
+            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+        }
+
+        let beneficiary = word_to_address(vm.current_call_frame.stack.pop1()?);
+        let to = vm.current_call_frame.to;
+
+        // ... gas charging (Amsterdam two-phase or pre-Amsterdam single-phase) ...
+
+        // [EIP-6780] - SELFDESTRUCT only in same transaction from CANCUN
+        if vm.env.config.fork >= Fork::Cancun {
+            vm.transfer(to, beneficiary, balance)?;
+
+            // Selfdestruct is executed in the same transaction as the contract was created
+            if vm.substate.is_account_created(&to) {
+                // If target is the same as the contract calling, Ether will be burnt.
+                vm.get_account_mut(to)?.info.balance = U256::zero();
+
+                // Record balance change to zero for destroyed account in BAL
+                if let Some(recorder) = vm.db.bal_recorder.as_mut() {
+                    recorder.record_balance_change(to, U256::zero());
+                }
+
+                vm.substate.add_selfdestruct(to);
+            }
+
+            // EIP-7708: Emit appropriate log for ETH movement
+            if vm.env.config.fork >= Fork::Amsterdam && !balance.is_zero() {
+                if to != beneficiary {
+                    let log = create_eth_transfer_log(to, beneficiary, balance);
+                    vm.substate.add_log(log);
+                } else if vm.substate.is_account_created(&to) {
+                    // Selfdestruct-to-self: only emit log when created in same tx (burns ETH)
+                    // Pre-existing contracts selfdestructing to self emit NO log
+                    let log = create_burn_log(to, balance);
+                    vm.substate.add_log(log);
+                }
+            }
+        } else {
+            vm.increase_account_balance(beneficiary, balance)?;
+            vm.get_account_mut(to)?.info.balance = U256::zero();
+            // ... BAL recording ...
+            vm.substate.add_selfdestruct(to);
+        }
+        // ...
     }
 }
 ```
 
-`vm.transfer` is at `db/gen_db.rs:600-612`:
+`vm.transfer` is unconditional but short-circuits on
+`balance == 0`:
+
 ```rust
 pub fn transfer(&mut self, from, to, value) -> Result<(), InternalError> {
     if value != U256::zero() {
@@ -339,202 +483,374 @@ pub fn transfer(&mut self, from, to, value) -> Result<(), InternalError> {
 }
 ```
 
-For **same-tx + self** (Cancun, `to==beneficiary, is_account_created(to)=true,
-balance > 0`):
-- `transfer(to, to, balance)` → `decrease(to, balance)` → balance=0, then
-  `increase(to, balance)` → balance=balance. Net: unchanged.
+For **same-tx + self** at Cancun (`to == beneficiary,
+is_account_created(to) = true, balance > 0`):
+- `transfer(to, to, balance)` → `decrement(to, balance)` →
+  balance = 0; `increment(to, balance)` → balance = balance.
+  Net: unchanged.
 - `is_account_created(to) == true` → `balance = 0`. **BURN.**
 - `add_selfdestruct(to)`.
-- (Amsterdam) `to == beneficiary && is_account_created(to)` → emit `create_burn_log`.
+- (Amsterdam) `to == beneficiary && is_account_created(to)` →
+  emit `create_burn_log`.
 
-For **non-same-tx + self** (Cancun, `to==beneficiary, !is_account_created(to)`):
-- `transfer(to, to, balance)` → decrement-then-increment, net unchanged.
-- `is_account_created(to) == false` → skip zero and add_selfdestruct.
-- (Amsterdam) `to == beneficiary && !is_account_created(to)` → **no log**.
+For **non-same-tx + self** at Cancun (`to == beneficiary,
+!is_account_created(to)`):
+- `transfer(to, to, balance)` → net unchanged.
+- `is_account_created(to) == false` → skip zero and
+  `add_selfdestruct`.
+- (Amsterdam) `to == beneficiary && !is_account_created(to)` →
+  **no log**.
 
-**State unchanged** for non-same-tx + self. ✓
+For **same-tx + self + balance == 0** (H8):
+- `transfer(_, _, 0)` early-returns (no balance touch).
+- Then `balance = 0` (no-op).
+- `add_selfdestruct(to)` still fires. ✓
 
-Note the journal trail for same-tx + self: balance changes (B → 0 → B → 0). On
-revert, all four are undone in reverse, restoring balance to B.
+Journal: ethrex's parent-chain `Substate` (item #81) handles
+both `selfdestruct_set` and the underlying balance journal.
+Revert discards the substate; balance changes are reverted
+via the underlying state journal.
 
-For **same-tx + self + balance == 0**: `transfer(_, _, 0)` early-returns. Then
-`balance = 0` (no-op). `add_selfdestruct(to)` still fires. So zero-balance same-tx
-selfdestruct still marks for deletion. ✓ H8.
+### nethermind
+
+nethermind's `InstructionSelfDestruct` at
+`Nethermind.Evm/Instructions/EvmInstructions.ControlFlow.cs:198-284`:
+
+```csharp
+private static EvmExceptionType InstructionSelfDestruct<TGasPolicy, TEip8037, TEip7708>(
+    VirtualMachine<TGasPolicy> vm, ref EvmStack stack, ref TGasPolicy gas, ref int programCounter)
+{
+    Metrics.IncrementSelfDestructs();
+
+    VmState<TGasPolicy> vmState = vm.VmState;
+    IReleaseSpec spec = vm.Spec;
+    IWorldState state = vm.WorldState;
+
+    // SELFDESTRUCT is forbidden during static calls.
+    if (vmState.IsStatic)
+        goto StaticCallViolation;
+
+    // ... gas checks ...
+
+    Address inheritor = stack.PopAddress();
+    if (inheritor is null) goto StackUnderflow;
+
+    if (!TGasPolicy.ConsumeAccountAccessGas(ref gas, spec, in vmState.AccessTracker, vm.TxTracer.IsTracingAccess, inheritor, false))
+        goto OutOfGas;
+
+    Address executingAccount = vmState.Env.ExecutingAccount;
+    bool createInSameTx = vmState.AccessTracker.CreateList.Contains(executingAccount);
+    bool selfdestructOnlyOnSameTx = spec.SelfdestructOnlyOnSameTransaction;
+    // Mark the executing account for destruction if allowed.
+    if (!selfdestructOnlyOnSameTx || createInSameTx)
+        vmState.AccessTracker.ToBeDestroyed(executingAccount);
+
+    UInt256 result = state.GetBalance(executingAccount);
+    // ... tracer + new-account gas check ...
+
+    // Create or update the inheritor account with the transferred balance.
+    if (!inheritorAccountExists)
+    {
+        state.CreateAccount(inheritor, result);
+    }
+    else if (!inheritor.Equals(executingAccount))
+    {
+        state.AddToBalance(inheritor, result, spec);
+    }
+
+    // Special handling when SELFDESTRUCT is limited to the same transaction.
+    // No ETH moves and no log is emitted for this no-op case.
+    if (selfdestructOnlyOnSameTx && !createInSameTx && inheritor.Equals(executingAccount))
+        goto Stop;
+
+    vm.AddSelfDestructLog<TEip8037, TEip7708>(executingAccount, inheritor, result);
+
+    // Subtract the balance from the executing account.
+    state.SubtractFromBalance(executingAccount, result, spec);
+
+    // ...
+Stop:
+    return EvmExceptionType.Stop;
+    // ...
+}
+```
+
+Three explicit conditional axes:
+
+1. `if (!selfdestructOnlyOnSameTx || createInSameTx) ToBeDestroyed`
+   at line 234: destroy only if pre-Cancun OR same-tx.
+2. `if !inheritor.Equals(executingAccount) AddToBalance`
+   at line 260: skip-self for `AddToBalance`.
+3. **Explicit early-out** at line 267:
+   `if (selfdestructOnlyOnSameTx && !createInSameTx && inheritor.Equals(executingAccount)) goto Stop`
+   — specifically for "non-same-tx + self".
+
+For **same-tx + self** (`selfdestructOnlyOnSameTx = true,
+createInSameTx = true, inheritor = executing`):
+- `ToBeDestroyed` (createInSameTx = true).
+- `inheritor.Equals(executing)` → skip `AddToBalance`.
+- Early-out check: `true && false && true` → false (because
+  `!createInSameTx` is false). Don't goto Stop.
+- `AddSelfDestructLog`.
+- `SubtractFromBalance(executing, balance)` → 0. **BURN.** ✓
+
+For **non-same-tx + self** at Cancun (`createInSameTx = false,
+inheritor = executing`):
+- `ToBeDestroyed` skipped.
+- `AddToBalance` skipped (inheritor == executing).
+- Early-out check: `true && true && true` → **goto Stop**.
+  `SubtractFromBalance` NOT called.
+- **State unchanged.** ✓
+
+nethermind is the only client with an *explicit* early-out for
+the non-same-tx + self case. The other five reach no-op via
+cascading conditional skips.
+
+Recall (item #81) that nethermind's `CreateList` is a plain
+`HashSet`, NOT a `JournalSet`. `createInSameTx` is the
+membership predicate. The non-journaled design is currently
+safe by the EIP-684 / EIP-7610 collision-check invariant.
 
 ## Cross-reference table
 
-| Hypothesis | revm | geth | erigon | besu | nethermind | ethrex |
-|---|---|---|---|---|---|---|
-| H1 created-in-tx flag | `is_created_locally` | `IsNewContract` | `IsNewContract` | `wasCreatedInTransaction` | `CreateList.Contains` | `is_account_created` |
-| H2 same-tx + self → burn | ✓ (line 674) | ✓ (Sub, no Add) | ✓ (Sub, no Add) | ✓ (setBalance ZERO) | ✓ (Subtract) | ✓ (balance=0) |
-| H3 non-same-tx + self → no-op | ✓ (else arm None) | ✓ (both ifs skip) | ✓ (both ifs skip) | ✓ (no zero, dec=inc) | ✓ (goto Stop) | ✓ (no zero, transfer net 0) |
-| H4 revert restores | ✓ (account_destroyed) | ✓ (statedb journal) | ✓ (IBS journal) | ✓ (frame snapshot) | ✓ (worldstate snapshot) | ✓ (substate journal) |
-| H5 gas | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| H6 refund (post-3529 = 0) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| H7 EIP-7708 logs | ✓ self-log | ✓ | ✓ EthBurnLog | ✓ TransferLogEmitter | ✓ AddSelfDestructLog | ✓ create_burn_log |
-| H8 zero balance + same-tx + self | ✓ (still destroy) | ✓ | ✓ | ✓ | ✓ | ✓ |
+Hypotheses on rows; clients on columns. Cell shows the verified-equivalent finding.
 
-## Fuzzing vectors
+| Hypothesis                                                | geth                                  | besu                                                              | erigon                                | revm/reth                                                         | ethrex                                                       | nethermind                                                          |
+|-----------------------------------------------------------|---------------------------------------|--------------------------------------------------------------------|---------------------------------------|-------------------------------------------------------------------|---------------------------------------------------------------|---------------------------------------------------------------------|
+| H1: created-in-tx flag                                    | `IsNewContract` (item #81)            | `frame.wasCreatedInTransaction` (item #81 `UndoSet`)              | `IsNewContract` (newlyCreated + 7702 guard) | `acc.is_created_locally()` (item #81 `JournalEntry::AccountCreated`) | `vm.substate.is_account_created` (item #81 parent-chain)     | `CreateList.Contains` (item #81 plain HashSet, invariant-safe)      |
+| H2: same-tx + self → burn                                 | `SubBalance` w/o Add (line 924)       | `setBalance(Wei.ZERO)` after sweep (line 143)                      | `SubBalance` then conditional Add (line 1346) | first arm: `acc.info.balance = U256::ZERO` (line 674)             | `vm.get_account_mut(to)?.info.balance = U256::zero()` (603)   | `SubtractFromBalance(executing)` (line 273)                          |
+| H3: non-same-tx + self → no-op                            | both ifs skip                         | sweep cancels (decrement + increment), no `setBalance(ZERO)` arm  | both ifs skip                         | else arm `journal_entry = None` (line 696)                        | `transfer` net unchanged + skip `balance = 0`                 | `goto Stop` early-out (line 267)                                    |
+| H4: revert restores balance + un-marks                    | `statedb.journal` replay              | `frame.rollback()` + `WorldUpdater` revert                         | `IBS.journal` replay                  | `account_destroyed` journal entry undo                            | parent-chain `revert_backup` discards substate                | `WorldState.Restore` + `_changes` unwind                             |
+| H5: gas (cold-self always warm)                           | self warmed by execution context      | same                                                              | same                                  | same                                                              | same                                                          | same                                                                  |
+| H6: refund (post-3529 = 0)                                | n/a (post-London path)                | `frame.addRefund` runs but post-3529 calculator returns 0          | n/a                                   | n/a                                                               | n/a                                                           | n/a                                                                  |
+| H7: EIP-7708 burn-vs-transfer log                         | `IsAmsterdam && !balance.IsZero` + dispatch | `transferLogEmitter.emitSelfDestructLog` gated on `!self || willBeDestroyed` | same as geth                          | `eip7708_burn_log` for self, `eip7708_transfer_log` for non-self  | `create_burn_log` / `create_eth_transfer_log` (line 615-622)  | `vm.AddSelfDestructLog<TEip8037, TEip7708>` (line 270)                |
+| H8: zero-balance same-tx + self → still destroy           | `SelfDestruct(this)` runs regardless of balance | `setBalance(Wei.ZERO)` + `addSelfDestruct` runs regardless | same                                  | `mark_selfdestructed_locally` runs                                | `add_selfdestruct(to)` runs regardless                        | `ToBeDestroyed(executingAccount)` runs regardless                    |
+| H9: static-context check                                  | `if evm.readOnly { ErrWriteProtection }` (line 909) | covered by frame's `isStatic` upstream                       | `if evm.readOnly { ErrWriteProtection }` (line 1330) | covered by interpreter check                                | `is_static` early-return → `OpcodeNotAllowedInStaticContext`  | `if (vmState.IsStatic) goto StaticCallViolation` (line 211)         |
+| H10: Osaka delta                                          | none                                  | none                                                              | none                                  | none                                                              | none                                                          | none                                                                  |
 
-### T1 — Mainline same-tx + self burn
+## Empirical tests
 
-- **T1.1 (canonical same-tx + self + non-zero balance).**
-  Pre-state: empty state.
-  Tx: a contract C deploys via CREATE/CREATE2, the constructor takes a `value` and
-  immediately calls `SELFDESTRUCT(address(this))`.
-  Expected per client: account at C's address is deleted at end of tx; balance
-  removed from world state (burned, not transferred). Receipt contains an EIP-7708
-  burn log (Amsterdam clients) or no log (pre-Amsterdam).
-  Check: post-tx state at address C is "empty/deleted"; balance not added to any
-  other address; total ETH supply decreased by `value`.
+### Test T1.1: canonical same-tx + self + non-zero balance
 
-- **T1.2 (canonical non-same-tx + self).**
-  Pre-state: contract C deployed in a previous block with nonzero balance.
-  Tx: a function on C calls `SELFDESTRUCT(address(this))`.
-  Expected: account C still exists with original balance; no deletion. No log
-  emission (per ethrex line 619-623 and equivalent paths).
+Tx: contract C is deployed via CREATE/CREATE2 with constructor
+input `value = V > 0`. The constructor immediately executes
+`SELFDESTRUCT(address(this))`.
 
-- **T1.3 (zero-balance same-tx + self).**
-  Constructor of newly-created contract C with zero `value` calls `SELFDESTRUCT(self)`.
-  Expected: account marked for deletion at end of tx; balance is 0 (always was).
-  No log (zero-value, all clients gate emission on `!balance.is_zero()`).
+Expected (all six clients):
+- C is marked for deletion at end of tx.
+- C's balance V is burned (not transferred to any other
+  address).
+- Total ETH supply decreases by V.
+- (Amsterdam+) Receipt contains an `EthBurnLog(C, V)` event.
+- (Pre-Amsterdam) No log emitted.
 
-- **T1.4 (same-tx + self in revert).**
-  CREATE-deploy contract C with value V, constructor calls SELFDESTRUCT(self), then
-  `REVERT`. Wait — REVERT during constructor *prevents* deployment, so this tests:
-  Tx: contract A creates contract C (CREATE2), C selfdestructs to self (success),
-  then A reverts via REVERT.
-  Expected: C's deletion is reverted. C's balance is restored to V. No state change
-  visible at end of tx.
+Post-tx state at C is "empty/deleted".
 
-### T2 — Adversarial probes (priority)
+### Test T1.2: canonical non-same-tx + self
 
-- **T2.1 (priority — CREATE → SELFDESTRUCT(self) → CREATE same address).**
-  Within one tx: deploy at salt S, contract A. A does SELFDESTRUCT(self). Then
-  outer code attempts to deploy at salt S again with different bytecode.
-  Expected: per item #81 (S2.1), the same-tx-created flag for the address must be
-  re-established for the second CREATE. The second contract's same-tx-created flag
-  must be true. SELFDESTRUCT(self) on the second instance (still in this tx) must
-  burn the second contract's balance and delete it.
-  Probe verifies the journal-replay correctness of the same-tx-created flag across
-  the SELFDESTRUCT/CREATE cycle.
+Pre-state: contract C deployed in a previous block, holding
+balance B > 0.
 
-- **T2.2 (priority — SELFDESTRUCT(self) inside DELEGATECALL).**
-  Pre-state: contract A is same-tx-created. Contract B is non-same-tx (deployed
-  earlier).
-  Tx: A calls B via DELEGATECALL. Inside B's code (executing in A's context), B's
-  bytecode performs `SELFDESTRUCT(address(this))`. The "self" here resolves to A
-  (the executing account context under DELEGATECALL).
-  Expected: A is destroyed (same-tx-created), balance burned.
-  Probe verifies `executingAccount` resolution in nethermind line 228, `address(this)`
-  in geth/erigon, `target_address()` in revm — all must point to A, not B.
+Tx: a function on C calls `SELFDESTRUCT(address(this))`.
 
-- **T2.3 (priority — SELFDESTRUCT(self) inside EIP-7702-delegated account's code).**
-  Pre-state: EOA E has a 7702 delegation designator pointing to contract T (T's code
-  is the "real" code).
-  Tx (signed by E): an internal call into E's code (via T) executes
-  `SELFDESTRUCT(address(this))`. The executing account is E.
-  Expected: per item #83 (S8.8) and the EIP-7702 spec, `address(this)` is E (the
-  delegator). E is an EOA (not same-tx-created). So this is **non-same-tx + self** →
-  NO-OP. E's balance is preserved, E's delegation designator remains.
-  Probe verifies that 7702-delegation does NOT cause SELFDESTRUCT to incorrectly
-  identify E as same-tx-created (no client should set the createInSameTx flag for
-  E during the auth-tuple application — that flag is for explicit CREATE / CREATE2
-  deployments only).
+Expected (all six clients):
+- C still exists with balance B (no change).
+- C is NOT marked for deletion.
+- No log emission.
 
-- **T2.4 (constructor + SELFDESTRUCT(self) + revert in inner frame).**
-  Constructor of contract C: CALL into a child contract D, which does
-  `SELFDESTRUCT(address_of_C)` and then REVERTs. The SELFDESTRUCT and REVERT happen
-  in D's frame.
-  Expected: REVERT in D's frame undoes the SELFDESTRUCT registration. C is NOT
-  destroyed, C's balance unchanged.
-  Probe verifies the journal entry for `account_destroyed` is reverted on parent
-  frame revert (revm line 684, geth StateDB journal, etc.).
+This is the canonical "no-op" case introduced by EIP-6780.
 
-### T3 — Gas / refund / log probes
+### Test T1.3: zero-balance same-tx + self (H8)
 
-- **T3.1 (gas at Cancun: cold beneficiary == self).**
-  SELFDESTRUCT(self) on a contract at the start of execution. Beneficiary cold-access
-  cost: should be 0 because `self` is always warm (executing it implies it was
-  accessed). Verify all clients waive the cold cost for self-target.
-  Probe: gas usage on `SELFDESTRUCT(self)` must equal `selfdestructOperationStaticGasCost`
-  (no cold-access topup).
+Tx: constructor of newly-created C with `value = 0` calls
+`SELFDESTRUCT(self)`.
 
-- **T3.2 (refund at Cancun = 0).**
-  SELFDESTRUCT(self) on a same-tx-created contract: refund should be 0
-  (post-EIP-3529). Verify across all six clients.
+Expected: C marked for deletion at end of tx; balance is 0
+(always was). No log emission (zero-value, gated on
+`!balance.is_zero()` in all six).
 
-- **T3.3 (EIP-7708 burn log emission).**
-  Amsterdam-active clients: same-tx + self with balance B > 0 emits a
-  `create_burn_log(to, B)`. Non-same-tx + self emits NO log. Probe verifies the
-  client-specific log builders (revm `eip7708_selfdestruct_to_self_log`, erigon
-  `EthBurnLog`, ethrex `create_burn_log`, besu `transferLogEmitter.emitSelfDestructLog`,
-  nethermind `AddSelfDestructLog`) all produce identical bytes for the burn case
-  and skip emission for the no-op case.
+### Test T1.4: revert restores balance after same-tx + self
 
-## Negative controls
+Tx: contract A creates contract C (CREATE2), C selfdestructs
+to self with balance V (success), then A reverts via REVERT.
 
-- **N1 (SELFDESTRUCT(other_account) — non-self target).** Standard transfer-and-
-  destroy semantics, not the focus of this audit. Verifies that the
-  `beneficiary == self` branch isn't accidentally taken for non-self targets.
+Expected: REVERT in A's frame undoes C's deletion AND restores
+C's balance to V. Post-tx: state unchanged (no C exists,
+balance V never moved).
 
-- **N2 (Pre-Cancun SELFDESTRUCT(self)).** Pre-EIP-6780 semantics: full destruction
-  always. SELFDESTRUCT(self) burns balance regardless of whether the contract was
-  created in this tx. Verifies the `selfdestructOnlyOnSameTx` / `is_cancun_enabled`
-  gating.
+This exercises the journal undo path: revm's
+`account_destroyed` entry, geth's `selfDestructChange.revert`,
+ethrex's `revert_backup` discarding the substate, etc.
 
-- **N3 (CREATE then SELFDESTRUCT(other) — same-tx).** Same-tx-created contract
-  selfdestructs to a *different* beneficiary. Balance transferred to beneficiary,
-  contract deleted. Standard EIP-6780 case, verifies the `address != target` arm.
+### Test T2.1 (priority): CREATE → SELFDESTRUCT(self) → CREATE same address
 
-- **N4 (STATICCALL → SELFDESTRUCT).** Must fail with `WriteProtection` /
-  `OpcodeNotAllowedInStaticContext` / `ILLEGAL_STATE_CHANGE` / `StaticCallViolation`.
-  Verifies the static-context check fires before any balance manipulation.
+Tx, all in one frame:
+1. Deploy at salt S, contract A. A immediately executes
+   `SELFDESTRUCT(address(this))`.
+2. Outer code attempts to deploy at salt S again with
+   different bytecode → contract A'.
+3. A' executes `SELFDESTRUCT(address(this))`.
 
-## Priority fuzz targets
+Expected (per item #81 cross-check): the `created_in_tx` flag
+must re-establish for each CREATE2. Both A and A' are
+same-tx-created → both burn balance + delete. Final state at
+salt-S address is "deleted".
 
-1. **T2.1 (CREATE → SELFDESTRUCT(self) → CREATE same address)** — interaction
-   between this audit (S2.2) and item #81 (S2.1, journal replay). The same-tx-created
-   flag must replay correctly across SELFDESTRUCT(self) → CREATE2 cycles.
+### Test T2.2 (priority): SELFDESTRUCT(self) inside DELEGATECALL
 
-2. **T2.2 (SELFDESTRUCT(self) inside DELEGATECALL)** — verifies `executingAccount` /
-   `address(this)` resolution. Five clients use distinct field/method names; any
-   resolution bug would surface here. Reachability A.
+Pre-state: A is same-tx-created. B is a deployed contract
+(non-same-tx) with code that does
+`SELFDESTRUCT(address(this))`.
 
-3. **T2.3 (SELFDESTRUCT(self) inside 7702-delegated EOA code)** — interaction with
-   item #82/#83. EOA is not same-tx-created; the result must be NO-OP. A bug
-   marking the delegator as "created" would cause its balance to be burned. Hard
-   consensus fork. Reachability A on Prague+ networks.
+Tx: A calls B via DELEGATECALL. Inside B's code (executing in
+A's context), `SELFDESTRUCT(address(this))` resolves to A
+(per item #83 — the executing account is A under
+DELEGATECALL).
 
-4. **T2.4 (constructor + child frame SELFDESTRUCT + revert)** — journal correctness.
-   `account_destroyed` entries must roll back cleanly.
+Expected: A is destroyed (same-tx-created), balance burned.
 
-5. **T1.4 (revert restores balance after same-tx + self)** — basic revertibility.
-   Inexpensive sanity check.
+This verifies that `address(this)` resolution is correct in
+all six clients' SELFDESTRUCT handlers — geth/erigon
+`scope.Contract.Address()`, besu `originatorAccount.getAddress()`,
+nethermind `vmState.Env.ExecutingAccount`, revm
+`interpreter.input.target_address()`, ethrex
+`vm.current_call_frame.to`. Item #83 audited identity
+preservation across all of these.
 
-## Shared-code risk surface
+### Test T2.3 (priority): SELFDESTRUCT(self) inside EIP-7702-delegated EOA code
 
-- Revm and reth share the same SELFDESTRUCT machinery (both use `revm-context`).
-- Geth and erigon share lineage but have independently-evolved opSelfdestruct6780
-  with the Sub/Add ordering swapped — observationally identical.
-- Besu, nethermind, ethrex are independent.
+Pre-state: EOA E has a 7702 delegation designator pointing to
+contract T (T's runtime code includes `SELFDESTRUCT(address(this))`).
 
-The five distinct conditional structures provide good cross-validation: a bug in
-any single client's structure would surface as a divergence against the other four.
-The most-divergent-by-design pattern is **besu's "always-decrement + always-increment
-+ conditional-zero"** — algebraically correct but with the largest journal trail.
+Tx (signed by E): an internal call into E executes T's code
+under E's context. `SELFDESTRUCT(address(this))` resolves to E
+(per item #83).
+
+E is an EOA (not same-tx-created — 7702 authorization does NOT
+register the authority in `created_in_tx`; auth is processed
+before transaction execution begins).
+
+Expected: **non-same-tx + self → NO-OP**. E's balance
+preserved, E's delegation designator remains, no deletion.
+
+erigon's `IsNewContract` has an explicit `ParseDelegation`
+guard returning false for delegated accounts (item #81); the
+other five clients arrive at the same outcome structurally
+(7702 auth-tuple processing doesn't go through
+`CreateContract` / `addCreate` / `mark_created_locally` /
+`add_account_created` / `WasCreated`).
+
+### Test T2.4: constructor + child frame SELFDESTRUCT + revert
+
+Constructor of contract C: CALL into a child contract D, which
+executes `SELFDESTRUCT(address_of_C)` and then REVERTs.
+
+Expected: REVERT in D's frame undoes the SELFDESTRUCT
+registration. C is NOT destroyed, C's balance unchanged.
+
+The journal entry for `account_destroyed` (revm),
+`selfDestructChange` (geth), `selfdestructChange` (erigon),
+`addSelfDestruct` (besu via `frame.rollback`),
+`add_selfdestruct` (ethrex via `revert_backup`), or
+`ToBeDestroyed` (nethermind via `JournalSet.Restore`) must be
+reverted on parent frame revert.
+
+### Test T3.3: EIP-7708 burn-log emission
+
+Amsterdam-active clients: same-tx + self with balance B > 0
+emits an `EthBurnLog` (revm `eip7708_burn_log`, geth
+`types.EthBurnLog`, erigon `misc.EthBurnLog`, ethrex
+`create_burn_log`, besu `transferLogEmitter.emitSelfDestructLog`,
+nethermind `AddSelfDestructLog`). Non-same-tx + self emits
+NO log. Non-self target with balance > 0 emits an
+`EthTransferLog`.
+
+All six must emit identical bytes for the burn case (matching
+the EIP-7708 log topic / data layout) and skip emission for
+the no-op case.
+
+### Test N1: SELFDESTRUCT(other_account) — non-self target
+
+Counter-control. Standard transfer-and-destroy semantics:
+balance → beneficiary; if same-tx, contract deleted.
+
+Expected (all six): balance correctly transferred; deletion
+gated on same-tx.
+
+### Test N4: STATICCALL → SELFDESTRUCT
+
+SELFDESTRUCT must fail with `WriteProtection` /
+`OpcodeNotAllowedInStaticContext` /
+`ILLEGAL_STATE_CHANGE` / `StaticCallViolation` in static
+context.
+
+Expected (all six): static check fires before any balance
+manipulation. geth `evm.readOnly` (line 909), erigon same
+(line 1330), nethermind `vmState.IsStatic` (line 211),
+ethrex `vm.current_call_frame.is_static` (line 521), besu
+upstream frame check, revm interpreter check.
 
 ## Conclusion
 
-No active divergence found. All six clients implement EIP-6780 correctly for both
-`SELFDESTRUCT(self)` cases. Five distinct conditional structures all produce the
-same observable state transitions and are robust under revert.
+No semantic divergence identified across `SELFDESTRUCT(self)`
+under EIP-6780 at the Prague/Osaka (Fusaka EL) target across
+all six audited clients. Five distinct conditional structures
+encode the spec — geth/erigon "skip-self-Add + conditional-Sub
++ conditional-delete", revm "skip-self-transfer +
+conditional-zero-and-journal", besu "always-decrement +
+always-increment + conditional-zero", nethermind "explicit
+early-out for non-same-tx + self", ethrex
+"transfer-then-conditional-zero" — all produce identical
+observable state for both regimes:
 
-The audit's value is in confirming the spec's edge-case behavior across five
-heterogeneous implementations — each chose a different pattern, none chose
-incorrectly, and no shared-code helper hides a common bug. Fuzzing the priority
-vectors (T2.1–T2.3) would close the loop against runtime divergences that source
-inspection cannot rule out (e.g., MutableAccount snapshot identity bugs in besu's
-WorldUpdater, or substate journaling ordering bugs in ethrex).
+- **Same-tx + self**: balance burned, account marked for
+  deletion, EIP-7708 `EthBurnLog` emitted (Amsterdam+) when
+  balance > 0.
+- **Non-same-tx + self**: no-op (balance preserved, no
+  deletion mark, no log).
 
-No code changes warranted.
+EIP-7708 (Amsterdam+) log emission is correctly gated on
+`balance != 0` and the appropriate same-tx-vs-non-same-tx
+predicate in all six clients. EIP-3529 refund post-London is 0
+across all six. Static-context check fires uniformly with
+`WriteProtection` / `OpcodeNotAllowedInStaticContext` /
+`StaticCallViolation` errors before any balance manipulation.
+
+Revert correctly restores both balance and selfdestruct status
+in all six. The journal-replay machinery audited in item #81
+(revm `JournalEntry::AccountCreated` / `account_destroyed`,
+geth `createContractChange` / `selfDestructChange`, erigon
+`createObjectChange` / `selfdestructChange`, besu
+`UndoSet<Address>` rollback, ethrex parent-chain
+`revert_backup`, nethermind plain HashSet — safe by
+EIP-684/EIP-7610 collision-check invariant) handles the
+SELFDESTRUCT(self) revert path correctly.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`, ethrex
+`v10.0.0-9`) confirms the source-only audit conclusion: status
+remains `source-code-reviewed`, impact `none`, and Osaka
+introduces no change.
+
+The audit's value is in confirming spec edge-case behaviour
+across five heterogeneous implementations — each chose a
+different conditional pattern, none chose incorrectly, and no
+shared-code helper hides a common bug. Priority fuzzing
+probes:
+
+- **`T2.1`** (CREATE → SELFDESTRUCT(self) → CREATE same address)
+  — interaction with item #81's same-tx-created flag journal
+  replay.
+- **`T2.2`** (SELFDESTRUCT(self) inside DELEGATECALL) —
+  verifies `address(this)` resolution per item #83.
+- **`T2.3`** (SELFDESTRUCT(self) inside 7702-delegated EOA
+  code) — verifies the delegator is NOT marked
+  same-tx-created. erigon's explicit `ParseDelegation` guard
+  closes this; the other five rely on the structural fact
+  that 7702 auth doesn't go through CREATE.
+- **`T2.4`** (constructor + child frame SELFDESTRUCT + revert)
+  — exercises journal undo of `account_destroyed` /
+  `selfdestructChange` entries.
+- **`T3.3`** (EIP-7708 burn-log emission) — verifies log bytes
+  identity across the six log builders.
