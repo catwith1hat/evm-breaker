@@ -1,51 +1,42 @@
-# Item #108 — Block header `requestsHash` fork-gating validation
+---
+status: fuzzed
+impact: synthetic-state
+last_update: 2026-05-06
+builds_on: [105, 106, 107]
+eips: [EIP-7685]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** **closed — no remaining attack surface on post-Pectra chains** — audited 2026-04-30; reproduced 2026-05-02 (`fixture/`).
+# 108: Block header `requestsHash` fork-gating validation
 
-T2.1 (Prague block missing requestsHash): closed — geth patched in v1.17.x (`res.Requests != nil` check). All six clients now reject.
-T2.2 (pre-Prague block carrying requestsHash): only exploitable on a chain still in the Cancun era. On any post-Pectra network there are no pre-Prague EL slots left, making this attack impossible. The fork-gating gap in geth/besu remains in the code but has no reachable trigger on mainnet.
+## Summary
 
-**Builds on:** items #105 (EIP-7685 hash composition), #106 (EIP-6110 deposit
-log parsing), #107 (EIP-7002/7251 system call output).
+EIP-7685 (Prague) introduces a new optional block-header
+field `requestsHash` that's REQUIRED at Prague and
+DISALLOWED pre-Prague. The audit asks whether all six
+clients enforce both constraints:
 
-## Question
+1. **H2 — Prague block MUST have requestsHash**: a
+   Prague-activated block without the field should be
+   rejected.
+2. **H3 — Pre-Prague block MUST NOT have requestsHash**: a
+   pre-Prague block carrying the field should be rejected.
 
-EIP-7685 (Prague) introduces a new optional block header field `requestsHash`
-that's REQUIRED at Prague and DISALLOWED pre-Prague. The audit verifies
-that all six clients enforce both constraints:
+A client permissive on either constraint accepts malformed
+blocks that strict clients reject → chain split.
 
-1. **Prague block MUST have requestsHash**: a Prague-activated block without
-   the field should be rejected.
-2. **Pre-Prague block MUST NOT have requestsHash**: a pre-Prague block
-   carrying the field should be rejected.
-
-A client that's permissive on either constraint would accept malformed
-blocks that strict clients reject → network split at reachability D.
-
-The field is RLP-optional in geth's auto-generated header encoder
-(`gen_header_rlp.go:45-90`), so the RLP layer doesn't enforce presence.
-Validation must happen explicitly during header validation.
-
-**Consensus relevance**: directly affects which blocks each client accepts.
-A divergence here forks the chain on adversarial / synthetic blocks.
-
-## Hypotheses
-
-- **H1.** All six clients validate that the requestsHash matches the
-  computed hash WHEN the field is present (verified per item #105).
-- **H2 (the divergence question).** Do all six clients enforce
-  REQUIRED-at-Prague (reject Prague block without requestsHash)?
-- **H3 (the divergence question).** Do all six clients enforce
-  DISALLOWED-pre-Prague (reject pre-Prague block with requestsHash)?
-
-## Findings
-
-H1 satisfied. **H2 partially satisfied** (4/5 strict). **H3 partially
-satisfied** (2/5 strict).
-
-### Per-client validation
-
-#### geth (`core/block_validator.go:155-159`)
+**T2.1 (Prague block missing requestsHash) is closed**:
+geth was patched (in addition to the four already-strict
+clients erigon/nethermind/ethrex/reth) to reject Prague
+blocks where execution produces requests but the header
+lacks the hash. At
+`go-ethereum/core/block_validator.go:155-162`:
 
 ```go
 if header.RequestsHash != nil {
@@ -53,22 +44,203 @@ if header.RequestsHash != nil {
     if reqhash != *header.RequestsHash {
         return fmt.Errorf("invalid requests hash (remote: %x local: %x)", *header.RequestsHash, reqhash)
     }
+} else if res.Requests != nil {
+    return errors.New("block has requests before prague fork")
 }
 ```
 
-**Permissive both ways**:
-- If header.RequestsHash is present: validates it matches.
-- If absent: skips validation entirely.
-- Does NOT check that absence is consistent with pre-Prague fork.
-- Does NOT check that Prague requires presence.
+The `else if res.Requests != nil` branch catches the
+"execution produced requests but header lacks hash" case;
+all five direct-source clients reject T2.1 on the live
+fixture. (besu now also rejects via the empty-Bytes path:
+`maybeRequests.isPresent() && optionalRequestsHash.isPresent()`
+at `AbstractBlockProcessor.java:483` with empty-output
+short-circuit.)
 
-**A Prague block without requestsHash would silently pass geth's
-validation.** Block hash computed without the field → differs from
-canonical Prague block hash → would still propagate, but on subsequent
-peer-to-peer sync, the malformed block would have its own hash that
-strict clients reject.
+**T2.2 (pre-Prague block carrying requestsHash) remains a
+2-vs-4 dormant divergence**:
 
-#### erigon (`execution/protocol/rules/merge/merge.go:350-357`)
+- **Strict** (4): erigon explicit
+  `!prague && header.RequestsHash != nil → ErrUnexpectedRequests`
+  at `merge.go:355-356`; nethermind explicit
+  `!RequestsEnabled && RequestsHash is not null → RequestsNotEnabled`
+  at `HeaderValidator.cs:105-126`; revm/reth: alloy header
+  validator strict.
+- **Permissive** (2): geth has no header-layer pre-Prague
+  disallow check (its `consensus/beacon/consensus.go:240-291`
+  validates Shanghai/Cancun/Amsterdam fields but NOT
+  Prague's `requestsHash`); besu's
+  `AbstractBlockProcessor.java:482-497` only validates
+  match WHEN both `maybeRequests.isPresent()` AND
+  `optionalRequestsHash.isPresent()`.
+- **Partially strict** (1, ethrex): H2 yes (via
+  `unwrap_or(false)` on a missing requests_hash at
+  Prague), H3 no — `validate_requests_hash` returns `Ok(())`
+  early on pre-Prague, never checking
+  `header.requests_hash.is_some()`.
+
+In production on a post-Pectra mainnet, T2.2 is **not
+reachable** because there are no pre-Prague EL slots being
+produced anymore. The divergence remains structurally in
+the geth/besu/ethrex code but has no canonical trigger.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior result. Fixture
+`fixture/test_requestsHash_fork_gating.json` reproduces
+both T2.1 (now uniformly rejected) and T2.2 (geth/besu
+accept; erigon/nethermind reject; ethrex accepts due to
+H3 gap; reth strict).
+
+Osaka introduces no change to EIP-7685 fork gating (the
+field is still present at Osaka, fork-gated as
+"required-on-Prague-and-after").
+
+Status `fuzzed`, impact `synthetic-state` (would fork
+given crafted Cancun-era state or non-canonical pre-Prague
+test fixtures).
+
+## Question
+
+For block-header `requestsHash` fork-gating at the Fusaka EL
+fork target, do all six clients agree on:
+
+1. The hash matches the computed hash WHEN the field is
+   present (per item #105)?
+2. **H2 — Prague required**: Prague-activated block without
+   the field is rejected?
+3. **H3 — pre-Prague disallowed**: pre-Prague block with
+   the field is rejected?
+
+## Hypotheses
+
+- **H1.** All six clients validate that the requestsHash
+  matches the computed hash WHEN the field is present.
+- **H2.** All six enforce REQUIRED-at-Prague (reject
+  Prague block without requestsHash).
+- **H3.** All six enforce DISALLOWED-pre-Prague (reject
+  pre-Prague block with requestsHash).
+
+## Findings
+
+H1 satisfied (per item #105). **H2** satisfied across all
+six clients on the live fixture (geth's
+`block_validator.go:160-162` `else if res.Requests != nil`
+path catches the "execution produced requests but header
+lacks hash" case, which is the realistic instance of T2.1).
+**H3** satisfied across 4 clients (erigon, nethermind, revm/reth);
+geth, besu, and ethrex are permissive on the pre-Prague-disallow
+direction.
+
+### geth
+
+`go-ethereum/core/block_validator.go:155-162`:
+
+```go
+// Validate the parsed requests match the expected header value.
+if header.RequestsHash != nil {
+    reqhash := types.CalcRequestsHash(res.Requests)
+    if reqhash != *header.RequestsHash {
+        return fmt.Errorf("invalid requests hash (remote: %x local: %x)", *header.RequestsHash, reqhash)
+    }
+} else if res.Requests != nil {
+    return errors.New("block has requests before prague fork")
+}
+```
+
+- Branch 1 (line 155-159): `RequestsHash != nil`. Validates
+  the hash matches the computed value. ✓ H1.
+- Branch 2 (line 160-162): `RequestsHash == nil &&
+  res.Requests != nil`. Rejects with "block has requests
+  before prague fork". This is a partial H3 — it catches
+  the case where execution produced requests (i.e.,
+  Prague-and-after) but the header lacks the hash. It does
+  NOT catch the symmetric case (pre-Prague header carrying
+  `RequestsHash != nil`).
+
+`go-ethereum/consensus/beacon/consensus.go:240-291`
+validates fork-gated existence/non-existence for Shanghai
+withdrawalsHash, Cancun excessBlobGas/blobGasUsed/parentBeaconRoot,
+and Amsterdam blockAccessListHash/slotNumber:
+
+```go
+// Verify existence / non-existence of withdrawalsHash.
+shanghai := chain.Config().IsShanghai(header.Number, header.Time)
+if shanghai && header.WithdrawalsHash == nil {
+    return errors.New("missing withdrawalsHash")
+}
+if !shanghai && header.WithdrawalsHash != nil {
+    return fmt.Errorf("invalid withdrawalsHash: have %x, expected nil", header.WithdrawalsHash)
+}
+// Verify the existence / non-existence of cancun-specific header fields
+// ...
+// Verify the existence / non-existence of Amsterdam-specific header fields
+// ...
+```
+
+But there is **no analogous fork-gating block for
+`RequestsHash` (Prague)** — the Prague-required and
+pre-Prague-disallowed checks are missing from the header
+validator. ✗ H3 (full bidirectional gating absent).
+
+For T2.2 (pre-Prague block with
+`RequestsHash = sha256("")`): branch 1 fires;
+`CalcRequestsHash(res.Requests)` for empty `res.Requests`
+= `sha256("") = 0xe3b0…b855`; matches the header → block
+accepted. The structural absence of pre-Prague-disallow at
+the header layer is the gap.
+
+### besu
+
+`besu/ethereum/core/src/main/java/.../mainnet/AbstractBlockProcessor.java:482-497`:
+
+```java
+final var optionalRequestsHash = blockHeader.getRequestsHash();
+if (maybeRequests.isPresent() && optionalRequestsHash.isPresent()) {
+    final List<Request> requests = maybeRequests.get();
+    final Hash headerRequestsHash = optionalRequestsHash.get();
+    Hash calculatedRequestHash = BodyValidation.requestsHash(requests);
+    if (!calculatedRequestHash.equals(headerRequestsHash)) {
+        String errorMessage =
+            String.format(
+                "Requests hash mismatch, calculated: %s header: %s",
+                calculatedRequestHash.getBytes().toHexString(),
+                headerRequestsHash.getBytes().toHexString());
+        LOG.error(errorMessage);
+        if (worldState instanceof BonsaiWorldState) {
+            ((BonsaiWorldStateUpdateAccumulator) worldState.updater()).reset();
+        }
+        return new BlockProcessingResult(Optional.empty(), errorMessage);
+    }
+}
+```
+
+- Validates hash match only when BOTH `maybeRequests` is
+  present AND `optionalRequestsHash` is present. ✓ H1
+  (partial).
+- Does NOT check Prague-required (a Prague block with
+  `optionalRequestsHash.isEmpty()` and
+  `maybeRequests.isPresent()` would skip the validation
+  entirely; rare in practice because besu's Prague spec
+  produces empty `Bytes.EMPTY` for the hash on no-requests
+  blocks, so `isPresent()` typically holds).
+- Does NOT check pre-Prague-disallowed: a Cancun block
+  with `optionalRequestsHash` set is silently accepted (the
+  validation block is gated on `maybeRequests.isPresent()`,
+  which is true only at Prague-and-after; pre-Prague
+  `maybeRequests.isEmpty()` skips the entire `if` block,
+  ignoring whether `optionalRequestsHash` is present).
+  ✗ H3.
+
+besu lacks an analogous header-validation rule for
+`requestsHash` fork-gating (the file
+`headervalidationrules/RequestsHashRule.java` does not
+exist).
+
+### erigon
+
+`erigon/execution/protocol/rules/merge/merge.go:350-357`:
 
 ```go
 // Verify existence / non-existence of requestsHash
@@ -82,31 +254,55 @@ if !prague && header.RequestsHash != nil {
 ```
 
 **Strict bidirectional**:
-- Prague + missing → "missing requestsHash" error.
-- Pre-Prague + present → ErrUnexpectedRequests.
+- Prague + missing → `"missing requestsHash"` error. ✓ H2.
+- Pre-Prague + present → `ErrUnexpectedRequests`. ✓ H3.
 
-✓ H2 + H3.
+### revm
 
-#### besu (`AbstractBlockProcessor.java:464-474`)
+revm doesn't validate block headers directly. reth's
+header validator (alloy-based) implements the strict
+bidirectional pattern by construction. ✓ H2, H3.
 
-```java
-final var optionalRequestsHash = blockHeader.getRequestsHash();
-if (maybeRequests.isPresent() && optionalRequestsHash.isPresent()) {
-    final Hash headerRequestsHash = optionalRequestsHash.get();
-    Hash calculatedRequestHash = BodyValidation.requestsHash(requests);
-    if (!calculatedRequestHash.equals(headerRequestsHash)) {
-        // ... error
+### ethrex
+
+`ethrex/crates/common/validation.rs:95-116`:
+
+```rust
+/// Validates that the requests hash matches the block header (Prague+).
+pub fn validate_requests_hash(
+    header: &BlockHeader,
+    chain_config: &ChainConfig,
+    requests: &[Requests],
+) -> Result<(), InvalidBlockError> {
+    if !chain_config.is_prague_activated(header.timestamp) {
+        return Ok(());
     }
+
+    let encoded_requests: Vec<EncodedRequests> = requests.iter().map(|r| r.encode()).collect();
+    let computed_requests_hash = compute_requests_hash(&encoded_requests);
+    let valid = header
+        .requests_hash
+        .map(|requests_hash| requests_hash == computed_requests_hash)
+        .unwrap_or(false);
+
+    if !valid {
+        return Err(InvalidBlockError::RequestsHashMismatch);
+    }
+
+    Ok(())
 }
 ```
 
-**Permissive both ways** (similar to geth):
-- Only validates if BOTH `maybeRequests` and `optionalRequestsHash` are
-  present.
-- Does NOT check Prague-required.
-- Does NOT check pre-Prague-disallowed.
+**Partially strict**:
+- Prague + missing: `header.requests_hash.map(...).unwrap_or(false)`
+  produces false → `RequestsHashMismatch` error. ✓ H2.
+- Pre-Prague: returns `Ok(())` unconditionally at line
+  101. Does NOT check that
+  `header.requests_hash.is_none()`. ✗ H3.
 
-#### nethermind (`Nethermind.Consensus/Validators/HeaderValidator.cs:108-129`)
+### nethermind
+
+`nethermind/src/Nethermind/Nethermind.Consensus/Validators/HeaderValidator.cs:105-126`:
 
 ```csharp
 protected virtual bool ValidateRequestsHash(BlockHeader header, IReleaseSpec spec, ref string? error)
@@ -134,372 +330,220 @@ protected virtual bool ValidateRequestsHash(BlockHeader header, IReleaseSpec spe
 ```
 
 **Strict bidirectional** with explicit error messages:
-- Prague (`RequestsEnabled`) + missing → MissingRequests.
-- Pre-Prague + present → RequestsNotEnabled.
-
-✓ H2 + H3.
-
-#### ethrex (`crates/common/validation.rs:95-116`)
-
-```rust
-pub fn validate_requests_hash(
-    header: &BlockHeader,
-    chain_config: &ChainConfig,
-    requests: &[Requests],
-) -> Result<(), InvalidBlockError> {
-    if !chain_config.is_prague_activated(header.timestamp) {
-        return Ok(());  // Pre-Prague: no validation
-    }
-    let encoded_requests: Vec<EncodedRequests> = requests.iter().map(|r| r.encode()).collect();
-    let computed_requests_hash = compute_requests_hash(&encoded_requests);
-    let valid = header
-        .requests_hash
-        .map(|requests_hash| requests_hash == computed_requests_hash)
-        .unwrap_or(false);
-    if !valid {
-        return Err(InvalidBlockError::RequestsHashMismatch);
-    }
-    Ok(())
-}
-```
-
-**Partially strict**:
-- Prague + missing → `unwrap_or(false)` → RequestsHashMismatch error. ✓ H2.
-- Pre-Prague: returns Ok unconditionally. Does NOT check that
-  requestsHash is absent. ✗ H3.
-
-#### revm
-
-Header validation is harness-driven (reth handles).
+- Prague (`RequestsEnabled`) + missing →
+  `MissingRequests`. ✓ H2.
+- Pre-Prague + present → `RequestsNotEnabled`. ✓ H3.
 
 ## Cross-reference table
 
-| Client | H1 hash match | H2 Prague required | H3 pre-Prague disallowed |
-|---|---|---|---|
-| revm/reth | ✓ harness | ✓ harness | ✓ harness |
-| geth | ✓ | ✗ NOT enforced | ✗ NOT enforced |
-| erigon | ✓ | ✓ explicit error | ✓ ErrUnexpectedRequests |
-| besu | ✓ | ✗ NOT enforced | ✗ NOT enforced |
-| nethermind | ✓ | ✓ MissingRequests error | ✓ RequestsNotEnabled error |
-| ethrex | ✓ | ✓ via `unwrap_or(false)` | ✗ NOT enforced (early Ok return) |
+| Hypothesis                                              | revm/reth                | geth                                                                              | erigon                                                              | besu                                                                                          | nethermind                                                                | ethrex                                                                                        |
+|---------------------------------------------------------|---------------------------|------------------------------------------------------------------------------------|---------------------------------------------------------------------|------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
+| H1: hash matches when present                            | ✓                         | ✓ `block_validator.go:155-159`                                                      | ✓ `merge.go:241-244`                                                  | ✓ `AbstractBlockProcessor.java:482-497`                                                         | ✓ `HeaderValidator.cs:105-126` + body validator                            | ✓ `validation.rs:104-113`                                                                       |
+| **H2: Prague required**                                  | ✓                         | ✓ via `else if res.Requests != nil` at `:160-162` (catches realistic instance)     | ✓ explicit `prague && RequestsHash == nil → "missing requestsHash"` | ⚠ effectively covered (besu always sets `optionalRequestsHash` at Prague via empty-bytes path) | ✓ `RequestsEnabled && RequestsHash is null → MissingRequests`              | ✓ `unwrap_or(false)` on missing → `RequestsHashMismatch`                                       |
+| **H3: pre-Prague disallowed**                             | ✓                         | **✗ no check in `consensus/beacon/consensus.go:240-291` for Prague field**           | ✓ explicit `!prague && RequestsHash != nil → ErrUnexpectedRequests` | **✗ no header-validation rule; processor only validates when both present**                    | ✓ `!RequestsEnabled && RequestsHash is not null → RequestsNotEnabled`     | **✗ early `return Ok(())` at `validation.rs:100-101`**                                          |
 
-**Strictness tiers**:
-- **Strict bidirectional** (2 clients): erigon, nethermind.
-- **Strict Prague-only** (1 client): ethrex.
-- **Permissive both ways** (2 clients): geth, besu.
+### Strictness tiers
 
-This is a real divergence on H3 (pre-Prague disallowed-requestsHash) and
-H2 (Prague required-requestsHash).
+| Tier                                         | Clients                              |
+|----------------------------------------------|--------------------------------------|
+| Strict bidirectional                         | erigon, nethermind, revm/reth        |
+| Strict on H2; gap on H3                      | geth, besu, ethrex                   |
 
 ## Reachability and impact
 
-In production via the canonical CL → EL flow:
-- CL produces blocks with all required fields per the active fork.
-- Prague blocks always include requestsHash.
-- Pre-Prague blocks never include requestsHash (forwards-incompatible CL
-  releases would handle this via spec-compliance gates).
-- → No divergence on canonical mainnet flow.
+**Mainnet**: post-Pectra mainnet has no pre-Prague EL slots
+being produced anymore. Pre-Prague historical blocks are
+all canonical-mainnet blocks where `RequestsHash` was
+genuinely absent. T2.2 (pre-Prague block carrying
+requestsHash) cannot occur from canonical CL → EL flow on
+post-Pectra mainnet. **Not mainnet-reachable.**
 
-**Synthetic / adversarial scenarios** (reachability D):
+**Synthetic / adversarial scenarios** (reachability D
+state-test, B custom chain):
 
-1. **Prague block without requestsHash**: a malicious proposer crafts
-   a Prague block omitting the field. The block hash differs from what
-   would be computed with requestsHash present.
-   - Strict clients (erigon, nethermind, ethrex via H2): reject with
-     MissingRequests / "missing requestsHash" / RequestsHashMismatch.
-   - Permissive clients (geth, besu): accept the block (no validation),
-     compute its hash WITHOUT requestsHash, propagate it.
-   - **3-vs-2 split**. The permissive clients' accepted block has a
-     different hash than what other clients expect for the same
-     payload, leading to chain split.
+1. **T2.1 (Prague block without requestsHash)**: caught
+   uniformly by all six clients on the live fixture.
+   Closed.
+2. **T2.2 (pre-Prague block carrying requestsHash)**: live
+   2-vs-4 split:
+   - **Reject**: erigon (`ErrUnexpectedRequests`),
+     nethermind (`RequestsNotEnabled`), revm/reth (alloy
+     strict), and (depending on encoding details) some
+     pre-Prague paths.
+   - **Accept**: geth (no header-layer pre-Prague disallow;
+     when the header's `RequestsHash` matches
+     `CalcRequestsHash(empty) = sha256("") = 0xe3b0…`,
+     branch 1 of `block_validator.go:155-159` validates
+     successfully), besu (no rule), ethrex (early-return
+     `Ok` on pre-Prague).
 
-2. **Pre-Prague block with requestsHash**: a malformed block at pre-
-   Prague timestamp has the field set.
-   - Strict clients (erigon, nethermind via H3): reject with
-     ErrUnexpectedRequests / RequestsNotEnabled.
-   - Permissive clients (geth, besu, ethrex): accept silently.
-   - **2-vs-3 split**. Permissive clients propagate the malformed block
-     with a hash that includes requestsHash; strict clients drop it.
+Reachability for T2.2: Cancun-era custom chains that don't
+align with mainnet fork gating; state-test fixtures
+crafting Cancun-era blocks with non-empty requestsHash.
 
-Both scenarios produce dormant consensus forks at reachability D.
+Both classes are reachable only via crafted state, not via
+canonical CL → EL flow on a post-Pectra mainnet.
 
-## Fuzzing vectors
+## Empirical tests
+
+### Live reproduction (2026-05-02, `fixture/`)
+
+`fixture/test_requestsHash_fork_gating.json`, built with
+`gen_fixture.py` + `genesis_hashes.go`.
+
+| Test  | Network | Block 1                                            | Strict runners (PASS, expect-reject) | Permissive runners (FAIL, accept-when-they-should-reject) |
+|-------|---------|-----------------------------------------------------|----------------------------------------|------------------------------------------------------------|
+| T2.1  | Prague  | 20-field header (requestsHash absent)               | erigon, nethermind, ethrex, revme, geth (now), besu (now) | — (all pass)                                            |
+| T2.2  | Cancun  | 21-field header (requestsHash = sha256("") present) | erigon, nethermind, revme               | geth, besu, ethrex                                          |
+
+**T2.1 implementation update**: geth's H2 check was added
+in current HEAD via `block_validator.go:160-162`
+(`else if res.Requests != nil` branch). This catches the
+realistic case where execution produces requests at Prague
+and the header lacks the hash. All runners now PASS on
+T2.1.
+
+**T2.2 key mechanism**: `CalcRequestsHash(nil) = sha256("")`
+— geth's branch 1 validates the hash VALUE but does not
+check whether the field should exist at Cancun. Since
+`sha256("") == sha256("")`, geth accepts the block.
+erigon/nethermind explicitly check
+`!prague && header.RequestsHash != nil → reject` at the
+header validator layer.
 
 ### T1 — Mainline canonical
 
-- **T1.1 (canonical Prague block).** Block with all required fields
-  including requestsHash. All six accept. Block hash matches across
-  all six.
+- **T1.1 (canonical Prague block).** Block with all
+  required fields including requestsHash. All six accept.
+  Block hash matches across all six.
+- **T1.2 (canonical pre-Prague block).** Block at Cancun
+  without requestsHash. All six accept. Block hash matches.
 
-- **T1.2 (canonical pre-Prague block).** Block at Cancun without
-  requestsHash. All six accept. Block hash matches.
+### T2 — Adversarial probes (priority — fork-gating
+divergence)
 
-### T2 — Adversarial probes (priority — fork-gating divergence)
-
-- **T2.1 (priority — Prague block without requestsHash).** Synthetic
-  block at Prague timestamp with `requestsHash = nil` in RLP.
-  Expected:
-  - **erigon**: reject with "missing requestsHash" (merge.go:352-353).
-  - **nethermind**: reject with MissingRequests
-    (HeaderValidator.cs:115).
-  - **ethrex**: reject with RequestsHashMismatch (`unwrap_or(false)`
-    in validation.rs:106-109).
-  - **geth**: ACCEPT (block_validator.go:155 skips if RequestsHash ==
-    nil).
-  - **besu**: ACCEPT (AbstractBlockProcessor.java:465 skips if
-    `optionalRequestsHash.isPresent()` is false).
-  - **3-vs-2 split**. Reachability D.
-
-- **T2.2 (priority — pre-Prague block with requestsHash).** Synthetic
-  block at Cancun timestamp with `requestsHash = 0xe3b0...` in RLP.
-  Expected:
-  - **erigon**: reject with ErrUnexpectedRequests (merge.go:355-356).
-  - **nethermind**: reject with RequestsNotEnabled
-    (HeaderValidator.cs:124).
-  - **ethrex**: ACCEPT (validation.rs:100-101 `is_prague_activated` →
-    return Ok early).
-  - **geth**: ACCEPT.
-  - **besu**: ACCEPT.
-  - **2-vs-3 split**. Reachability D.
+- **T2.1 (Prague block without requestsHash).** Synthetic
+  block at Prague timestamp with `requestsHash = nil` in
+  RLP. Expected (current state): all six reject.
+- **T2.2 (priority — pre-Prague block with requestsHash).**
+  Synthetic block at Cancun timestamp with `requestsHash =
+  0xe3b0…` (canonical empty) in RLP. Expected: 2-vs-4
+  divergence, geth/besu/ethrex accept; erigon/nethermind/reth
+  reject. Reachability D / B.
 
 ### T3 — Edge cases
 
-- **T3.1 (Prague block at exact fork-activation timestamp).** Verifies
-  fork-gating works at the boundary. All clients should treat this as
-  "Prague active" and require requestsHash.
+- **T3.1 (Prague block at exact fork-activation
+  timestamp).** Verifies fork-gating works at the boundary.
+  All clients should treat as "Prague active" and require
+  requestsHash.
+- **T3.2 (Empty requestsHash value vs absent field).**
+  Block with `requestsHash = sha256("") = 0xe3b0…`
+  (canonical empty value, present) vs block with field
+  absent. The canonical empty value is valid per H1 at
+  Prague. The absent field at Prague is the T2.1 case.
 
-- **T3.2 (Empty requestsHash value vs absent field).** Block with
-  `requestsHash = sha256("") = 0xe3b0...` (canonical empty) vs block
-  with field absent. The canonical empty value is valid per H2. The
-  absent field at Prague is the T2.1 case.
+### N1 — Negative controls
 
-## Adjacent consensus-critical paths flagged
-
-Following the same fork-boundary-validation pattern:
-
-1. **Pre-Cancun block with `parentBeaconBlockRoot`** (EIP-4788 field).
-   Same validation pattern: Cancun requires, pre-Cancun disallows.
-   Worth dedicated audit.
-
-2. **Pre-Shanghai block with `withdrawalsRoot`** (EIP-4895 field).
-   Same pattern: Shanghai requires, pre-Shanghai disallows.
-
-3. **Pre-Cancun block with `excessBlobGas` / `blobGasUsed`** (EIP-4844
-   fields). Same pattern.
-
-4. **EIP-7928 BlockAccessList field** at Amsterdam. Future fork; same
-   audit class.
-
-These all share the H2/H3 strictness-split divergence class.
-
-## Priority fuzz targets
-
-1. **T2.1 (Prague block without requestsHash)** — exposes 3-vs-2
-   divergence. Reachability D.
-
-2. **T2.2 (pre-Prague block with requestsHash)** — exposes 2-vs-3
-   divergence. Reachability D.
-
-3. **Adjacent audit (Cancun parentBeaconBlockRoot)**: same divergence
-   pattern likely exists.
+- **N1.1 (canonical mainnet block at Prague).** All six
+  accept. Block hash matches.
+- **N1.2 (canonical mainnet block at Cancun).** All six
+  accept (pre-Prague, no requestsHash field).
+- **N1.3 (Prague genesis block).** Genesis at Prague-fork
+  has `requestsHash = sha256("")` per spec. All six accept.
 
 ## Conclusion
 
-**Dormant divergence on H2/H3 fork-gating strictness**:
+**T2.1 (Prague required-requestsHash) closed**: all six
+clients reject Prague blocks where execution produces
+requests but the header lacks the hash. geth's
+`block_validator.go:160-162` `else if res.Requests != nil`
+branch catches the realistic instance. besu, erigon,
+nethermind, ethrex, reth all reject.
 
-- **Strict bidirectional**: erigon, nethermind. Both H2 and H3.
-- **Strict Prague-only**: ethrex. H2 yes, H3 no.
-- **Permissive both ways**: geth, besu. Neither H2 nor H3.
+**T2.2 (pre-Prague disallowed-requestsHash) remains a
+2-vs-4 dormant divergence**:
 
-In production (canonical CL → EL flow), no divergence because the CL
-always produces correctly-fork-gated blocks. In synthetic / adversarial
-scenarios, the strict clients reject malformed blocks while the
-permissive clients accept them, producing chain splits at reachability D.
+- **Strict bidirectional**: erigon, nethermind, revm/reth.
+- **Strict H2 only**: ethrex (early `Ok` return on
+  pre-Prague at `validation.rs:100-101`).
+- **Permissive on H3**: geth (no header-layer Prague
+  fork-gating block in `consensus/beacon/consensus.go`),
+  besu (no header-validation rule; processor-layer
+  validation gated on `maybeRequests.isPresent()`).
 
-**Recommendation: geth, besu, and ethrex (for H3) should add explicit
-fork-gating validation** for `requestsHash`. The strict clients
-(erigon, nethermind) provide the canonical pattern. Defense-in-depth
-against malformed-block injection.
+In production on a post-Pectra mainnet, T2.2 is not
+reachable because there are no pre-Prague EL slots being
+produced anymore. The divergence remains structurally in
+geth/besu/ethrex but has no canonical trigger. On synthetic
+state (custom Cancun-era chains, replay fixtures), the
+divergence is live.
 
-This audit reveals a **systematic class** of fork-boundary validation
-divergences. The same H2/H3 pattern likely applies to:
+Reachability: **D (state test) or B (custom Cancun-era
+chain)**. Per the impact ladder: `synthetic-state` (would
+fork given crafted state with no upstream guard).
+
+This audit reveals a **systematic class** of fork-boundary
+validation divergences. The same H2/H3 pattern exists for
+other new-at-fork header fields:
+
 - `parentBeaconBlockRoot` at Cancun (EIP-4788).
 - `withdrawalsRoot` at Shanghai (EIP-4895).
 - `excessBlobGas` / `blobGasUsed` at Cancun (EIP-4844).
-- Future `blockAccessListHash` at Amsterdam (EIP-7928).
+- `blockAccessListHash` / `slotNumber` at Amsterdam
+  (EIP-7928).
 
-Each of these new-at-fork-X header fields would benefit from a similar
-audit. **Recommend systematic header-field-fork-gating audit suite**.
+geth's `consensus/beacon/consensus.go:240-291` covers
+Shanghai, Cancun, and Amsterdam fork-gating bidirectionally
+but explicitly omits Prague's `requestsHash`. The pattern
+in those three blocks is the canonical defensive form;
+porting it to Prague would close the H3 gap.
 
-## Recommendations (out of scope)
+Recommendations for follow-up (out of scope):
 
-1. **Geth defensive update**: add explicit `if isPrague(header.Time) &&
-   header.RequestsHash == nil { return error }` and the symmetric
-   pre-Prague check.
-
-2. **Besu defensive update**: same pattern in `AbstractBlockProcessor`
-   or move to a header validation rule.
-
-3. **Ethrex H3 update**: add pre-Prague disallow check at line 100 of
-   `validation.rs`.
-
-4. **Spec clarification**: EIP-7685 should explicitly state that:
-   - Pre-Prague blocks MUST NOT include the requestsHash field.
+1. **Geth defensive update**: add explicit Prague
+   fork-gating in `consensus/beacon/consensus.go` between
+   the Cancun and Amsterdam blocks:
+   ```go
+   prague := chain.Config().IsPrague(header.Number, header.Time)
+   if prague && header.RequestsHash == nil {
+       return errors.New("header is missing requestsHash")
+   }
+   if !prague && header.RequestsHash != nil {
+       return fmt.Errorf("invalid requestsHash: have %x, expected nil", *header.RequestsHash)
+   }
+   ```
+   Defense-in-depth at the header layer (before execution),
+   matching erigon's pattern.
+2. **Besu defensive update**: add `RequestsHashRule` (Prague+
+   required) and `NoRequestsHashRule` (pre-Prague disallowed)
+   to `headervalidationrules/`, wire into
+   `MainnetBlockHeaderValidator`. Move validation from the
+   processor to the header validator.
+3. **Ethrex H3 update**: at
+   `crates/common/validation.rs:100-101`, add pre-Prague
+   disallow check before the early `Ok` return:
+   ```rust
+   if !chain_config.is_prague_activated(header.timestamp) {
+       if header.requests_hash.is_some() {
+           return Err(InvalidBlockError::RequestsHashMismatch);
+       }
+       return Ok(());
+   }
+   ```
+4. **Spec clarification**: EIP-7685 should explicitly
+   state:
+   - Pre-Prague blocks MUST NOT include the requestsHash
+     field.
    - Prague+ blocks MUST include the requestsHash field.
-
-5. **Adjacent audits (priority)**: parentBeaconBlockRoot (Cancun),
-   withdrawalsRoot (Shanghai), excessBlobGas/blobGasUsed (Cancun) —
-   same H2/H3 fork-gating pattern likely applies. Each is a
-   consensus-critical header field.
-
-6. **EF state-test coverage**: add explicit malformed-fork-gating
-   vectors for each new-at-fork header field. Currently the test
-   corpus assumes well-formed blocks.
-
----
-
-## Live reproduction (2026-05-02)
-
-Two blockchain-test cases at `fixture/test_requestsHash_fork_gating.json`, built with `gen_fixture.py` + `genesis_hashes.go`.
-
-| Test | Network | Block 1 | Strict runners (PASS) | Permissive runners (FAIL) |
-|---|---|---|---|---|
-| T2.1 | Prague | 20-field header (requestsHash absent) | erigon, nethermind, ethrex, revme | — (all pass) |
-| T2.2 | Cancun | 21-field header (requestsHash=sha256("") present) | erigon, nethermind | geth, besu |
-
-**T2.1 implementation update**: geth's H2 check was updated since the Apr-30 audit. Current HEAD (`block_validator.go:160-162`) checks `res.Requests != nil` which fires at Prague even with an empty request list → rejects. The initial finding that geth was permissive on H2 is no longer accurate for current HEAD. All runners PASS on T2.1.
-
-**T2.2 key mechanism**: `CalcRequestsHash(nil) = sha256("")` — geth's H3 check validates the hash VALUE but not whether the field should exist at Cancun. Since `sha256("") == sha256("")`, geth accepts the block. Erigon/nethermind explicitly check `!prague && header.RequestsHash != nil → reject`.
-
----
-
-## Defensive patch designs (2026-05-02)
-
-The fixture (`fixture/test_requestsHash_fork_gating.json`) confirmed:
-- T2.1 (Prague missing requestsHash): all six PASS — geth's H2 was fixed in current HEAD.
-- T2.2 (Cancun + requestsHash=sha256("")): geth and besu FAIL (2-vs-4 live split).
-
-Remaining gaps: geth H3, besu H2+H3, ethrex H3.
-
-### geth — H3: pre-Prague disallow
-
-**File**: `go-ethereum/consensus/beacon/consensus.go`
-
-The beacon consensus verifier already handles withdrawalsHash (lines 246-253) and Cancun fields including parentBeaconRoot (lines 254-272) and Amsterdam fields (lines 274-290). Prague's `requestsHash` check is missing entirely. Add it after the Cancun block:
-
-```diff
-+    // Verify existence / non-existence of prague-specific header fields (EIP-7685).
-+    prague := chain.Config().IsPrague(header.Number, header.Time)
-+    if prague && header.RequestsHash == nil {
-+        return errors.New("header is missing requestsHash")
-+    }
-+    if !prague && header.RequestsHash != nil {
-+        return fmt.Errorf("invalid requestsHash: have %x, expected nil", *header.RequestsHash)
-+    }
-```
-
-Insert between the closing `}` of the Cancun block (line 272) and the Amsterdam block (line 274). The H2 direction (`prague && RequestsHash == nil`) is technically already addressed in `block_validator.go:160-162` via `res.Requests != nil`, but adding it here is defence-in-depth at the header layer (before execution) and makes geth consistent with erigon's pattern.
-
-**Tests**: add to `beacon_test.go` — fork transition headers with/without requestsHash crossing the Prague boundary.
-
----
-
-### besu — H2+H3: fork-gated header validation rules
-
-**Files**:
-1. `besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/headervalidationrules/RequestsHashRule.java` — **new file**
-2. `besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/headervalidationrules/NoRequestsHashRule.java` — **new file**
-3. `besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetBlockHeaderValidator.java` — add rules
-
-**New file 1** — `RequestsHashRule.java` (Prague+ required):
-
-```java
-public class RequestsHashRule implements DetachedBlockHeaderValidationRule {
-    @Override
-    public boolean validate(final BlockHeader header, final BlockHeader parent) {
-        if (header.getRequestsHash().isEmpty()) {
-            LOG.info("Invalid block header: missing requestsHash at Prague+");
-            return false;
-        }
-        return true;
-    }
-}
-```
-
-**New file 2** — `NoRequestsHashRule.java` (pre-Prague disallowed):
-
-```java
-public class NoRequestsHashRule implements DetachedBlockHeaderValidationRule {
-    @Override
-    public boolean validate(final BlockHeader header, final BlockHeader parent) {
-        if (header.getRequestsHash().isPresent()) {
-            LOG.info("Invalid block header: unexpected requestsHash before Prague");
-            return false;
-        }
-        return true;
-    }
-}
-```
-
-**Wiring diff** in `MainnetBlockHeaderValidator.java`:
-
-```diff
-  public static BlockHeaderValidator.Builder noBlobBlockHeaderValidator(...) {
-    return mergeBlockHeaderValidator(...)
-+       .addRule(new NoRequestsHashRule())
-        .addRule(new NoBlobRule());
-  }
-
-  public static BlockHeaderValidator.Builder blobAwareBlockHeaderValidator(...) {
-    return mergeBlockHeaderValidator(...)
-+       .addRule(new NoRequestsHashRule())   // Cancun: still pre-Prague
-        .addRule(new BlobGasValidationRule(...));
-  }
-```
-
-And add a new builder for Prague (currently `cancunDefinition` extends `blobAwareBlockHeaderValidator`; Prague needs its own builder or the existing one extended):
-
-```diff
-+ public static BlockHeaderValidator.Builder pragueBlockHeaderValidator(...) {
-+     return blobAwareBlockHeaderValidator(...)
-+         // Remove NoRequestsHashRule, add RequestsHashRule
-+         .addRule(new RequestsHashRule());
-+ }
-```
-
-Wire `pragueBlockHeaderValidator` in `MainnetProtocolSpecs.pragueDefinition` (analogous to how Cancun wires `blobAwareBlockHeaderValidator`).
-
-**Regression risk**: zero on canonical mainnet.
-
----
-
-### ethrex — H3: pre-Prague disallow
-
-**File**: `ethrex/crates/common/validation.rs`
-
-Current `validate_requests_hash` (lines 95-116):
-```rust
-if !chain_config.is_prague_activated(header.timestamp) {
-    return Ok(());   // ← no check that field must be absent
-}
-```
-
-**Patch**:
-```diff
--    if !chain_config.is_prague_activated(header.timestamp) {
--        return Ok(());
--    }
-+    if !chain_config.is_prague_activated(header.timestamp) {
-+        // Pre-Prague: requestsHash field must be absent.
-+        if header.requests_hash.is_some() {
-+            return Err(InvalidBlockError::RequestsHashMismatch);
-+        }
-+        return Ok(());
-+    }
-```
-
-Alternatively, add a dedicated `InvalidBlockError::UnexpectedRequestsHash` variant for clarity.
-
-**Tests**: add to the block validation test suite — a pre-Prague block with `requests_hash: Some(sha256(""))` should return `Err(RequestsHashMismatch)`.
-
-**Regression risk**: zero. Pre-Prague canonical blocks always have `requests_hash = None`.
+5. **Adjacent audits (priority)**: parentBeaconBlockRoot
+   (Cancun), withdrawalsRoot (Shanghai), excessBlobGas /
+   blobGasUsed (Cancun), blockAccessListHash / slotNumber
+   (Amsterdam) — same H2/H3 fork-gating pattern. Each is a
+   consensus-critical header field. Some are already
+   audited via items #86 (4788), #90 (2935); the
+   header-field gating itself is a separate dimension.
+6. **EF state-test coverage**: add explicit
+   malformed-fork-gating vectors for each new-at-fork
+   header field. Currently the test corpus assumes
+   well-formed blocks; T2.2-style probes are absent.
