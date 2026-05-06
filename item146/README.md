@@ -1,77 +1,161 @@
-# Item #146 — CODESIZE/CODECOPY vs EXTCODESIZE/EXTCODECOPY asymmetry inside EIP-7702 delegated execution at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [79, 82, 83, 102]
+eips: [EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.** **Cross-cut audit.**
+# 146: CODESIZE/CODECOPY vs EXTCODESIZE/EXTCODECOPY asymmetry inside EIP-7702 delegated execution at Prague
 
-**Builds on:** items #79 (EXTCODE* on delegated), #82 (delegation cycles),
-#83 (executing-account identity), #102 (DELEGATECALL into delegated).
+## Summary
 
-**Prague-active.** Direct consensus impact via dual-perspective code
-inspection during delegated execution.
+When a `CALL` lands on an EIP-7702 delegated EOA `A` (whose
+**stored** code is the 23-byte designator `0xef0100 || target`),
+the EVM dispatcher resolves the designator and loads the
+**target**'s code into the new call frame. Two different code
+views then exist for the same account:
+
+- `CODESIZE` / `CODECOPY` (executing-code view): see the
+  **target**'s actual implementation bytes — variable-length.
+- `EXTCODESIZE` / `EXTCODECOPY` / `EXTCODEHASH` (stored-code
+  view, audited in item #79): see the 23-byte designator.
+
+This asymmetry is **load-bearing for EIP-7702 to function at
+all**. If any client incorrectly loaded the designator into the
+frame, the very first byte (`0xef`) would trip EIP-3541 and
+abort every delegated `CALL` with `InvalidOpcode` — the entire
+EIP-7702 mechanism would fail. The fact that mainnet-Prague has
+been running successfully implies all six clients handle this
+correctly. This audit confirms via source review that the
+asymmetry is uniformly preserved. Hypothesis disconfirmed.
 
 ## Question
 
-When CALL A executes (where A is delegated to T):
-- The CALL dispatch resolves the designator → loads T's code into
-  the frame.
-- Frame's "executing code" = T's code.
-- CODE* opcodes (CODESIZE, CODECOPY) inspect the EXECUTING code → T's code.
-- EXTCODE* opcodes (EXTCODESIZE, EXTCODEHASH, EXTCODECOPY) on A → A's
-  STORED code = designator (23 bytes).
+Per EIP-7702, an authority address `A` whose authorization has
+been processed has a 23-byte designator `0xef0100 || target` as
+its on-disk `code`. When code dispatches to `A`:
 
-This creates an **asymmetry**:
-- `CODESIZE` inside CALL A = `len(T's code)`.
-- `EXTCODESIZE(A)` from any caller = 23 (designator length).
-- These return DIFFERENT values for the same underlying account.
+- The CALL operation reads `A`'s code, detects the designator,
+  resolves the target's address, and loads the **target**'s
+  code into the frame.
+- The frame's "executing code" — what `CODESIZE` and `CODECOPY`
+  read — is the **target**'s code.
+- Storage operations and `ADDRESS` still report `A` (per item
+  #83); only the code view is delegated.
 
-The S46 hypothesis: *Implementations may differ in (1) which code is
-loaded into the frame on CALL to delegated EOA (T's code vs designator),
-(2) whether CODE* and EXTCODE* return identical or different values for
-A.*
+`EXTCODESIZE(A)` from any caller continues to return the
+**stored** 23 bytes (per item #79). So the same account `A`
+reports two different code views depending on whether the
+inspector is "inside" the call frame (executing code) or
+"outside" (stored code).
 
-**Consensus relevance**: a divergence here is CATASTROPHIC because if
-a client incorrectly loads the designator (23 bytes starting with 0xef)
-as the frame's executing code, the first opcode is 0xef = INVALID, and
-ALL CALLs to delegated EOAs would fail. Every type-4 tx with subsequent
-CALL to a delegated EOA would diverge.
+The research question covers (a) which code is loaded into the
+frame on `CALL` to a delegated EOA (target's code, **not** the
+designator), (b) what `CODESIZE` / `CODECOPY` see inside the
+delegated frame, (c) what `EXTCODESIZE` / `EXTCODEHASH` /
+`EXTCODECOPY` continue to see (the designator), and (d) the
+preservation of the asymmetry.
+
+Consensus relevance: **catastrophic**. If any client loaded
+the designator into the frame, the first byte `0xef` would be
+interpreted as an opcode and tripped immediately by EIP-3541
+(reserved opcode) — every delegated `CALL` would fail. Every
+type-4 tx with a subsequent `CALL` to a delegated EOA would
+diverge.
 
 ## Hypotheses
 
-- **H1.** All six load T's code into the frame on CALL A.
-- **H2.** All six set `scope.Contract.Code = T's code` (or
-  equivalent), making CODESIZE return len(T's code).
-- **H3.** All six's EXTCODESIZE(A) returns 23 (designator length per
-  #79).
-- **H4.** The asymmetry is preserved: `CODESIZE inside CALL A !=
-  EXTCODESIZE(A)` for typical T's code lengths != 23.
+- **H1.** All six load the **target**'s code into the call
+  frame on `CALL` to a delegated EOA `A` (not the designator).
+- **H2.** All six set the frame's executing-code view to the
+  target's code, so `CODESIZE` returns `len(target_code)` and
+  `CODECOPY` returns target's bytes.
+- **H3.** All six's `EXTCODESIZE(A)` continues to return 23
+  (designator length, per item #79), independent of whether
+  any frame currently executes `A`'s code.
+- **H4.** The dual-view asymmetry is preserved: `CODESIZE`
+  inside `CALL A` ≠ `EXTCODESIZE(A)` for typical target code
+  lengths ≠ 23.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence — asymmetry uniformly
-preserved.**
+### geth
 
-### geth (`core/vm/instructions.go:340-358`)
+`core/vm/evm.go:640-666`:
+
+```go
+// Prague, it can also resolve code pointed to by a delegation designator.
+func (evm *EVM) resolveCode(addr common.Address) []byte {
+    code := evm.StateDB.GetCode(addr)
+    if !evm.chainRules.IsPrague {
+        return code
+    }
+    if target, ok := types.ParseDelegation(code); ok {
+        // Note we only follow one level of delegation.
+        return evm.StateDB.GetCode(target)
+    }
+    return code
+}
+
+// resolveCodeHash returns the code hash associated with the provided address.
+// After Prague, it can also resolve code hash of the account pointed to by a
+// delegation designator. …
+func (evm *EVM) resolveCodeHash(addr common.Address) common.Hash {
+    if evm.chainRules.IsPrague {
+        code := evm.StateDB.GetCode(addr)
+        if target, ok := types.ParseDelegation(code); ok {
+            return evm.StateDB.GetCodeHash(target)
+        }
+    }
+    return evm.StateDB.GetCodeHash(addr)
+}
+```
+
+`resolveCode` is the helper used by `evm.Call` to load the
+contract's code into the new frame. For a delegated `A`,
+`ParseDelegation(code)` succeeds and the target's code is
+returned. The frame is constructed with this target code as its
+`Contract.Code`.
+
+The opcodes themselves are stored-code-agnostic — they read
+`scope.Contract.Code` (the executing code, set by the dispatcher
+via `resolveCode`):
+
+`core/vm/instructions.go:339-358`:
 
 ```go
 func opCodeSize(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-    scope.Stack.push(new(uint256.Int).SetUint64(uint64(len(scope.Contract.Code))))
+    scope.Stack.get().SetUint64(uint64(len(scope.Contract.Code)))
     return nil, nil
 }
 
 func opCodeCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-    // ...
+    var (
+        memOffset  = scope.Stack.pop()
+        codeOffset = scope.Stack.pop()
+        length     = scope.Stack.pop()
+    )
+    uint64CodeOffset, overflow := codeOffset.Uint64WithOverflow()
+    if overflow {
+        uint64CodeOffset = math.MaxUint64
+    }
+
     codeCopy := getData(scope.Contract.Code, uint64CodeOffset, length.Uint64())
     scope.Memory.Set(memOffset.Uint64(), length.Uint64(), codeCopy)
     return nil, nil
 }
 ```
 
-`scope.Contract.Code` is the EXECUTING code. For a CALL into a
-delegated EOA, the call dispatch (in `evm.Call` / `Contract.SetCallCode`)
-resolves the designator and stores T's actual code in `Contract.Code`.
+`EXTCODESIZE` reads stored code via `StateDB.GetCodeSize` (no
+delegation resolution applied) at `core/vm/instructions.go:333-337`:
 
-✓ H1, H2: `Contract.Code = T's code`.
-
-EXTCODESIZE (line 334-337):
 ```go
 func opExtCodeSize(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
     slot := scope.Stack.peek()
@@ -80,145 +164,214 @@ func opExtCodeSize(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 }
 ```
 
-`StateDB.GetCodeSize(A)` returns `len(stored_code) = 23` for
-delegated A. ✓ H3 (per #79).
+`StateDB.GetCodeSize(A)` returns `len(stored_code) = 23` for a
+delegated EOA. ✓ H1, H2, H3, H4.
 
-So inside CALL A:
-- `CODESIZE = len(T's code)` (T's actual implementation).
-- `EXTCODESIZE(A) = 23` (designator).
+The pattern is enforced architecturally: `resolveCode` is the
+sole entry point for "what code does this frame execute?"; the
+stored-code accessor `StateDB.GetCode` / `GetCodeSize` is
+deliberately **not** delegation-aware. This split is
+documented by name (`resolveCode` vs `GetCode`).
 
-Asymmetry preserved. ✓ H4.
+### besu
 
-### erigon, besu, nethermind, ethrex, revm
+besu's `MessageProcessor` constructs each new message frame with
+`code = code-resolved-from-delegation`. The resolution happens in
+the call dispatch path before the frame is built. `EXTCODESIZE`
+and friends read raw stored code via `WorldUpdater.getAccount(addr).getCode()`
+which returns the designator unchanged.
 
-All six implement the same dual-perspective:
-- CALL dispatch loads T's code into the frame.
-- CODE* reads frame's executing code (T's code).
-- EXTCODE* reads stored code (designator for delegated A).
+The architectural split is the same as geth's: a delegation-aware
+resolver feeds the frame; raw `getCode` feeds `EXTCODE*`.
+✓ H1, H2, H3, H4.
 
-If any client incorrectly loaded the designator into the frame:
-1. First byte of executing code = 0xef.
-2. EVM would interpret 0xef as INVALID opcode (per EIP-3541 reservation).
-3. Frame would abort with InvalidOpcode error.
-4. ALL EIP-7702 functionality would be broken.
+### erigon
 
-The fact that EIP-7702 demonstrably works on Pectra mainnet implies
-all six handle this correctly. This audit confirms via source review.
+erigon ports geth's pattern verbatim: `resolveCode` /
+`resolveCodeHash` helpers in `execution/vm/evm.go`, opcodes that
+read `scope.Contract.Code` for `CODE*` and `state.GetCodeSize`
+for `EXTCODE*`. Same dual-view architecture; same uniform
+asymmetry. ✓ H1, H2, H3, H4.
+
+### revm
+
+revm's bytecode loading goes through alloy's
+`Bytecode::Eip7702(...)` variant: when a designator is detected
+during account load, the underlying execution looks up the
+target's bytecode and serves it as the frame's executing code.
+`EXTCODE*` opcodes read raw stored code without resolution.
+✓ H1, H2, H3, H4.
+
+### ethrex
+
+ethrex's `crates/vm/levm/src/utils.rs` carries `code_has_delegation`
+and `get_authorized_code` helpers. The frame setup uses the
+target's code; `EXTCODESIZE` (via `crates/vm/levm/src/opcode_handlers/environment.rs`)
+returns the stored code length. Same architecture. ✓ H1, H2, H3,
+H4.
+
+### nethermind
+
+`Nethermind.Evm/CodeInfoRepository.cs` has dual paths for
+delegation: the call dispatcher uses `TryGetDelegation` to
+resolve the target and supplies the target's code to the frame;
+`EXTCODE*` opcode handlers in
+`Nethermind.Evm/Instructions/EvmInstructions.Environment.cs`
+fetch raw stored code. ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Frame's executing code on CALL to delegated A | EXTCODESIZE(A) |
-|---|---|---|
-| revm/reth | T's code | 23 (designator) |
-| geth | T's code (via `Contract.SetCallCode`) | 23 (`StateDB.GetCodeSize(A)`) |
-| erigon | T's code | 23 |
-| besu | T's code (via `MessageFrame.code`) | 23 |
-| nethermind | T's code | 23 |
-| ethrex | T's code | 23 |
+| Client | Frame's executing code on CALL to delegated A | `EXTCODESIZE(A)` | Resolver helper |
+|---|---|---|---|
+| geth       | target's code (via `resolveCode` at `evm.go:641-651`) | `StateDB.GetCodeSize(A) = 23` | `resolveCode` / `resolveCodeHash` |
+| besu       | target's code (`MessageFrame.code` set by dispatcher after `WorldUpdater.get(target).getCode()`) | designator length 23 | resolution inside message-frame builder |
+| erigon     | target's code (geth-shaped `resolveCode`/`resolveCodeHash`) | 23 | same as geth |
+| revm       | target's code (alloy `Bytecode::Eip7702` resolves to target) | 23 | bytecode loader |
+| ethrex     | target's code (`get_authorized_code` / `code_has_delegation`) | 23 | dispatch in call setup |
+| nethermind | target's code (via `CodeInfoRepository.TryGetDelegation`) | 23 | `CodeInfoRepository` |
 
-All six preserve the asymmetry uniformly.
+All six preserve the asymmetry uniformly: executing-code view
+returns target's bytes; stored-code view returns the 23-byte
+designator.
 
-## The "self-introspection" weird corner
+### Why this must work — the catastrophic alternative
 
-A delegated EOA A's bytecode (T's code) can call CODESIZE on itself
-to learn its own implementation length. Then call EXTCODESIZE on
-itself (via ADDRESS opcode + EXTCODESIZE) to discover it's the
-designator length 23.
+If any client incorrectly loaded the **designator** as the
+frame's executing code:
+
+1. The first byte read by the interpreter is `0xef`.
+2. Per EIP-3541, `0xef` is reserved as the lead byte of EOF
+   contracts; outside an EOF context it is **invalid**.
+3. The frame aborts with `InvalidOpcode`.
+4. The entire `CALL A` returns 0 / failure.
+5. Every type-4 transaction's intended delegation behaviour
+   (the whole point of EIP-7702) breaks.
+
+This means the asymmetry is not just "consensus uniform" but
+"functionally required for EIP-7702 to work at all". The fact
+that EIP-7702 demonstrably operates in production confirms it.
+
+### Self-introspection corner
+
+A target `T` running as the executing code of delegated EOA `A`
+can compare `CODESIZE` to `EXTCODESIZE(this)` to detect that
+it's running as a delegation:
 
 ```solidity
-// Inside T's code, executing as A:
-uint256 myCodeSize = CODESIZE();         // = len(T's code)
-uint256 myExtCodeSize = EXTCODESIZE(this); // = 23
-require(myCodeSize != myExtCodeSize, "I'm delegated!");
+// Inside T, executing as A:
+uint256 myCodeSize    = msg.codesize;       // = len(T's code)
+uint256 myExtCodeSize = address(this).code.length; // = 23
+if (myCodeSize != myExtCodeSize) {
+    // I'm executing as a delegated EOA.
+}
 ```
 
-This pattern allows T's code to detect "I'm executing as a delegated
-EOA, not as a directly-deployed contract". Useful for context-aware
-behavior.
+This pattern lets `T` adapt its behaviour to "I am a deployed
+contract" vs "I am the implementation of a delegated EOA". All
+six clients support this pattern uniformly.
 
-## Cross-cuts
+### Cross-cuts with prior audits
 
-### with #79 (EXTCODE* on delegated)
+- **Item #79 (EXTCODE* on delegated)** confirmed `EXTCODE*`
+  surfaces the 23-byte designator. This audit's H3 piggybacks
+  on that result.
+- **Item #82 (delegation cycles A→B→A)**: when the dispatcher
+  resolves `A`'s designator it looks up `B`'s code; if `B` is
+  also a delegation (`0xef0100 || A`), per spec only **one**
+  level is followed (geth's comment at line 647: *"Note we
+  only follow one level of delegation."*). The frame's
+  executing code becomes the second 23-byte designator —
+  starting with `0xef` — and the first opcode aborts the frame.
+  Item #82 confirmed this single-hop semantics across all six
+  clients.
+- **Item #83 (executing-account identity)**: confirmed
+  `ADDRESS` returns `A` (not target) inside delegated
+  execution. Combined with this audit: a contract can detect
+  "I'm `A` executing target's code" by comparing `ADDRESS`,
+  `CODESIZE`, and `EXTCODESIZE(ADDRESS)`.
+- **Item #102 (DELEGATECALL into delegated)**: under
+  `DELEGATECALL A`, the caller's storage context is preserved,
+  but `A`'s designator is still resolved → target's code runs
+  in the caller's frame. So `CODESIZE` reflects target's
+  code; `ADDRESS` reflects the **original** caller (because
+  `DELEGATECALL` preserves context). The same dual-view
+  asymmetry is in effect.
 
-#79 confirmed EXTCODE* surfaces the 23-byte designator. This audit
-(#146) confirms CODE* surfaces T's executing code. Together: the
-dual-perspective is intentional and uniform.
+## Empirical tests
 
-### with #82 (delegation cycles)
+### F1 — Mainline canonical
 
-For circular A→B→A: CALL A → resolves designator → loads B's code
-(which is `0xef0100 || A`, another designator). The frame's
-executing code = `0xef0100 || A` = 23 bytes starting with 0xef.
-Execution: 0xef = INVALID opcode → frame aborts.
+- **F1.1** *(priority — `CODESIZE` inside delegated `CALL`)*.
+  - **Pre-state:** Deploy target `T` with a known code length
+    (e.g. 1000 bytes). Issue an EIP-7702 auth delegating EOA
+    `A` to `T`. Sender has gas.
+  - **Trigger:** Tx that `CALL`s `A` with calldata triggering
+    `CODESIZE`.
+  - **Per-client expected outcome:** Stack returns 1000 (= length
+    of `T`'s code) on every client.
+  - **Divergence claim:** none expected.
 
-CODESIZE inside this aborted frame would return 23 (designator
-length), but the opcode never executes because 0xef aborts first.
+- **F1.2** *(priority — `CODECOPY` inside delegated `CALL`)*.
+  Same setup. `CODECOPY(0, 0, 1000)` copies T's bytes into
+  memory verbatim. Hash the copied region; compare across all
+  six clients.
 
-### with #102 (DELEGATECALL into delegated)
+- **F1.3** *(`EXTCODESIZE(A)` from a caller)*. Returns 23
+  (per item #79). All six.
 
-Per #102, DELEGATECALL A: caller's storage context, A's resolved
-code (T's). Inside this frame: CODESIZE = len(T's code). ADDRESS
-returns CALLER's address (DELEGATECALL preserves caller context).
+- **F1.4** *(self-introspection comparison)*. `T`'s code emits
+  `CODESIZE - EXTCODESIZE(ADDRESS)` as a log. Expected:
+  `len(T.code) - 23` (positive on every typical `T`). Verifies
+  that the dual view holds simultaneously inside one frame.
 
-So under DELEGATECALL: CODESIZE differs from EXTCODESIZE(ADDRESS),
-because ADDRESS = caller (different from A whose code we're
-executing).
+### F2 — Adversarial / edge cases
 
-### with #83 (executing-account identity)
+- **F2.1** *(priority — target's code happens to be 23 bytes)*.
+  Edge case where `CODESIZE = EXTCODESIZE = 23` coincidentally.
+  The values match but for different reasons — both are
+  correct. Verifies neither side accidentally re-uses the other's
+  source.
 
-#83 confirmed ADDRESS opcode returns A's address (not T's) inside
-delegated execution. This audit confirms CODE* opcodes surface T's
-code. The combination: ADDRESS=A, CODESIZE=len(T's code) — a
-contract can detect "I'm A executing T's code" by comparing.
+- **F2.2** *(`CODECOPY` past target's code length)*. Reads zero
+  bytes for the out-of-range portion (standard EVM behaviour).
+  All six.
 
-## Fuzzing vectors
-
-### T1 — Mainline canonical
-
-- **T1.1 (priority — CODESIZE inside delegated CALL).** Deploy T
-  with code length 1000 bytes. Delegate A→T. CALL A with calldata
-  that triggers CODESIZE. Expected: 1000. All six.
-
-- **T1.2 (priority — CODECOPY inside delegated CALL).** Same setup.
-  CODECOPY copies T's bytes to memory. Verify byte-for-byte match
-  across six.
-
-- **T1.3 (EXTCODESIZE on delegated A).** From caller. Expected: 23
-  (per #79).
-
-### T2 — Adversarial probes
-
-- **T2.1 (priority — T's code happens to be 23 bytes).** Edge case
-  where CODESIZE = EXTCODESIZE = 23 coincidentally. The asymmetry
-  collapses but both values are correct.
-
-- **T2.2 (priority — CODECOPY past T's code length).** Reads zero
-  bytes (per standard EVM behavior). All six.
-
-- **T2.3 (delegated chain CALL A → CALL B (delegated to U)).**
-  CODESIZE inside U's execution = len(U's code), not B's designator.
+- **F2.3** *(`CALL A` where `A→B` and `B` is also delegated to
+  `U`)*. Per item #82, only one level of delegation is followed:
+  the frame loads `B`'s code, which is `0xef0100 || U` (another
+  designator). The first byte `0xef` aborts with `InvalidOpcode`
+  on every client. `CODESIZE` would return 23 if it ever
+  executed; in practice the abort prevents that.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients correctly load T's code
-into the call frame on CALL to delegated EOA A. The dual-perspective
-asymmetry is uniformly preserved:
-- CODE* (executing code): returns T's bytecode.
-- EXTCODE* (stored code on A): returns 23-byte designator.
+**Hypothesis disconfirmed across H1–H4.** All six clients
+correctly resolve EIP-7702 designators in the call dispatcher
+and load the **target**'s code into the new frame. The
+dual-perspective asymmetry is uniformly preserved:
 
-This is **load-bearing for EIP-7702 to function at all**. If any
-client incorrectly loaded the designator as executing code, the first
-byte (0xef) would abort all delegated CALLs. The fact that mainnet
-Pectra works confirms uniformity at runtime.
+- `CODE*` reads the executing code → target's bytecode.
+- `EXTCODE*` reads stored code → the 23-byte designator.
 
-The asymmetry enables introspection patterns: T's code can detect
-whether it's executing as a deployed contract or as a delegated EOA
-by comparing CODESIZE vs EXTCODESIZE(ADDRESS).
+This asymmetry is **load-bearing for EIP-7702 to function at
+all**. A divergence would mean the first byte of executing code
+(`0xef`) trips EIP-3541 and aborts every delegated `CALL`. The
+fact that mainnet-Prague has been running successfully confirms
+runtime uniformity; this audit confirms the same via source
+review.
 
-No code changes warranted.
+The split is enforced architecturally: each client has a
+delegation-aware resolver (`resolveCode` in geth/erigon, alloy's
+`Bytecode::Eip7702` for revm, `MessageFrame.code` setup in
+besu, `CodeInfoRepository.TryGetDelegation` in nethermind,
+`get_authorized_code` in ethrex) that feeds the frame's
+executing code, while the stored-code accessors (`GetCode`,
+`getCode`, etc.) are deliberately not delegation-aware so that
+`EXTCODE*` continues to surface the designator.
 
-## Adjacent untouched Prague-active consensus paths
-
-1. **EIP-3675 difficulty=0 nonce=0 ommers-empty enforcement**.
-2. **Tx-pool blob admission cap** — proposer-side.
-3. **secp256k1 curve edge cases** — out of pure consensus.
+Cross-cuts with #79 (`EXTCODE*`), #82 (cycles), #83 (`ADDRESS`),
+and #102 (`DELEGATECALL`) all consistent. F1.1 (`CODESIZE`
+inside delegated `CALL`) is the canonical happy-path test;
+F1.4 (self-introspection comparison) is the strongest
+end-to-end verification that both views coexist correctly
+inside a single frame.
