@@ -19,3 +19,6 @@
 [submodule "reth"]
 	path = reth
 	url = https://github.com/paradigmxyz/reth
+[submodule "EIPs"]
+	path = EIPs
+	url = https://github.com/ethereum/EIPs.git
