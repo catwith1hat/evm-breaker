@@ -1,57 +1,391 @@
-# Item #85 — ECRECOVER 127-byte input padding (S6.1)
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [33]
+eips: [EIP-2]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-found-on-padding + **potential-divergence-flagged** on v-validation — audited 2026-04-22.
+# 85: ECRECOVER 127-byte input padding and v-byte validation at Prague/Osaka
+
+## Summary
+
+Six-client audit of the ECRECOVER precompile (address `0x01`)
+input-padding and v-byte validation paths under
+shorter-than-128-byte calldata at the Prague/Osaka (Fusaka EL)
+target. Spec: ECRECOVER takes a 128-byte input layout
+`[msg(32) | pad(31) | v(1) | r(32) | s(32)]`. Inputs shorter
+than 128 bytes must be **right-padded with zeros** to 128
+bytes; inputs longer than 128 bytes are truncated (only the
+first 128 bytes matter). The 127-byte case is the canonical
+adversarial probe: the last byte of `s` becomes `0` after
+padding, silently changing the signature. Every client must
+arrive at the same padded byte sequence.
+
+Six structurally distinct padding primitives, all
+observationally equivalent:
+
+| Client      | Primitive                                                              | Backing memory                            |
+|-------------|------------------------------------------------------------------------|-------------------------------------------|
+| revm/reth   | `right_pad::<128>(input)` returning `Cow<[u8; 128]>`                   | `[0u8; 128]` + `copy_from_slice`          |
+| geth        | `common.RightPadBytes(input, 128)`                                     | `make([]byte, 128)` + `copy`              |
+| erigon      | `common.RightPadBytes(input, 128)` (forked helper, byte-identical)     | `make([]byte, 128)` + `copy`              |
+| besu        | `Bytes.wrap(input, MutableBytes.create(128 - size))` concatenation     | tuweni `Bytes` + `MutableBytes`           |
+| nethermind  | `stackalloc byte[128]` + `Span.CopyTo`                                 | CLR-zeroed stack buffer                   |
+| ethrex      | `fill_with_zeros(calldata, 128)` via `Vec::resize(128, 0)`             | heap `Vec<u8>`                            |
+
+All six right-pad with zero bytes, pad to exactly 128 bytes,
+and ignore trailing bytes for `len > 128`. v-byte validation
+is uniformly strict (`v ∈ {27, 28}` after the `[32..63)` zero
+check) across five of six clients. besu's *default* (Bouncy
+Castle) path is equivalent — rejects via `SECPSignature.create`
+throwing `IllegalArgumentException` on `recId ∉ {0, 1}`. besu's
+*native* (libsecp256k1 JNI) path at
+`ECRECPrecompiledContract.java:150-166` does NOT have an
+explicit `recId ∈ {0, 1}` guard before the JNI call — the v-byte
+validation depends on `LibSecp256k1JNI.ecrecover`'s rejection
+behaviour for `recId = 2 || 3`, which is not visible from the
+besu repo. This is the same finding as the prior audit and
+remains flagged as an out-of-band fuzzing target rather than a
+padding-related concern.
+
+Status `source-code-reviewed`, impact `none` for the padding
+surface. Osaka introduces no change.
 
 ## Question
 
-EIP / Yellow Paper: ECRECOVER takes a 128-byte input laid out as:
+For the ECRECOVER precompile at the Fusaka EL fork target, do
+all six clients agree on:
 
-```
-[0..32)   msg     — 32-byte message hash
-[32..63)  pad     — must be zero
-[63]      v       — recovery byte (27 or 28)
-[64..96)  r       — 32-byte signature scalar
-[96..128) s       — 32-byte signature scalar
-```
-
-Spec: inputs shorter than 128 bytes must be **right-padded with zeros to 128 bytes**; inputs longer than 128 bytes are truncated (only the first 128 bytes matter). The 127-byte case is interesting because the last byte of `s` becomes `0` after padding, silently changing the signature — every client must arrive at the same padded byte sequence or the recovered address forks.
-
-The probe from WORKLOG.md:727 is a signed message where the sender produces a valid 128-byte (hash, v, r, s) and then truncates to 127 bytes. Each client must interpret the truncated input as `[orig[0..127] || 0x00]`.
-
-Implementation paths differ across clients:
-- **revm** — `right_pad::<128>` helper returning `Cow<[u8; 128]>`.
-- **go-ethereum** — `common.RightPadBytes(input, 128)`.
-- **erigon** — inherits `common.RightPadBytes`.
-- **besu** — `Bytes.wrap(input, MutableBytes.create(128 - size))`.
-- **nethermind** — `stackalloc byte[128]` + `CopyTo`.
-- **ethrex LEVM** — `fill_with_zeros(calldata, 128)` (Vec resize).
-
-Six different primitives. An off-by-one in position (left-pad vs right-pad, padding-past-32 vs padding-past-128, padding-with-nonzero byte) would each diverge on the 127-byte vector.
+  1. Inputs `< 128` bytes are right-padded with zero bytes to
+     exactly 128 bytes (NOT left-padded, NOT padded to a
+     different length, NOT padded with non-zero filler)?
+  2. Inputs `>= 128` bytes are truncated to the first 128 bytes
+     for parsing (trailing bytes ignored)?
+  3. Empty input (`len == 0`) produces 128 zero bytes ⇒ all
+     fields zero ⇒ rejected via the v-byte check?
+  4. v-byte validation: `input[32..63]` must be all zeros AND
+     `input[63] ∈ {27, 28}` (strict)?
+  5. The 127-byte probe (a valid 128-byte signature truncated
+     to 127 bytes) produces the **same** recovered address (or
+     the same empty result) across all six clients?
+  6. Padding happens BEFORE the zero-check / v-check /
+     signature-validity checks?
+  7. Osaka introduces no change to ECRECOVER input semantics?
 
 ## Hypotheses
 
-- H1: Every client right-pads (zero-fills trailing bytes), not left-pads.
-- H2: Every client pads to exactly 128 bytes (not 64, not 96, not "just enough").
-- H3: Every client fills with `0x00` bytes (not `0xFF`, not uninitialized memory).
-- H4: Every client handles the `len >= 128` case by using the first 128 bytes only (ignoring trailing bytes).
-- H5: Every client handles the empty-input case (`len == 0`) by producing 128 zero bytes.
-- H6: Padding happens **before** the `[32..63)` zero-check, `v ∈ {27,28}` check, and r/s validity checks — so a 127-byte input that happens to be a valid signature of a message with `s` ending in `0x00` recovers the expected address.
+- **H1.** Every client right-pads (zero-fills trailing bytes),
+  not left-pads. The 127-byte input has byte 127 set to zero
+  after padding.
+- **H2.** Every client pads to exactly 128 bytes (not 64, not
+  96, not "just enough for the field accessed").
+- **H3.** Every client fills with `0x00` bytes (not `0xFF`,
+  not uninitialized memory).
+- **H4.** Every client handles `len >= 128` by using only the
+  first 128 bytes (slicing or `Cow::Borrowed`-then-truncate).
+- **H5.** Every client handles empty input (`len == 0`) by
+  producing 128 zero bytes — which then fail the v-byte check
+  (`v == 0` is not in `{27, 28}`).
+- **H6.** Every client performs padding BEFORE the zero-check
+  and v-byte check, so the validation operates on the padded
+  bytes.
+- **H7.** v-byte validation rejects `v ∉ {27, 28}` strictly
+  in all six. besu's *default* (Bouncy Castle) path rejects via
+  `SECPSignature.create(...)` throwing on recId ∉ {0, 1};
+  besu's *native* path lacks an explicit guard, with v-byte
+  validation effectively delegated to the libsecp256k1 JNI
+  wrapper.
+- **H8.** Osaka introduces no change.
 
 ## Findings
 
-All six clients satisfy H1–H6 on the padding path. No divergence found on padding.
+### geth
 
-One tangential finding flagged for separate follow-up: **besu's native-secp256k1 path lacks an explicit `v ∈ {27,28}` guard** before calling `LibSecp256k1JNI.ecrecover`. This is not a padding concern, but it's adjacent to S6.1 and worth recording.
+geth's ECRECOVER precompile is in
+`core/vm/contracts.go:285-320`:
+
+```go
+type ecrecover struct{}
+
+func (c *ecrecover) RequiredGas(input []byte) uint64 {
+    return params.EcrecoverGas
+}
+
+func (c *ecrecover) Run(input []byte) ([]byte, error) {
+    const ecRecoverInputLength = 128
+
+    input = common.RightPadBytes(input, ecRecoverInputLength)
+    // "input" is (hash, v, r, s), each 32 bytes
+    // but for ecrecover we want (r, s, v)
+
+    r := new(big.Int).SetBytes(input[64:96])
+    s := new(big.Int).SetBytes(input[96:128])
+    v := input[63] - 27
+
+    // tighter sig s values input homestead only apply to tx sigs
+    if bitutil.TestBytes(input[32:63]) || !crypto.ValidateSignatureValues(v, r, s, false) {
+        return nil, nil
+    }
+    var sig [65]byte
+    copy(sig[:], input[64:128])
+    sig[64] = v
+    pubKey, err := crypto.Ecrecover(input[:32], sig[:])
+    if err != nil {
+        return nil, nil
+    }
+
+    return common.LeftPadBytes(crypto.Keccak256(pubKey[1:])[12:], 32), nil
+}
+```
+
+Padding helper at `common/bytes.go:107-117`:
+
+```go
+// RightPadBytes zero-pads slice to the right up to length l.
+func RightPadBytes(slice []byte, l int) []byte {
+    if l <= len(slice) {
+        return slice
+    }
+
+    padded := make([]byte, l)
+    copy(padded, slice)
+
+    return padded
+}
+```
+
+For 127-byte input: `l = 128, len = 127`, so
+`padded := make([]byte, 128)` (Go zero-initializes) then
+`copy(padded, slice)` writes 127 bytes at offsets 0..126.
+Position 127 stays zero. ✓ H1, H2, H3.
+
+For `len >= 128`: `l <= len(slice)` → returns input unchanged.
+Subsequent slicing `input[64:96]`, `input[96:128]`,
+`input[63]`, `input[32:63]` operates only on the first 128
+bytes; trailing bytes never accessed. ✓ H4.
+
+v-byte validation: `v := input[63] - 27` (Go byte subtraction
+wraps modulo 256). `crypto.ValidateSignatureValues(v, r, s, false)`
+at `crypto/crypto.go` requires `v ∈ {0, 1}` — equivalent to
+`input[63] ∈ {27, 28}`. `bitutil.TestBytes(input[32:63])`
+returns true if any of the 31 bytes is non-zero ⇒ rejected. ✓
+H4, H7.
+
+### besu
+
+besu's ECRECOVER precompile in
+`evm/src/main/java/org/hyperledger/besu/evm/precompile/ECRECPrecompiledContract.java`
+has TWO execution paths gated by `signatureAlgorithm.isNative() && isK1PrecompileSpecificNativeAvailable()`:
+
+```java
+// ECRECPrecompiledContract.java:79-133 (computePrecompile)
+public PrecompileContractResult computePrecompile(
+    final Bytes input, @NotNull final MessageFrame messageFrame) {
+    final int size = input.size();
+    final Bytes safeInput =
+        size >= 128 ? input : Bytes.wrap(input, MutableBytes.create(128 - size));
+    // Note that the Yellow Paper defines v as the next 32 bytes (so 32..63). Yet, v is a simple
+    // byte in ECDSARECOVER and the Yellow Paper is not very clear on this mismatch, but it appears
+    // it is simply the last byte of those 32 bytes that needs to be used. It does appear we need
+    // to check the rest of the bytes are zero though.
+    if (!safeInput.slice(32, 31).isZero()) {
+        return PrecompileContractResult.success(Bytes.EMPTY);
+    }
+
+    // ... cache lookup ...
+
+    Bytes resultBytes;
+    if (signatureAlgorithm.isNative() && isK1PrecompileSpecificNativeAvailable()) {
+        resultBytes = computeK1Native(safeInput);
+    } else {
+        resultBytes = computeDefault(safeInput);
+    }
+    // ... cache store ...
+    return res.cachedResult();
+}
+```
+
+Padding at line 82-83: `Bytes.wrap(input, MutableBytes.create(128 - size))`
+concatenates the input with a zero-filled `MutableBytes` of size
+`128 - size` — yielding a 128-byte `Bytes` with positions
+`size..127` zero. For 127-byte input: `MutableBytes.create(1)`
+is one zero byte; the wrapped `Bytes` has byte 127 = 0.
+
+For `size >= 128`: `safeInput = input` (no copy). Subsequent
+`safeInput.slice(32, 31)`, `safeInput.get(63)`,
+`safeInput.slice(64, 64)`, `safeInput.slice(96, 32)` all read
+within the first 128 bytes; trailing bytes ignored. ✓ H4.
+
+For `size = 0`: `MutableBytes.create(128)` is 128 zero bytes;
+`Bytes.wrap(Bytes.EMPTY, ...)` produces 128-byte all-zero. ✓
+H5.
+
+Default (Bouncy Castle) path at lines 168-196:
+
+```java
+private Bytes computeDefault(final Bytes safeInput) {
+    try {
+        final Bytes32 messageHash = Bytes32.wrap(safeInput, 0);
+        final int recId = safeInput.get(63) - V_BASE;
+        final BigInteger r = safeInput.slice(64, 32).toUnsignedBigInteger();
+        final BigInteger s = safeInput.slice(96, 32).toUnsignedBigInteger();
+
+        final SECPSignature signature;
+        signature = signatureAlgorithm.createSignature(r, s, (byte) recId);
+        // SECPSignature.create rejects recId != 0 && recId != 1 via IllegalArgumentException
+
+        final Optional<SECPPublicKey> recovered =
+            signatureAlgorithm.recoverPublicKeyFromSignature(messageHash, signature);
+        if (recovered.isEmpty()) {
+            return Bytes.EMPTY;
+        } else {
+            // ... keccak hash + slice + return ...
+        }
+    } catch (final IllegalArgumentException e) {
+        return Bytes.EMPTY;
+    }
+}
+```
+
+The `signatureAlgorithm.createSignature(r, s, (byte) recId)`
+call inside `try` throws `IllegalArgumentException` when
+`recId != 0 && recId != 1`; the `catch` returns `Bytes.EMPTY`.
+Equivalent to the strict-v check in the other five clients.
+
+Native (libsecp256k1) path at lines 149-166:
+
+```java
+private Bytes computeK1Native(final Bytes safeInput) {
+    final Bytes32 messageHash = Bytes32.wrap(safeInput, 0);
+    final int recId = safeInput.get(63) - V_BASE;
+    final byte[] sigBytes = safeInput.slice(64, 64).toArrayUnsafe();
+
+    final LibSecp256k1JNI.ECRecoverResult ecres =
+        LibSecp256k1JNI.ecrecover(messageHash.toArrayUnsafe(), sigBytes, recId);
+
+    if (!(ecres.status() == 0) || ecres.publicKey().isEmpty()) {
+        return Bytes.EMPTY;
+    } else {
+        // ... keccak hash + slice + return ...
+    }
+}
+```
+
+There is **no explicit `recId ∈ {0, 1}` guard** before the JNI
+call. `recId = safeInput.get(63) - V_BASE = input[63] - 27`,
+which can be any signed-byte value. The behaviour on
+`recId ∉ {0, 1}` is determined by `LibSecp256k1JNI.ecrecover`.
+If the JNI wrapper internally rejects (returning `status != 0`),
+besu's native path is equivalent to the default path; if it
+returns a recovered key, besu's native path diverges from the
+other five clients.
+
+The `[32..63)` zero check at line 88 still fires before either
+compute path — so reaching `computeK1Native` with
+`recId ∉ {0, 1}` requires `input[63] ∉ {27, 28}` AND the
+preceding 31 bytes all zero. Inputs satisfying both
+constraints (e.g., `input[63] = 0x1D` for v=29) are
+straightforward to construct.
+
+This is the same finding flagged in the prior audit. It
+remains an out-of-band fuzzing target rather than a
+padding-related divergence.
+
+### erigon
+
+erigon's ECRECOVER precompile in
+`execution/vm/contracts.go:319-354` is byte-for-byte identical
+to geth's, with `uint256.Int` substituted for `big.Int` and
+`crypto.TransactionSignatureIsValid` (with `allowPreEip2s=true`)
+substituted for `crypto.ValidateSignatureValues(... false)`:
+
+```go
+type ecrecover struct{}
+
+func (c *ecrecover) RequiredGas(input []byte) uint64 {
+    return params.EcrecoverGas
+}
+
+func (c *ecrecover) Run(input []byte) ([]byte, error) {
+    const ecRecoverInputLength = 128
+
+    input = common.RightPadBytes(input, ecRecoverInputLength)
+    // "input" is (hash, v, r, s), each 32 bytes
+
+    r := new(uint256.Int).SetBytes(input[64:96])
+    s := new(uint256.Int).SetBytes(input[96:128])
+    v := input[63] - 27
+
+    // tighter sig s values input homestead only apply to txn sigs
+    if bitutil.TestBytes(input[32:63]) || !crypto.TransactionSignatureIsValid(v, r, s, true /* allowPreEip2s */) {
+        return nil, nil
+    }
+    var sig [65]byte
+    copy(sig[:], input[64:128])
+    sig[64] = v
+    pubKey, err := crypto.Ecrecover(input[:32], sig[:])
+    if err != nil {
+        return nil, nil
+    }
+
+    return common.LeftPadBytes(crypto.Keccak256(pubKey[1:])[12:], 32), nil
+}
+```
+
+Padding helper at `erigon/common/bytes.go:97-106` is identical
+to geth's: `make([]byte, l)` (Go zero-init) and
+`copy(padded, slice)`.
+
+The `allowPreEip2s` parameter relaxes the EIP-2 high-s
+rejection (allows s > N/2) — relevant for legacy transaction
+signature recovery but not for the padding audit. v-byte
+semantics are identical.
 
 ### revm
 
-`revm/crates/precompile/src/secp256k1.rs:40`:
+revm's ECRECOVER precompile is in
+`crates/precompile/src/secp256k1.rs:35-56`:
+
 ```rust
-let input = right_pad::<128>(input);
+pub fn ec_recover_run(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+    const ECRECOVER_BASE: u64 = 3_000;
+
+    if ECRECOVER_BASE > gas_limit {
+        return Err(PrecompileHalt::OutOfGas);
+    }
+
+    let input = right_pad::<128>(input);
+
+    // `v` must be a 32-byte big-endian integer equal to 27 or 28.
+    if !(input[32..63].iter().all(|&b| b == 0) && matches!(input[63], 27 | 28)) {
+        return Ok(EthPrecompileOutput::new(ECRECOVER_BASE, Bytes::new()));
+    }
+
+    let msg = <&B256>::try_from(&input[0..32]).unwrap();
+    let recid = input[63] - 27;
+    let sig = <&B512>::try_from(&input[64..128]).unwrap();
+
+    let res = crypto().secp256k1_ecrecover(&sig.0, recid, &msg.0).ok();
+    let out = res.map(|o| o.to_vec().into()).unwrap_or_default();
+    Ok(EthPrecompileOutput::new(ECRECOVER_BASE, out))
+}
 ```
 
-Helper at `revm/crates/precompile/src/utilities.rs:25-33`:
+Padding helper at `crates/precompile/src/utilities.rs:25-33`:
+
 ```rust
+/// Right-pads the given slice with zeroes until `LEN`.
+///
+/// Returns the first `LEN` bytes if it does not need padding.
+#[inline]
 pub fn right_pad<const LEN: usize>(data: &[u8]) -> Cow<'_, [u8; LEN]> {
     if let Some(data) = data.get(..LEN) {
         Cow::Borrowed(data.try_into().unwrap())
@@ -63,157 +397,92 @@ pub fn right_pad<const LEN: usize>(data: &[u8]) -> Cow<'_, [u8; LEN]> {
 }
 ```
 
-For 127-byte input: `data.get(..128)` returns `None`, falls to the owned path. `padded = [0; 128]` (zero-initialized). `padded[..127].copy_from_slice(data)` writes 127 bytes starting at offset 0 — position 127 stays `0x00`.
+Two branches:
+- `data.get(..LEN)`: returns `Some(&data[..LEN])` if
+  `data.len() >= LEN`, else `None`. For `len >= 128`:
+  `Cow::Borrowed` slice of the first 128 bytes — trailing
+  bytes silently discarded. ✓ H4.
+- For `len < 128`: `Cow::Owned([0u8; 128])` then
+  `padded[..data.len()].copy_from_slice(data)` writes
+  `data.len()` bytes starting at offset 0; positions
+  `data.len()..128` stay zero. ✓ H1, H2, H3.
 
-For `len >= 128`: `data.get(..128)` returns `Some(&data[..128])` — Borrowed slice, first 128 bytes only. Trailing bytes silently discarded. ✓ H4
+For 127-byte input: `data.get(..128)` returns `None`; falls to
+the owned path; `padded[..127].copy_from_slice(&data)` writes
+127 bytes; position 127 stays zero.
 
-Then `input[63]` checked explicitly: `matches!(input[63], 27 | 28)` (line 43) — strict v-byte check independent of padding.
+For empty input: `padded[..0].copy_from_slice(&[])` is a
+no-op; all 128 bytes are zero. ✓ H5.
 
-### go-ethereum
+v-byte validation: combined predicate
+`input[32..63].iter().all(|&b| b == 0) && matches!(input[63], 27 | 28)`
+— strict zero check on the 31 leading v-field bytes plus
+strict equality on byte 63. ✓ H4, H6.
 
-`go-ethereum/core/vm/contracts.go:291-319`:
-```go
-func (c *ecrecover) Run(input []byte) ([]byte, error) {
-    const ecRecoverInputLength = 128
-    input = common.RightPadBytes(input, ecRecoverInputLength)
-    // ...
-    r := new(big.Int).SetBytes(input[64:96])
-    s := new(big.Int).SetBytes(input[96:128])
-    v := input[63] - 27
-    if bitutil.TestBytes(input[32:63]) || !crypto.ValidateSignatureValues(v, r, s, false) {
-        return nil, nil
-    }
-    // ...
-}
-```
+reth wires this revm via the standard reuse pattern; no
+overrides.
 
-Helper at `go-ethereum/common/bytes.go:108-117`:
-```go
-func RightPadBytes(slice []byte, l int) []byte {
-    if l <= len(slice) { return slice }
-    padded := make([]byte, l)    // zero-initialized
-    copy(padded, slice)           // copy from offset 0
-    return padded
-}
-```
+### ethrex
 
-For 127-byte input: `l=128 > len=127`, so `padded := make([]byte, 128)` (all zeros), `copy(padded, slice)` copies 127 bytes into positions 0..126; position 127 stays 0. ✓ H1, H2, H3
+ethrex's ECRECOVER precompile is in
+`crates/vm/levm/src/precompiles.rs:456-505`:
 
-For `len >= 128`: `RightPadBytes` returns `input` unchanged; only `input[64:96]`, `input[96:128]`, `input[63]`, `input[32:63]` accessed downstream — trailing bytes past 128 ignored. ✓ H4
-
-v-validation: `crypto.ValidateSignatureValues(v, ...)` at `go-ethereum/crypto/crypto.go:250` requires `v == 0 || v == 1` where `v = input[63] - 27`, so `input[63]` must be exactly 27 or 28 (byte subtraction wraps in Go, so `input[63] = 26` → `v = 255` fails the check). ✓
-
-### erigon
-
-`erigon/execution/vm/contracts.go:325-354` is byte-for-byte identical to geth:
-```go
-input = common.RightPadBytes(input, ecRecoverInputLength)
-r := new(uint256.Int).SetBytes(input[64:96])
-s := new(uint256.Int).SetBytes(input[96:128])
-v := input[63] - 27
-if bitutil.TestBytes(input[32:63]) || !crypto.TransactionSignatureIsValid(v, r, s, true /* allowPreEip2s */) {
-    return nil, nil
-}
-```
-
-Only difference: uses `uint256.Int` for r/s and `crypto.TransactionSignatureIsValid` with `allowPreEip2s=true` (permissive s-value). The `v == 0 || v == 1` guard at `erigon/common/crypto/crypto.go:297` is equivalent to geth's.
-
-`erigon/common/bytes.go:97-106` — `RightPadBytes` identical to geth.
-
-### besu
-
-`besu/evm/src/main/java/org/hyperledger/besu/evm/precompile/ECRECPrecompiledContract.java:82-92`:
-```java
-final int size = input.size();
-final Bytes safeInput =
-    size >= 128 ? input : Bytes.wrap(input, MutableBytes.create(128 - size));
-if (!safeInput.slice(32, 31).isZero()) {
-    return PrecompileContractResult.success(Bytes.EMPTY);
-}
-```
-
-For 127-byte input: `size=127`, creates `MutableBytes.create(1)` (one zero byte) and concatenates via `Bytes.wrap(input, ...)` — yielding a 128-byte `Bytes` whose position 127 is `0x00`. ✓ H1, H2, H3
-
-For `size >= 128`: `safeInput = input` (no copy, no truncation). Downstream `safeInput.slice(32, 31)` reads byte range `[32..63)`, `safeInput.get(63)` reads byte 63, `safeInput.slice(64, 32)` reads `[64..96)`, `safeInput.slice(96, 32)` reads `[96..128)` — only the first 128 bytes are accessed. Trailing bytes past 128 are ignored. ✓ H4
-
-For `size = 0`: `Bytes.wrap(Bytes.EMPTY, MutableBytes.create(128))` = 128 zero bytes. ✓ H5
-
-**v-validation divergence (separate from padding):** besu has TWO execution paths:
-- *Default / Bouncy Castle* (`computeDefault`, line 171-198): calls `signatureAlgorithm.createSignature(r, s, (byte) recId)` → `SECPSignature.create(..., curveOrder)` which rejects `recId != 0 && recId != 1` via `IllegalArgumentException` (`SECPSignature.java:81-84`), caught and returned as empty. Equivalent to the other five clients.
-- *Native / libsecp256k1* (`computeK1Native`, line 149-168): calls `LibSecp256k1JNI.ecrecover(hash, sig, recId)` with whatever `recId = safeInput.get(63) - V_BASE` yields. There is **no explicit `recId ∈ {0,1}` guard** before the native call. If the underlying libsecp256k1 accepts `recId=2` or `recId=3` (mathematically valid, but EIP-reserved), besu's native path would return a non-empty recovered address while revm/geth/erigon/nethermind/ethrex return empty. Whether this *actually* forks depends on the `LibSecp256k1JNI.ecrecover` JNI wrapper (from `besu-native`), which I did not inspect. Flagged as a separate fuzzing target rather than folded into S6.1.
-
-### nethermind
-
-`nethermind/src/Nethermind/Nethermind.Evm.Precompiles/ECRecoverPrecompile.cs:29-63`:
-```csharp
-public Result<byte[]> Run(ReadOnlyMemory<byte> inputData, IReleaseSpec releaseSpec)
-{
-    return inputData.Length >= 128 ? RunInternal(inputData.Span) : RunInternal(inputData);
-}
-
-private Result<byte[]> RunInternal(ReadOnlyMemory<byte> inputData)
-{
-    Span<byte> inputDataSpan = stackalloc byte[128];
-    inputData.Span[..Math.Min(128, inputData.Length)]
-        .CopyTo(inputDataSpan[..Math.Min(128, inputData.Length)]);
-    return RunInternal(inputDataSpan);
-}
-
-private Result<byte[]> RunInternal(ReadOnlySpan<byte> inputDataSpan)
-{
-    ReadOnlySpan<byte> vBytes = inputDataSpan.Slice(32, 32);
-    if (!Bytes.AreEqual(_zero31, vBytes[..31]))
-        return Empty;
-    byte v = vBytes[31];
-    if (v != 27 && v != 28)
-        return Empty;
-    ReadOnlySpan<byte> message = inputDataSpan[..32];
-    ReadOnlySpan<byte> signature = inputDataSpan.Slice(64, 64);
-    byte recoveryId = Signature.GetRecoveryId(v);
-    return Recover(signature, recoveryId, message);
-}
-```
-
-For 127-byte input: `inputData.Length < 128`, dispatched to `RunInternal(ReadOnlyMemory<byte>)`. `stackalloc byte[128]` zero-initializes 128 bytes on the stack (CLR guarantee). `inputData.Span[..127].CopyTo(inputDataSpan[..127])` copies 127 bytes to offsets 0..126; position 127 stays `0x00`. ✓ H1, H2, H3
-
-For `len >= 128`: uses `inputData.Span` directly (no allocation); subsequent `Slice(32, 32)`, `[..32]`, `Slice(64, 64)` only touch the first 128 bytes. ✓ H4
-
-For `len = 0`: copies 0 bytes into the zeroed stack buffer → 128 zeros. ✓ H5
-
-v-validation: explicit `if (v != 27 && v != 28) return Empty` — strict. ✓
-
-### ethrex LEVM
-
-`ethrex/crates/vm/levm/src/precompiles.rs:456-511`:
 ```rust
+/// ## ECRECOVER precompile.
+/// Elliptic curve digital signature algorithm (ECDSA) public key recovery function.
+///
+/// Input is 128 bytes (padded with zeros if shorter):
+///   [0..32)  : keccak-256 hash (message digest)
+///   [32..64) : v (27 or 28)
+///   [64..128): r||s (64 bytes)
+///
+/// Returns the recovered address.
 pub fn ecrecover(
     calldata: &Bytes,
     gas_remaining: &mut u64,
     _fork: Fork,
     crypto: &dyn Crypto,
 ) -> Result<Bytes, VMError> {
-    // ...
+    use crate::gas_cost::ECRECOVER_COST;
+
+    increase_precompile_consumed_gas(ECRECOVER_COST, gas_remaining)?;
+
     const INPUT_LEN: usize = 128;
     const WORD: usize = 32;
-    let input = fill_with_zeros(calldata, INPUT_LEN);
-    let raw_hash: &[u8] = &input[0..WORD];
-    let raw_v: &[u8] = &input[WORD..WORD * 2];
-    let raw_sig: &[u8] = &input[WORD * 2..WORD * 2 + 64];
 
+    let input = fill_with_zeros(calldata, INPUT_LEN);
+
+    // ... raw_hash = &input[0..32], raw_v = &input[32..64], raw_sig = &input[64..128]
+
+    // EVM expects v ∈ {27, 28}. Anything else is invalid → empty return.
     let recid_byte: u8 = match u8::try_from(u256_from_big_endian(raw_v)) {
         Ok(27) => 0,
         Ok(28) => 1,
         _ => return Ok(Bytes::new()),
     };
-    // ...
+
+    let msg_hash: [u8; 32] = raw_hash.try_into().map_err(|_| InternalError::TypeConversion)?;
+    let sig: [u8; 64] = raw_sig.try_into().map_err(|_| InternalError::TypeConversion)?;
+
+    let pk_hash = match crypto.secp256k1_ecrecover(&sig, recid_byte, &msg_hash) {
+        Ok(h) => h,
+        Err(_) => return Ok(Bytes::new()),
+    };
+
+    // ... return as 32-byte address ...
 }
 ```
 
-Helper at `ethrex/crates/vm/levm/src/precompiles.rs:397-405`:
+Padding helper at `crates/vm/levm/src/precompiles.rs:397-405`:
+
 ```rust
+/// Pads the calldata with zeros up to a target length. If the calldata is already
+/// more than `target_len`, the excess bytes are kept.
+#[inline(always)]
 pub(crate) fn fill_with_zeros(calldata: &Bytes, target_len: usize) -> Bytes {
     if calldata.len() >= target_len {
-        return calldata.clone();  // Arc clone, cheap
+        // this clone is cheap (Arc)
+        return calldata.clone();
     }
     let mut padded_calldata = calldata.to_vec();
     padded_calldata.resize(target_len, 0);
@@ -221,69 +490,272 @@ pub(crate) fn fill_with_zeros(calldata: &Bytes, target_len: usize) -> Bytes {
 }
 ```
 
-For 127-byte input: `calldata.len() = 127 < 128`, so `padded_calldata.resize(128, 0)` appends one zero byte to position 127. ✓ H1, H2, H3
+For 127-byte input: `calldata.len() = 127 < 128`,
+`padded_calldata = calldata.to_vec()` (length 127),
+`padded_calldata.resize(128, 0)` appends one zero byte at
+position 127. ✓ H1, H2, H3.
 
-For `len >= 128`: returns full clone (still has trailing bytes). Downstream indexing uses `&input[0..32]`, `&input[32..64]`, `&input[64..128]` — trailing bytes ignored. ✓ H4
+For `len >= 128`: returns full clone (still has trailing
+bytes). Downstream indexing uses fixed slices
+(`&input[0..32]`, `&input[32..64]`, `&input[64..128]`) — only
+the first 128 bytes are accessed. Trailing bytes ignored. ✓
+H4.
 
-For `len = 0`: `padded_calldata` starts empty, resize(128, 0) → 128 zeros. ✓ H5
+For empty input: `padded_calldata` starts empty,
+resize(128, 0) → 128 zeros. ✓ H5.
 
-v-validation: reads the full 32-byte v field via `u256_from_big_endian(raw_v)`, then `u8::try_from(u256)`. `try_from` succeeds only if u256 fits in a u8 (i.e., bytes `[32..63)` are all zero AND byte 63 ≤ 255 always). Then matches strict `27 | 28`. Equivalent to the explicit zero-check + strict-byte pattern. ✓
+v-byte validation: reads the full 32-byte v field via
+`u256_from_big_endian(raw_v)`, then `u8::try_from(u256)`.
+`try_from` succeeds only if u256 fits in a u8, which by
+construction requires bytes `[32..63)` to be all zero AND byte
+63 to be valid. Then matches strict `27 | 28`; any other value
+returns empty. Equivalent to revm's combined predicate. ✓ H4,
+H6, H7.
 
-## Cross-client cross-reference
+### nethermind
 
-| property | revm | geth | erigon | besu | nethermind | ethrex LEVM |
-|----------|------|------|--------|------|------------|-------------|
-| padding call site | `right_pad::<128>(input)` | `common.RightPadBytes(input, 128)` | `common.RightPadBytes(input, 128)` | `Bytes.wrap(input, MutableBytes.create(128 - size))` | `stackalloc byte[128] + CopyTo` | `fill_with_zeros(calldata, 128)` |
-| backing primitive | `[0; 128]` + `copy_from_slice` | `make([]byte, 128)` + `copy` | `make([]byte, 128)` + `copy` | `Bytes.concatenate` + `MutableBytes.create(n)` (all zero) | stack + `CopyTo` | `Vec::resize(128, 0)` |
-| truncation when len>=128 | first 128 bytes (Borrowed) | no (extra ignored via slicing) | no (extra ignored via slicing) | no (extra ignored via slicing) | no (extra ignored via slicing) | no (extra ignored via slicing) |
-| v-byte check | `matches!(input[63], 27\|28)` | `v == 0 \|\| v == 1` (after `input[63]-27`) | `v == 0 \|\| v == 1` (after `input[63]-27`) | default: `SECPSignature.create` throws / native: **no explicit check** | `if v != 27 && v != 28 return Empty` | `match u8::try_from(u256)` vs `27\|28` |
-| [32..63) zero check | explicit iter all==0 | `bitutil.TestBytes` | `bitutil.TestBytes` | `safeInput.slice(32,31).isZero()` | `Bytes.AreEqual(_zero31, vBytes[..31])` | folded into u256→u8 try_from |
-| empty-input behavior | 128 zeros → v=0 → reject | 128 zeros → v=229 (wrap) → reject | 128 zeros → v=229 (wrap) → reject | 128 zeros → default path rejects via zero-r check | 128 zeros → v=0 → reject | 128 zeros → v=0 → reject |
+nethermind's ECRECOVER precompile is in
+`Nethermind.Evm.Precompiles/ECRecoverPrecompile.cs:40-74`:
 
-All six satisfy H1–H6. No structural difference that would produce different recovered-address outputs on the 127-byte probe.
+```csharp
+public Result<byte[]> Run(ReadOnlyMemory<byte> inputData, IReleaseSpec releaseSpec)
+{
+    Metrics.ECRecoverPrecompile++;
+    return inputData.Length >= 128 ? RunInternal(inputData.Span) : RunInternal(inputData);
+}
 
-## Fuzzing vectors
+private Result<byte[]> RunInternal(ReadOnlyMemory<byte> inputData)
+{
+    Span<byte> inputDataSpan = stackalloc byte[InputLength];
+    inputData.Span[..Math.Min(InputLength, inputData.Length)]
+        .CopyTo(inputDataSpan[..Math.Min(InputLength, inputData.Length)]);
 
-Mainline positive / negative controls:
+    return RunInternal(inputDataSpan);
+}
 
-- **E1.1 — canonical 127-byte probe.** Produce a valid 128-byte ECRECOVER input (known message+signature that recovers a known address), then submit the first 127 bytes. Expected output: a *different* address recovered from the padded-s signature (last byte of s forced to 0). All six clients must produce the **same** recovered address. Diverging implementations diverge here.
-- **E1.2 — 127-byte probe with original last byte already 0.** If the original input had `s[31] == 0x00`, the 127-byte truncation produces no observable change — the recovered address equals the original. Sanity check that no client has a "detect and special-case" path.
-- **E1.3 — 126-byte probe.** Last two bytes of s forced to 0. Exercises the multi-byte padding path.
-- **E1.4 — 64-byte probe.** Only msg + v-field bytes; r and s both zero-padded. Expected: all clients reject (r == 0 fails `checkInBounds` / `ValidateSignatureValues` / etc).
-- **E1.5 — 0-byte input.** All zeros. Expected: all clients return empty (v=0 fails strict check, r=0 also fails).
-- **E1.6 — 96-byte probe.** Only msg + v + r; s fully zero-padded. Expected: all clients reject on s==0.
-- **E1.7 — 127-byte input where byte 127 of original was 0xFF.** The most sensitive case: the original sig had s-last-byte = 0xFF; the truncated+padded version has s-last-byte = 0x00. Drastically different s → drastically different recovered address. All six must agree on the new recovered address.
-- **E1.8 — 128-byte exact input (control).** No padding happens. All six clients produce identical output (well-tested by EF GST suite).
-- **E1.9 — 129-byte input with garbage byte at position 128.** Extra byte must be ignored. Recovered address must equal the 128-byte case.
-- **E1.10 — 256-byte input.** Extra 128 bytes of arbitrary data. Must be ignored.
+private Result<byte[]> RunInternal(ReadOnlySpan<byte> inputDataSpan)
+{
+    ReadOnlySpan<byte> vBytes = inputDataSpan.Slice(32, 32);
 
-Priority adversarial vectors:
+    if (!Bytes.AreEqual(_zero31, vBytes[..31]))
+        return Empty;
 
-- **E2.1 (priority) — v = 29 (recId = 2) with 128-byte input.** Tests the besu-native-path v-validation gap. Build a signature where libsecp256k1 considers recId=2 valid (mathematically: y-coord high, x+N wrap). Submit with input[63]=29. Expected: revm / geth / erigon / nethermind / ethrex return empty. **If besu's native path returns a recovered address, this is a hard consensus divergence.** If besu's native path also returns empty (because `LibSecp256k1JNI` internally rejects recId>1), no divergence and the audit closes this gap. This is separate from S6.1's padding scope but lives one code-site away.
-- **E2.2 — v = 30 (recId = 3) with 128-byte input.** Same as E2.1 but probes the other high-recid value.
-- **E2.3 — v = 26 / v = 0 / v = 255 / v = 128 with 128-byte input.** Various invalid-v sanity checks. All must return empty.
-- **E2.4 — 127-byte input combined with `input[32..62]` nonzero.** Tests that the zero-check on bytes [32..63) catches malformed inputs independent of padding.
-- **E2.5 — 127-byte input where final byte of r is already 0 and final byte of s (position 127) gets padded.** Ensures r-parsing is unaffected by padding (only s should change).
+    byte v = vBytes[31];
 
-## Negative controls (guaranteed divergence if any client has the hypothetical bug)
+    if (v != 27 && v != 28)
+        return Empty;
 
-- **N1 — "left-pad instead of right-pad"**: a client that zero-pads the *front* of the input would parse byte 126 of the input as byte 127 (the last byte of s). Expected: E1.1 yields a different recovered address than the five correct clients.
-- **N2 — "pad-to-64-bytes" (wrong target length)**: a client that only padded up to 64 bytes would leave positions 65..127 uninitialized or mis-sliced. E1.4 would fail catastrophically.
-- **N3 — "skip padding when len < 128"**: a client that read `input[63]`, `input[64:96]`, `input[96:128]` directly on a 127-byte buffer would either panic (revm/ethrex), read out-of-bounds garbage (geth/erigon would OOB-panic), or return stale JIT memory (nethermind without stackalloc).
-- **N4 — "pad with 0xFF"**: trivially breaks all vectors; E1.5 would return a recovered address instead of empty.
+    ReadOnlySpan<byte> message = inputDataSpan[..32];
+    ReadOnlySpan<byte> signature = inputDataSpan.Slice(64, 64);
+    byte recoveryId = Signature.GetRecoveryId(v);
 
-## Notes on the shared-code risk surface
+    return Recover(signature, recoveryId, message);
+}
+```
 
-Two clients (geth, erigon) use *literally the same helper* (`common.RightPadBytes`) because erigon forked the helper. A bug in either would propagate to the other. Counterweight: the code is 6 lines and heavily exercised by the EF GST.
+Padding via `stackalloc byte[128]` at line 50 — the CLR
+guarantees `stackalloc` returns zero-initialized memory for
+managed code. Subsequent `CopyTo` writes the input bytes
+starting at offset 0; positions `inputData.Length..128` stay
+zero.
 
-The other four clients each have their own padding path with different underlying memory primitives (stack, Arc-shared, BigInteger boxing, `MutableBytes`). No shared risk surface between them and geth/erigon.
+For 127-byte input: `Math.Min(128, 127) = 127`,
+`inputData.Span[..127].CopyTo(inputDataSpan[..127])` — 127
+bytes copied; position 127 stays zero. ✓ H1, H2, H3.
 
-## Why fuzzing here is worth it
+For `len >= 128`: dispatched to
+`RunInternal(ReadOnlySpan<byte>)` directly with `inputData.Span`
+(no allocation, no copy); subsequent `Slice(32, 32)`, `[..32]`,
+`Slice(64, 64)` only touch the first 128 bytes. ✓ H4.
 
-The padding code is simple and byte-identical across clients by logical equivalence. But ECRECOVER is called on every transaction that uses EIP-155 or EIP-2718 typed transactions (and implicitly on block validation for author signatures), so a divergence — even from an uncommon input shape like a 127-byte ECRECOVER call from a contract — would fork the network on the first attacker-crafted transaction.
+For `len = 0`: copies 0 bytes into the zeroed stack buffer →
+128 zeros. ✓ H5.
 
-The 127-byte probe (E1.1, E1.7) is effectively free to run: two contracts, one staticcall each, 4-byte gas selector. Result comparison trivially reveals divergence.
+v-byte validation: explicit
+`if (!Bytes.AreEqual(_zero31, vBytes[..31])) return Empty;`
+followed by `if (v != 27 && v != 28) return Empty;` — strict.
+✓ H4, H6, H7.
 
-The separate v-validation vectors (E2.1-E2.3) are the higher-value lead: if besu's native path is looser than the other five on v=29/30, that's a real consensus bug. Running those probes is the same cost as E1.x and should be folded into the same fuzzing batch.
+## Cross-reference table
 
-No code changes warranted by this audit.
+Hypotheses on rows; clients on columns. Cell shows the verified-equivalent finding.
+
+| Hypothesis                                              | geth                              | besu                                                              | erigon                            | revm                                                  | ethrex                                                  | nethermind                                                  |
+|---------------------------------------------------------|-----------------------------------|--------------------------------------------------------------------|-----------------------------------|--------------------------------------------------------|----------------------------------------------------------|-------------------------------------------------------------|
+| H1: right-pad (zero-fill trailing bytes)                | `RightPadBytes` (Go zero-init + `copy`) | `Bytes.wrap(input, MutableBytes.create(128-size))`              | same as geth                      | `right_pad::<128>` → `[0; 128]` + `copy_from_slice`   | `fill_with_zeros` → `Vec::resize(target, 0)`             | `stackalloc byte[128]` (CLR-zeroed) + `CopyTo`              |
+| H2: pad to exactly 128 bytes                            | `ecRecoverInputLength = 128`      | `MutableBytes.create(128 - size)`                                 | same                              | `right_pad::<128>` const generic                       | `INPUT_LEN: usize = 128`                                  | `InputLength = 128`                                          |
+| H3: fill with `0x00`                                    | `make([]byte, l)` Go zero-init    | `MutableBytes.create(n)` zero-init                                | same                              | `[0; LEN]` Rust zero-init                              | `Vec::resize(target, 0)` explicit zero filler            | CLR `stackalloc` zero-init                                  |
+| H4: `len >= 128` truncates to first 128                 | `if l <= len(slice) { return slice }` + slicing | `size >= 128 ? input : ...` + slicing                       | same                              | `Cow::Borrowed(&data[..LEN])`                          | `clone()` + `&input[0..32]` etc.                          | dispatched to span-only path; slicing                       |
+| H5: empty input → 128 zeros → reject                    | v=229 (wrap), fails `ValidateSignatureValues` | safeInput is 128 zeros, recId=-27 → throws → empty            | same as geth                       | v=0, fails `matches!(v, 27 \| 28)`                     | `u8::try_from(0_u256) = Ok(0)`, no `27 \| 28` match → empty | v=0, `if (v != 27 && v != 28)` → empty                       |
+| H6: padding before checks                               | line 294 (pad) before line 303 (checks) | line 82-83 (pad) before line 88 (zero check)                  | same                              | line 42 (pad) before line 45 (checks)                  | line 469 (pad) before line 488 (v check)                  | inputDataSpan computed before slicing                       |
+| H7: strict v ∈ {27, 28}                                 | `crypto.ValidateSignatureValues(v=input[63]-27, r, s, false)` requires v ∈ {0, 1} | default: `SECPSignature.create` throws on recId ∉ {0, 1} / native: **no explicit guard, libsecp256k1-dependent** | same as geth (`TransactionSignatureIsValid`) | `matches!(input[63], 27 \| 28)`                       | `match u8::try_from(u256) { Ok(27) \| Ok(28) }`           | explicit `if (v != 27 && v != 28) return Empty`              |
+| H8: Osaka delta                                         | none                              | none                                                              | none                              | none                                                  | none                                                      | none                                                         |
+
+## Empirical tests
+
+### Test E1.1 (priority): canonical 127-byte probe
+
+Pre-state: have a known signed message with 128-byte ECRECOVER
+input that recovers a known address `A`. Truncate the input to
+the first 127 bytes (drop byte 127, the last byte of `s`).
+
+Tx: external EOA sends data containing the truncated 127-byte
+ECRECOVER calldata via STATICCALL to address `0x01`.
+
+Expected (all six clients): each client's STATICCALL returns
+either:
+- A 32-byte recovered address — the same value across all six
+  clients. The recovered address is *not* `A` (because the
+  truncation changed the s value) but is whatever the
+  padded-with-zero-byte signature recovers to.
+- An empty result if the recovered signature happens to be
+  invalid for some reason (e.g., r/s out of range, malleable s
+  rejected by the EIP-2 check).
+
+The six clients must agree on which case fires.
+
+### Test E1.2: 127-byte probe with original last byte already 0
+
+If the original input had `s[31] == 0x00`, the 127-byte
+truncation produces no observable change — the recovered
+address equals the original. Sanity check that no client has a
+"detect and special-case" path.
+
+### Test E1.4: 64-byte probe
+
+Only msg + v field bytes; r and s both zero-padded.
+
+Expected (all six): r == 0 fails the signature-validity check;
+empty result.
+
+### Test E1.5: 0-byte input
+
+All zeros after padding.
+
+Expected (all six):
+- geth/erigon: `v = 0 - 27 = 229` (byte wrap),
+  `ValidateSignatureValues(229, 0, 0, false)` fails because v
+  is not in {0, 1} ⇒ empty.
+- besu (default): `recId = -27`, `SECPSignature.create` throws
+  ⇒ empty.
+- besu (native): `recId = -27`, `LibSecp256k1JNI.ecrecover(0,
+  zero_sig, -27)` likely returns failed status ⇒ empty.
+- revm: `matches!(input[63] = 0, 27 | 28)` is false ⇒ empty.
+- ethrex: `u8::try_from(0_u256) = Ok(0)`, doesn't match `27 |
+  28` ⇒ empty.
+- nethermind: `v = 0`, `if (v != 27 && v != 28) return Empty`.
+
+All six produce empty result.
+
+### Test E1.7 (priority): 127-byte input where original byte 127 was 0xFF
+
+The most sensitive case: the original signature had
+`s[31] = 0xFF`; the truncated+padded version has
+`s[31] = 0x00`. Drastically different `s` value → drastically
+different recovered address.
+
+All six must agree on the new recovered address. A client that
+left-padded (instead of right-padded) would parse `s` from a
+different offset and recover a different address.
+
+### Test E1.9: 129-byte input
+
+Extra byte at position 128 (any value).
+
+Expected (all six): recovered address must equal the 128-byte
+case (the extra byte is silently ignored).
+
+### Test E1.10: 256-byte input
+
+Extra 128 bytes of arbitrary data after position 128.
+
+Expected (all six): same as 128-byte case.
+
+### Test E2.1 (priority): v = 29 with 128-byte input
+
+Build a signature where libsecp256k1 considers `recId = 2`
+mathematically valid (y-coord high, x+N wrap). Submit with
+`input[63] = 29`.
+
+Expected:
+- revm / geth / erigon / nethermind / ethrex: empty (strict v
+  check rejects).
+- besu default path: empty (`SECPSignature.create` throws on
+  recId = 2).
+- besu native path: depends on `LibSecp256k1JNI.ecrecover`'s
+  behaviour for recId = 2.
+
+If the besu native path returns a recovered address while the
+other five return empty, this is a hard consensus divergence.
+If besu native also returns empty (because the JNI wrapper
+internally rejects recId > 1), no divergence.
+
+This test exercises the besu-native v-validation gap. It is
+**out of scope for the padding audit** but worth pinning to
+the same fuzzing batch.
+
+### Test E2.4: 127-byte input with non-zero `[32..62]`
+
+Modify any of the `[32..62]` field bytes of an
+otherwise-valid 127-byte input to be non-zero.
+
+Expected (all six): empty result. The zero-check on
+`input[32..63]` (besu line 88, geth `bitutil.TestBytes`,
+nethermind explicit `Bytes.AreEqual(_zero31, ...)`, revm
+`input[32..63].iter().all`, ethrex via `u256→u8 try_from`)
+catches this regardless of the position 63 byte.
+
+## Conclusion
+
+No semantic divergence identified across ECRECOVER input
+padding at the Prague/Osaka (Fusaka EL) target across all six
+audited clients. Every client right-pads with zero bytes to
+exactly 128 bytes, ignores trailing bytes for `len > 128`, and
+performs the `[32..63)` zero-check and v-byte validation on
+the padded buffer. Six structurally distinct padding primitives
+(Go `make` + `copy`, tuweni `Bytes.wrap` + `MutableBytes.create`,
+Rust `[0; LEN]` + `copy_from_slice`, Rust `Vec::resize(N, 0)`,
+CLR `stackalloc`) all produce identical observable behaviour
+on the 127-byte adversarial probe.
+
+v-byte validation is uniformly strict in five of six clients
+(`v == 27 || v == 28` after the `[32..63)` zero check). besu's
+default Bouncy Castle path is equivalent (rejects via
+`SECPSignature.create` throwing on `recId != 0 && recId != 1`).
+besu's native libsecp256k1 path
+(`computeK1Native` at `ECRECPrecompiledContract.java:150-166`)
+does NOT have an explicit `recId ∈ {0, 1}` guard before the
+JNI call — its correctness depends on
+`LibSecp256k1JNI.ecrecover`'s behaviour for `recId = 2 || 3`.
+This is the same finding as the prior audit and remains
+flagged as an out-of-band fuzzing target rather than a
+padding-related concern.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`, ethrex
+`v10.0.0-9`) confirms the source-only audit conclusion: status
+remains `source-code-reviewed`, impact `none` for the padding
+surface, and Osaka introduces no change to ECRECOVER input
+semantics.
+
+Priority fuzzing probes:
+
+- **`E1.1`** — canonical 127-byte probe with original byte 127
+  non-zero. All six clients must agree on the recovered
+  address (or empty result) of the padded signature.
+- **`E1.7`** — 127-byte input where original byte 127 was
+  0xFF. Sharpest probe — left-padding clients would recover
+  from a different `s` offset.
+- **`E2.1`/`E2.2`** — `v = 29` and `v = 30` with 128-byte
+  input. Tests besu's native-path v-validation gap. If besu's
+  native path recovers an address while the other five return
+  empty, this is a hard consensus divergence requiring
+  immediate code fix in besu.
+- **`E2.4`** — 127-byte input with non-zero `[32..62]`. Tests
+  the zero-check fires regardless of padding.
+
+Two clients (geth and erigon) share the *exact same* helper
+`common.RightPadBytes` because erigon forked the helper. A bug
+in either would propagate to the other; counterweight is that
+the helper is 6 lines and exercised by every EF GST run.
