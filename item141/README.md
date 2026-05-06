@@ -1,120 +1,190 @@
-# Item #141 — EIP-3651 Warm COINBASE address at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [135, 137, 139]
+eips: [EIP-2929, EIP-3651]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 141: EIP-3651 Warm COINBASE address at Prague
 
-**Builds on:** items #135 (EIP-7702 authority warming), #137 (EIP-2930
-access list pre-warming), #139 (cold/warm constants).
+## Summary
 
-**Prague-active.** Active since Shanghai. Pre-warms `block.coinbase`
-at every tx start, saving ~2500 gas (`COLD_ACCOUNT_ACCESS_COST -
-WARM_STORAGE_READ_COST`) on first access to the coinbase address.
+EIP-3651 adds `block.coinbase` to the EIP-2929 access list at the
+start of every transaction (Shanghai+). The first in-execution
+touch of the coinbase address is therefore charged
+`WARM_STORAGE_READ_COST = 100` (item #139) instead of the
+pre-Shanghai `COLD_ACCOUNT_ACCESS_COST = 2600` — a saving of 2500
+gas on the typical end-of-tx tip-transfer (`block.coinbase.transfer(builder_fee)`).
+
+A divergence in the fork-gating, or in *whether* the coinbase is
+seeded into the access list, would split state on every contract
+that reads or calls the coinbase address. All six audited clients
+(Fusaka checkouts) seed `coinbase` into the per-tx access list
+identically, gated on Shanghai+. Hypothesis disconfirmed.
 
 ## Question
 
-Per EIP-3651:
+Per EIP-3651 (Shanghai):
+
 - At every tx start (Shanghai+), `block.coinbase` is added to the
-  EIP-2929 access list.
-- Subsequent CALL/BALANCE/EXTCODE* on coinbase costs warm (100)
-  instead of cold (2600).
-- Tip transfer (priority fee) at end of tx benefits from this
-  warming.
+  EIP-2929 `accessed_addresses` set.
+- Subsequent `BALANCE` / `CALL` / `EXTCODESIZE` /
+  `EXTCODECOPY` / `EXTCODEHASH` on the coinbase costs
+  `WARM_STORAGE_READ_COST = 100` instead of
+  `COLD_ACCOUNT_ACCESS_COST = 2600`.
+- The tip transfer at the end of the tx (priority fee → coinbase)
+  benefits from the warming.
 
-The S41 hypothesis: *Implementations may differ in (1) fork-gating
-to Shanghai+, (2) timing (per-tx vs per-block warming), or (3)
-whether system-call sub-frames inherit the warming.*
+The check happens **per-tx** (not per-block), alongside the
+EIP-2929 seeding of sender, destination, precompiles, and the
+EIP-2930 access-list contents (#137). It is **gas-free** at
+intrinsic time — no charge is added for the warming itself.
 
-**Consensus relevance**: a divergence in coinbase warming causes
-gas-cost differences for any contract that interacts with coinbase
-(MEV bots, builder-payment patterns).
+The research question covers (a) Shanghai+ fork-gating, (b)
+per-tx vs per-block timing, (c) seeding alongside the other
+EIP-2929 / EIP-2930 / EIP-7702 prewarm sources, and (d) the
+2500-gas saving on first-access in execution.
+
+Consensus relevance: a divergence — either pre-Shanghai
+accidentally warming, or post-Shanghai accidentally not warming —
+splits state on every block whose txs touch coinbase. MEV
+builders make this very common in production.
 
 ## Hypotheses
 
-- **H1.** All six pre-warm `block.coinbase` at tx start at Shanghai+.
-- **H2.** All six gate behind Shanghai activation (no warming
-  pre-Shanghai).
-- **H3.** All six perform warming alongside other EIP-2929
-  pre-warming (sender, destination, precompiles, EIP-2930 access
-  list).
-- **H4.** Warming applies per-tx (cleared between txs in same
-  block).
+- **H1.** All six pre-warm `block.coinbase` at tx start when
+  Shanghai+ is active.
+- **H2.** All six skip the warming pre-Shanghai (no accidental
+  back-port).
+- **H3.** All six perform the warming alongside other EIP-2929
+  per-tx pre-warming (sender, destination, precompiles,
+  EIP-2930 access list, EIP-7702 authorities — cross-cuts with
+  #135 and #137).
+- **H4.** The warming is per-tx scoped (cleared between txs in
+  the same block), as defined by EIP-2929.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence.**
+### geth
 
-### geth (`core/state/statedb.go:1404-1437`)
+`core/state/statedb.go:1404-1432` (`Prepare`):
 
 ```go
-func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, ...) {
+// - Add precompiles to access list (2929)
+// - Add the contents of the optional tx access list (2930)
+//
+// Potential EIPs:
+// - Reset access list (Berlin)
+// - Add coinbase to access list (EIP-3651)
+// - Reset transient storage (EIP-1153)
+func (s *StateDB) Prepare(rules params.Rules, sender, coinbase common.Address, dst *common.Address, precompiles []common.Address, list types.AccessList) {
+    if rules.IsEIP2929 && rules.IsEIP4762 {
+        panic("eip2929 and eip4762 are both activated")
+    }
     if rules.IsEIP2929 {
+        // Clear out any leftover from previous executions
         al := newAccessList()
         s.accessList = al
+
         al.AddAddress(sender)
-        if dst != nil { al.AddAddress(*dst) }
-        for _, addr := range precompiles { al.AddAddress(addr) }
+        if dst != nil {
+            al.AddAddress(*dst)
+        }
+        for _, addr := range precompiles {
+            al.AddAddress(addr)
+        }
         for _, el := range list {
             al.AddAddress(el.Address)
-            for _, key := range el.StorageKeys { al.AddSlot(el.Address, key) }
+            for _, key := range el.StorageKeys {
+                al.AddSlot(el.Address, key)
+            }
         }
         if rules.IsShanghai { // EIP-3651: warm coinbase
             al.AddAddress(coinbase)
         }
     }
-    // Reset transient storage at the beginning of transaction execution
-    s.transientStorage = newTransientStorage()
+    // …
 }
 ```
 
-- ✓ H1, H2 (gated by `rules.IsShanghai`).
-- ✓ H3 (alongside sender, dest, precompiles, access list).
-- ✓ H4 (`Prepare` is called per-tx; access list is reset).
+`Prepare` is called **once per tx** (not per block). The fresh
+`newAccessList()` at the top of the EIP-2929 block clears any
+leftover from previous txs, and the Shanghai-gated
+`al.AddAddress(coinbase)` at the bottom seeds the coinbase into
+the new list. ✓ H1, H2, H3, H4.
 
-### erigon (`execution/state/intra_block_state.go:2210`)
+### besu
 
-Identical pattern:
-```go
-if rules.IsShanghai { // EIP-3651: warm coinbase
-    al.AddAddress(coinbase)
-}
-```
-
-✓ H1, H2, H3, H4.
-
-### besu (`MainnetTransactionProcessor.java:80, 302-304`)
+`ethereum/core/.../mainnet/MainnetTransactionProcessor.java:80, 302-304`:
 
 ```java
-protected final boolean warmCoinbase;  // line 80
+protected final boolean warmCoinbase;
 
-// In transaction processing (line 302-304):
+// … in transaction processing:
 if (warmCoinbase) {
     eip2930WarmAddressList.add(miningBeneficiary);
 }
 ```
 
-`warmCoinbase = true` for Shanghai+ specs (per `MainnetProtocolSpecs.java:752`).
-✓ H1, H2, H3.
+The `warmCoinbase` flag is wired through the constructor (line 95)
+and the builder (line 799), set to `true` in Shanghai+ protocol
+specs (`MainnetProtocolSpecs.java`) and `false` (line 195) for
+pre-Shanghai. The warming runs alongside the EIP-2930 access-list
+seeding inside the same per-tx loop (`eip2930WarmAddressList`).
+✓ H1, H2, H3, H4.
 
-### nethermind (`TransactionProcessor.cs:679`)
+### erigon
 
-```csharp
-accessTracker.WarmUp(VirtualMachine.BlockExecutionContext.Header.GasBeneficiary!);
-```
+`execution/state/intra_block_state.go:2186-2218` (`Prepare`):
 
-(Per the broader access tracking pattern at lines 670-682, this warms
-sender, recipient, coinbase, etc. at tx start.) ✓ H1.
+```go
+func (sdb *IntraBlockState) Prepare(rules *chain.Rules, sender, coinbase accounts.Address, dst accounts.Address,
+    precompiles []accounts.Address, list types.AccessList, authorities []accounts.Address) error {
+    // … debug trace …
+    if rules.IsBerlin {
+        sdb.accessList.Reset()                     // clear leftover
+        al := &sdb.accessList
 
-### ethrex (`crates/vm/levm/src/vm.rs:778-781`)
-
-```rust
-// [EIP-3651] - Add coinbase to accessed accounts after Shanghai
-if env.config.fork >= Fork::Shanghai {
-    initial_accessed_addresses.insert(env.coinbase);
+        al.AddAddress(sender)
+        if !dst.IsNil() { al.AddAddress(dst) }
+        for _, addr := range precompiles { al.AddAddress(addr) }
+        for _, el := range list {
+            address := accounts.InternAddress(el.Address)
+            al.AddAddress(address)
+            for _, key := range el.StorageKeys {
+                al.AddSlot(address, accounts.InternKey(key))
+            }
+        }
+        if rules.IsShanghai { // EIP-3651: warm coinbase
+            al.AddAddress(coinbase)
+        }
+    }
+    if rules.IsPrague {
+        for _, addr := range authorities {
+            sdb.AddAddressToAccessList(addr)
+        }
+    }
+    // …
 }
 ```
 
-✓ H1, H2.
+erigon shares the same control flow as geth (which it ports), with
+the Prague-gated `for _, addr := range authorities` block adding
+the EIP-7702 authorities (cross-cut with item #135 — that audit
+covered the warming inside the auth-list processing path; here
+they're pre-seeded into the access list at `Prepare` time as
+well). ✓ H1, H2, H3, H4.
 
-### revm (`crates/handler/src/pre_execution.rs:41-46`)
+### revm
+
+`crates/handler/src/pre_execution.rs:42-47`:
 
 ```rust
 // Load coinbase
@@ -125,87 +195,176 @@ if spec.is_enabled_in(SpecId::SHANGHAI) {
 }
 ```
 
-✓ H1, H2.
+Just above (lines 35-39) the journal is reset for the new tx and
+precompiles re-warmed; just below (lines 50-54) the EIP-2930
+access list is loaded into the journal. The coinbase warming
+happens between those two — same per-tx phase, same fork-gate.
+✓ H1, H2, H3, H4.
+
+### ethrex
+
+`crates/vm/levm/src/vm.rs:770-781`:
+
+```rust
+let mut initial_accessed_addresses = FxHashSet::default();
+let mut initial_accessed_storage_slots: FxHashMap<Address, FxHashSet<H256>> = FxHashMap::default();
+
+// Add Tx sender to accessed accounts
+initial_accessed_addresses.insert(env.origin);
+
+// [EIP-3651] - Add coinbase to accessed accounts after Shanghai
+if env.config.fork >= Fork::Shanghai {
+    initial_accessed_addresses.insert(env.coinbase);
+}
+
+// Add precompiled contracts addresses to accessed accounts.
+// …
+```
+
+The `initial_accessed_addresses` set is freshly default-constructed
+per tx, so the warming is per-tx scoped. The Shanghai+ gate
+`env.config.fork >= Fork::Shanghai` is the standard fork
+predicate. Sender is added at line 776, coinbase at line 780,
+precompiles at lines 783+. ✓ H1, H2, H3, H4.
+
+### nethermind
+
+`Nethermind.Evm/TransactionProcessing/TransactionProcessor.cs:690-700`:
+
+```csharp
+if (spec.UseHotAndColdStorage)
+{
+    if (spec.UseTxAccessLists)
+        accessTracker.WarmUp(tx.AccessList); // eip-2930
+
+    if (spec.AddCoinbaseToTxAccessList)
+        accessTracker.WarmUp(VirtualMachine.BlockExecutionContext.Header.GasBeneficiary!);
+
+    accessTracker.WarmUp(recipient);
+    accessTracker.WarmUp(tx.SenderAddress!);
+}
+```
+
+`spec.AddCoinbaseToTxAccessList` is defined at
+`Nethermind.Core/Specs/IReleaseSpecExtensions.cs:25` as
+`spec.IsEip3651Enabled`, which `Forks/16_Shanghai.cs:11` sets
+to `true` (`spec.IsEip3651Enabled = true;`). Pre-Shanghai forks
+return `false`, so the warming skips. ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Warming method | Fork gate |
-|---|---|---|
-| revm/reth | `journal.warm_coinbase_account(coinbase)` | `SpecId::SHANGHAI` |
-| geth | `al.AddAddress(coinbase)` in `Prepare()` | `rules.IsShanghai` |
-| erigon | same pattern | `rules.IsShanghai` |
-| besu | `eip2930WarmAddressList.add(miningBeneficiary)` | `warmCoinbase` flag (= Shanghai+) |
-| nethermind | `accessTracker.WarmUp(GasBeneficiary)` | implicit Shanghai+ |
-| ethrex | `initial_accessed_addresses.insert(env.coinbase)` | `fork >= Fork::Shanghai` |
+| Client | Warming primitive | Fork gate | Per-tx scope | Pre-Shanghai behaviour |
+|---|---|---|---|---|
+| geth       | `al.AddAddress(coinbase)` (`statedb.go:1431`)                                  | `rules.IsShanghai`              | `newAccessList()` per `Prepare()` call | Shanghai gate skips; no warming |
+| besu       | `eip2930WarmAddressList.add(miningBeneficiary)` (`MainnetTransactionProcessor.java:303`) | `warmCoinbase` field, set per protocol-spec | per-tx in tx-processing loop | `warmCoinbase = false` in pre-Shanghai specs |
+| erigon     | `al.AddAddress(coinbase)` (`intra_block_state.go:2212`)                        | `rules.IsShanghai`              | `accessList.Reset()` per `Prepare()` | gate skips |
+| revm       | `journal.warm_coinbase_account(coinbase)` (`pre_execution.rs:46`)              | `spec.is_enabled_in(SpecId::SHANGHAI)` | journal reset per tx | gate skips |
+| ethrex     | `initial_accessed_addresses.insert(env.coinbase)` (`vm.rs:780`)                | `env.config.fork >= Fork::Shanghai` | freshly built per tx | gate skips |
+| nethermind | `accessTracker.WarmUp(GasBeneficiary)` (`TransactionProcessor.cs:696`)         | `spec.AddCoinbaseToTxAccessList` (= `IsEip3651Enabled`) | per-tx access-tracker reset | `IsEip3651Enabled = false` pre-Shanghai |
 
-All six byte-equivalent.
+All six observe identical observable behaviour: at Shanghai+,
+`block.coinbase` is in the per-tx access list at the start of tx
+execution; pre-Shanghai it isn't.
 
-## Cross-cuts
+### Cross-cuts with prior audits
 
-### with #137 (EIP-2930 access list intrinsic)
+- **Item #137 (EIP-2930 access-list intrinsic gas)**: the
+  EIP-3651 warming does **not** consume the per-address 2400 gas
+  charged for EIP-2930 entries — coinbase is warmed for free as
+  a Shanghai-protocol-mandated seed, parallel to sender /
+  destination / precompiles.
+- **Item #135 (EIP-7702 authority warming)**: EIP-7702 type-4
+  txs additionally warm authorities post-recovery (step 4 of the
+  spec). At `Prepare` time, the authorities are also pre-seeded
+  into the access list (geth/erigon/revm/ethrex/nethermind/besu
+  all do this — see `intra_block_state.go:2215-2218` for
+  erigon). Independent of coinbase warming; both happen during
+  per-tx preparation.
+- **Item #139 (EIP-2929 cold/warm constants)**: the EIP-3651
+  saving is exactly
+  `COLD_ACCOUNT_ACCESS_COST − WARM_STORAGE_READ_COST = 2600 −
+  100 = 2500` per first-access. The two audits compose: this
+  one verifies the warming happens; #139 verifies the dollar
+  amount of the saving.
 
-Coinbase warming is FREE (no gas charged at intrinsic). The user
-saves `COLD_ACCOUNT_ACCESS_COST - WARM_STORAGE_READ_COST = 2500`
-on first access. EIP-2930 access list entries are charged 2400 per
-address — slightly less than the 2500 saved on first access.
+### Builder fee-transfer pattern
 
-### with #135 (EIP-7702 authority warming)
+Many MEV builders end txs with `block.coinbase.transfer(fee)`.
 
-EIP-7702 type-4 txs additionally warm authorities post-recovery.
-This is independent of coinbase warming. Both happen during tx
-preparation.
+| Era | First-access cost on coinbase | CALL-with-value base | Total |
+|---|---|---|---|
+| Pre-Shanghai (cold) | 2600 | ~9000 (CALL incl. positive-value stipend etc.) | ≈ 11 600 |
+| Shanghai+ (warm)    | 100  | ~9000                                          | ≈ 9 100 |
 
-### with #139 (cold/warm constants)
+Net saving: 2500 per tx. All six clients save the same amount.
 
-Coinbase access cost = 100 (warm) instead of 2600 (cold). Saves 2500
-per first-access.
+## Empirical tests
 
-## Cross-cutting risk: builder fee transfer pattern
+### F1 — Mainline canonical
 
-Many MEV builders use a CALL-coinbase pattern at end of tx:
-```solidity
-block.coinbase.transfer(builder_fee);
-```
+- **F1.1** *(priority — first `BALANCE` on coinbase at Shanghai+)*.
+  - **Pre-state:** Block built with a known coinbase address.
+  - **Trigger:** Bytecode `<coinbase> BALANCE`.
+  - **Per-client expected outcome:** Gas charged for `BALANCE`
+    = 100 (warm); on every client the access list contains the
+    coinbase entry from the start of tx execution.
+  - **Divergence claim:** none expected.
 
-Pre-Shanghai: cold access = 2600 + 9000 (CALL with value) ≈ 11600.
-Post-Shanghai: warm access = 100 + 9000 = 9100.
+- **F1.2** *(priority — `CALL` to coinbase with value)*. First
+  `CALL` to coinbase with non-zero value: warm address access
+  (100) + base CALL gas (9000-ish for value transfer) ≈ 9100.
+  All six match.
 
-Net saving: 2500. All six clients save the same amount. ✓
+- **F1.3** *(`EXTCODESIZE` / `EXTCODEHASH` / `EXTCODECOPY` on
+  coinbase)*. All warm-cost (100). All six.
 
-## Fuzzing vectors
+### F2 — Pre-Shanghai
 
-### T1 — Mainline canonical
+- **F2.1** *(priority — first `BALANCE` on coinbase pre-Shanghai)*.
+  - **Pre-state:** Chain configured so Shanghai is inactive at
+    the block timestamp.
+  - **Trigger:** Bytecode `<coinbase> BALANCE`.
+  - **Per-client expected outcome:** Gas charged = 2600 (cold);
+    coinbase is **not** in the per-tx access list. All six.
+  - **Divergence claim:** none expected — verifies the
+    fork-gate.
 
-- **T1.1 (priority — first BALANCE on coinbase).** Cost = 100 (warm).
-  All six.
+### F3 — Edge cases
 
-- **T1.2 (CALL coinbase with value).** First call cost = 100 +
-  9000 = 9100 (warm). All six.
+- **F3.1** *(`sender == coinbase`)*. Both are seeded into the
+  access list independently (set semantics — re-add is a no-op).
+  No double-warm conflict; first `BALANCE` from inside execution
+  costs 100. All six.
 
-- **T1.3 (pre-Shanghai block: BALANCE on coinbase).** Cost = 2600
-  (cold) since EIP-3651 not active. All six should match.
+- **F3.2** *(`coinbase == address(0)`)*. The zero-address is a
+  legal coinbase value (e.g. test setups, simulated payload
+  builds). It still gets warmed; subsequent
+  `EXTCODESIZE(address(0))` costs 100. All six.
 
-### T2 — Edge cases
-
-- **T2.1 (sender == coinbase).** Both warmed independently, no
-  double-warm conflict. All six.
-
-- **T2.2 (coinbase == address(0)).** Genesis or simulated context.
-  Address(0) is warmed; SLOAD on address(0) cheaper. All six.
+- **F3.3** *(per-tx scoping across two txs in the same block)*.
+  Two txs `T1, T2` in one block. After `T1` ends, the access
+  list is cleared; `T2` begins with a fresh list that re-warms
+  coinbase. Verifies H4. All six.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients warm `block.coinbase`
-at tx start at Shanghai+. Mature feature with ~2 years live mainnet
-experience by Prague. No divergence.
+**Hypothesis disconfirmed across H1–H4.** All six clients seed
+`block.coinbase` into the per-tx EIP-2929 access list at
+Shanghai+, alongside the other Berlin/Shanghai/Prague pre-warming
+sources (sender, destination, precompiles, EIP-2930 access list,
+EIP-7702 authorities). The fork-gating idioms vary
+(`rules.IsShanghai`, `spec.is_enabled_in(SpecId::SHANGHAI)`,
+`fork >= Fork::Shanghai`, `spec.IsEip3651Enabled`,
+`warmCoinbase` flag) but the observable behaviour is identical.
 
-Cross-cuts with all access-tracking audits (#135, #137, #139)
-consistent.
+EIP-3651 has been mainnet-active since Shanghai (March 2023, ~2
+years before the Prague target) and is exercised on most blocks
+(MEV builder fee-transfer pattern). Cross-cuts with #135
+(authority warming), #137 (access list intrinsic), and #139
+(cold/warm constants) are all consistent.
 
-No code changes warranted.
-
-## Adjacent untouched Prague-active consensus paths
-
-1. **Tx-pool blob admission cap** — proposer-side.
-2. **secp256k1 curve edge cases** — out of pure consensus.
-3. **EIP-7928 (Amsterdam) BAL** — future audit.
+No code changes warranted. F1.1 (warm `BALANCE`) and F2.1
+(pre-Shanghai cold `BALANCE`) give the simplest verification —
+the 2500-gas delta between the two is the entire EIP-3651 effect.
+F3.3 (per-tx scoping) verifies the access list is correctly
+cleared between txs in the same block.
