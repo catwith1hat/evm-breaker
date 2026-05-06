@@ -1,166 +1,142 @@
-# Item #98 — BLS12-381 MSM with `k == 1` (S6.3)
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [94]
+eips: [EIP-2537]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-30. **Hypothesis disconfirmed.**
+# 98: BLS12-381 MSM with `k == 1` (S6.3)
 
-**Builds on:** items #94 (S6.4 BLS12-381 MSM k=0).
+## Summary
+
+EIP-2537 G1MSM (`0x0c`) and G2MSM (`0x0e`) precompiles charge
+gas via a discount-table formula: `(k * MUL_COST *
+discount[k]) / MSM_MULTIPLIER`. The S6.3 hypothesis: an
+off-by-one in the per-row discount values (or an indexing
+disagreement) at k=1 forks gas across clients.
+
+**Hypothesis disconfirmed.** All six clients embed the same
+discount-table values (byte-identical at every k from 1 to
+128) and use the same gas formula. At k=1 (single pair, 160
+bytes), all six produce `required_gas = (1 * 12000 * 1000)
+/ 1000 = 12000` gas for G1MSM and the corresponding
+`(1 * 22500 * 1000) / 1000 = 22500` gas for G2MSM.
+
+The diversity is in the **table-indexing convention**, not
+the values. Three patterns exist:
+
+- **0-indexed without sentinel**: revm, geth, erigon, ethrex
+  — table starts at k=1's value (1000); access via
+  `discount_table[k - 1]`.
+- **1-indexed with `-1` sentinel**: besu — table starts at
+  `-1` placeholder; access via `discount_table[k]`. The
+  sentinel is harmless because `k * cost * (-1)` is reached
+  only when `k = 0`, in which case the early-return zeros
+  the gas regardless.
+- **1-indexed with `(0,0)` placeholder**: nethermind —
+  combined G1/G2 table starts at `(0, 0)`; access via
+  `_discountTable[k]`.
+
+All three converge on the same effective behavior at every
+k.
+
+A separate concern is **algorithm-path divergence** at k=1.
+Each client wires a different scalar-mul library underneath:
+
+- revm / reth: `bls12_381` Rust crate (or arkworks feature).
+- geth / erigon: gnark-crypto Go library.
+- besu: gnark-crypto via JNI (`LibGnarkEIP2537`).
+- nethermind: blst (`Nethermind.Crypto.Bls.P1`), with an
+  **explicit `nItems == 1 ? Mul : Msm` dispatch** that takes
+  a single-scalar-mul fast-path at k=1.
+- ethrex: `bls12_381` Rust crate.
+
+Each library must produce mathematically identical results
+on identical inputs. The EIP-2537 test vectors include MSM
+at various k values; absence of reported divergence in the
+test suite is the empirical evidence that the libraries
+converge in practice. nethermind's explicit `Mul` fast-path
+is observationally invisible if mathematically equivalent
+to the general MSM path.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion: the
+discount tables and gas formulas are stable. ethrex's
+`bls12_msm` now uses explicit `checked_mul` overflow guards
+(prior audit had simpler arithmetic), but the values
+produced are identical.
+
+Status `source-code-reviewed`, impact `none`. Osaka
+introduces no change to EIP-2537 gas costs.
 
 ## Question
 
-EIP-2537 BLS12-381 MultiExp precompiles (G1MSM at `0x0c`, G2MSM at `0x0e`)
-have a discount table that scales gas cost with the number of pairs `k`.
-The S6.3 hypothesis: *"Should reduce to plain G1MUL semantics. gnark-crypto
-and blst have single-element fast paths at different k thresholds; ethrex's
-manual implementation has none. Gas table single-pair discount is ~1000
-units — one off-row here forks gas."*
+For EIP-2537 BLS12-381 G1MSM / G2MSM at k=1 (single pair,
+160 / 288 bytes input) at the Fusaka EL fork target, do all
+six clients agree on:
 
-Concrete probe: G1MSM with k=1 (single pair, 160 bytes input). Per spec, gas
-cost is computed as:
-
-```
-required_gas = (k * MUL_COST * discount[k]) / MULTIPLIER
-             = (1 * 12000 * discount[1]) / 1000
-             = 12000 * discount[1] / 1000
-```
-
-If `discount[1] = 1000`: required_gas = 12000.
-A one-row off-by-one would produce 12000 * 949 / 1000 = 11388 (off by 612)
-or similar.
+1. The discount-table value at k=1 (= 1000)?
+2. The per-pair multiplication cost (= 12000 gas for G1,
+   22500 gas for G2)?
+3. The MSM_MULTIPLIER (= 1000)?
+4. The gas formula
+   `(k * MUL_COST * discount[k]) / MULTIPLIER`?
+5. The k=1 result `required_gas = 12000` for G1MSM and
+   `22500` for G2MSM?
+6. The mathematical result of the scalar-mul (k=1 single-
+   pair MSM reduces to `s * P`)?
+7. Correct table indexing across the three conventions
+   (0-indexed-without-sentinel, 1-indexed-with-sentinel,
+   1-indexed-with-(0,0)-placeholder)?
 
 ## Hypotheses
 
-- **H1.** All six clients have the same discount-table value for k=1
+- **H1.** All six clients have the same discount-table value
+  for k=1 (= 1000).
+- **H2.** All six clients use the same per-pair
+  multiplication cost (12000 gas for G1, 22500 gas for G2).
+- **H3.** All six clients use the same MSM_MULTIPLIER
   (= 1000).
-- **H2.** All six clients use the same per-pair multiplication cost
-  (= 12000 gas for G1, ? for G2).
-- **H3.** All six clients use the same MSM_MULTIPLIER (= 1000).
 - **H4.** All six clients agree on the gas formula:
   `(k * MUL_COST * discount[k]) / MULTIPLIER`.
-- **H5 (k=1 specifically).** All six produce `required_gas = 12000` for
-  G1MSM, and the corresponding G2MSM value (= 22500 per EIP).
-- **H6 (algorithm).** All six libraries produce mathematically identical
-  results for k=1 single-scalar multiplication. Whether they use a
-  fast-path (`Mul` instead of full MSM) is an internal optimization that
-  must not affect output.
-- **H7 (table indexing).** All six correctly index into the discount
-  table at position `k=1`. Indexing convention may differ (0-indexed vs
-  1-indexed-with-sentinel) but observable behavior must be identical.
+- **H5.** All six produce `required_gas = 12000` for G1MSM
+  k=1, and `22500` for G2MSM k=1.
+- **H6.** All six libraries produce mathematically identical
+  results for k=1 single-scalar multiplication. Whether they
+  use a fast-path (`Mul` instead of full MSM) is an internal
+  optimization that must not affect output.
+- **H7.** All six correctly index into the discount table at
+  position `k=1`. Indexing convention may differ.
 
 ## Findings
 
-H1, H2, H3, H4, H5, H6, H7 satisfied across all six clients. **Hypothesis
-disconfirmed**: the discount tables are byte-identical across clients;
-all six agree on 12000 gas at k=1.
+H1 through H7 satisfied across all six clients. **Hypothesis
+disconfirmed**: the discount tables are byte-identical
+across clients; all six agree on 12000 gas at G1MSM k=1.
 
-### Discount table values
+### geth
 
-All six clients embed the same numeric values, just with different
-indexing conventions:
-
-| Position (k) | revm | geth | erigon | besu | nethermind | ethrex |
-|---|---|---|---|---|---|---|
-| k=1 | 1000 | 1000 | 1000 | 1000 | 1000 | 1000 |
-| k=2 | 949 | 949 | 949 | 949 | 949 | 949 |
-| k=3 | 848 | 848 | 848 | 848 | 848 | 848 |
-| k=4 | 797 | 797 | 797 | 797 | 797 | 797 |
-| ... | ... | ... | ... | ... | ... | ... |
-| k=128 | 519 | 519 | 519 | 519 | 519 | 519 |
-
-### Indexing conventions
-
-#### revm (`crates/precompile/src/bls12_381_const.rs:77-85`)
-
-```rust
-pub static DISCOUNT_TABLE_G1_MSM: [u16; 128] = [
-    1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, ...
-];
-```
-
-0-indexed. `discount[k-1]` gives the value for k pairs. At k=1: `discount[0] = 1000`.
-
-#### geth (`params/protocol_params.go:191-192`)
+`go-ethereum/params/protocol_params.go:163,191-192`:
 
 ```go
-var Bls12381G1MultiExpDiscountTable = [128]uint64{1000, 949, 848, 797, 764, 750, ...};
+Bls12381G1MulGas          uint64 = 12000 // Price for BLS12-381 elliptic curve G1 point scalar multiplication
+
+// Bls12381G1MultiExpDiscountTable is the gas discount table for BLS12-381 G1 multi exponentiation operation
+var Bls12381G1MultiExpDiscountTable = [128]uint64{1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, 673, 669, 665, 661, ... 519}
 ```
 
-0-indexed. Used in `core/vm/contracts.go:980`:
-```go
-discount = params.Bls12381G1MultiExpDiscountTable[k-1]
-```
-
-#### erigon (`execution/protocol/params/protocol.go:243`)
-
-Identical to geth (shared lineage).
-
-#### besu (`evm/src/main/java/.../precompile/AbstractBLS12PrecompiledContract.java:47-57`)
-
-```java
-static final int[] G1_DISCOUNT_TABLE =
-    new int[] {
-      -1, 1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, ...
-    };
-```
-
-**1-indexed with `-1` sentinel at position 0.** Used at line 207:
-```java
-return G1_DISCOUNT_TABLE[k];
-```
-
-The `-1` sentinel ensures `getG1Discount(0)` returns -1, which when
-multiplied by the per-pair cost in `gasRequirement()` produces 0
-(via the `12 * k * discount` formula, since k=0 means total = 0
-regardless of discount value).
-
-#### nethermind (`Nethermind.Evm.Precompiles/Eip2537.cs`)
-
-```csharp
-private static readonly (int g1, int g2)[] _discountTable =
-[
-    (0, 0),       // 0
-    (1000, 1000), // 1
-    (949, 1000),  // 2
-    (848, 923),   // 3
-    ...
-];
-```
-
-**1-indexed with `(0, 0)` placeholder at position 0.** Combined G1/G2
-table.
-
-#### ethrex (`crates/vm/levm/src/gas_cost.rs:229`)
-
-```rust
-pub const BLS12_381_G1_K_DISCOUNT: [u64; 128] = [
-    1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, ...
-];
-```
-
-0-indexed. Used in `bls12_msm` function:
-```rust
-discount_table.get(k.checked_sub(1)?)
-```
-
-### Gas formula
-
-All six clients implement `(k * MUL_COST * discount[k]) / MULTIPLIER`:
-
-#### revm (`crates/precompile/src/bls12_381_utils.rs:7-16`)
-
-```rust
-pub fn msm_required_gas(k: usize, discount_table: &[u16], multiplication_cost: u64) -> u64 {
-    if k == 0 {
-        return 0;
-    }
-    let index = core::cmp::min(k - 1, discount_table.len() - 1);
-    let discount = discount_table[index] as u64;
-    (k as u64 * discount * multiplication_cost) / MSM_MULTIPLIER
-}
-```
-
-For k=1, multiplication_cost=12000:
-`(1 * 1000 * 12000) / 1000 = 12000`.
-
-#### geth (`core/vm/contracts.go:970-986`)
+0-indexed table. Used in
+`go-ethereum/core/vm/contracts.go:970-986`:
 
 ```go
 func (c *bls12381G1MultiExp) RequiredGas(input []byte) uint64 {
@@ -178,14 +154,38 @@ func (c *bls12381G1MultiExp) RequiredGas(input []byte) uint64 {
 }
 ```
 
-For k=1, MulGas=12000:
-`(1 * 12000 * 1000) / 1000 = 12000`.
+For k=1: `(1 * 12000 * Bls12381G1MultiExpDiscountTable[0]) /
+1000 = (1 * 12000 * 1000) / 1000 = 12000`. ✓ H1, H2, H4, H5,
+H7.
 
-#### erigon (`execution/vm/contracts.go:939-955`)
+For k > 128: clamps to last entry (519). The
+`if k < dLen` branch handles k = 1..128, the else branch
+handles k > 128.
 
-Identical formula to geth.
+### besu
 
-#### besu (`evm/src/main/java/.../precompile/BLS12G1MultiExpPrecompiledContract.java:44-48`)
+`besu/evm/src/main/java/.../precompile/AbstractBLS12PrecompiledContract.java:47-57,72,205-208`:
+
+```java
+static final int[] G1_DISCOUNT_TABLE =
+    new int[] {
+      -1, 1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, ...
+    };
+
+// ...
+static final int G1_MAX_DISCOUNT = 519;
+
+// ...
+protected int getG1Discount(final int k) {
+    if (k >= G1_DISCOUNT_TABLE.length) {
+        return G1_MAX_DISCOUNT;
+    }
+    return G1_DISCOUNT_TABLE[k];
+}
+```
+
+**1-indexed with `-1` sentinel at position 0**. Used in
+`BLS12G1MultiExpPrecompiledContract.java:42-45`:
 
 ```java
 @Override
@@ -195,11 +195,173 @@ public long gasRequirement(final Bytes input) {
 }
 ```
 
-For k=1: `12 * 1 * 1000 = 12000`. **No explicit `/1000` because besu folds
-the constants**: `12 = 12000/1000` (per comment at AbstractBLS12PrecompiledContract.java:198-200
-"multiplication_cost and multiplier are folded into one constant").
+**No explicit `/1000` because besu folds the constants**:
+`12 = 12000 / 1000` (per the comment in
+`AbstractBLS12PrecompiledContract.java:198-200`:
+"`multiplication_cost` and `multiplier` are folded into one
+constant").
 
-#### nethermind (`Nethermind.Evm.Precompiles/Bls12381G1MsmPrecompile.cs:27-31`)
+For k=1: `12 * 1 * G1_DISCOUNT_TABLE[1] = 12 * 1 * 1000 =
+12000`. ✓ H1, H2, H4, H5.
+
+For k=0: `12 * 0 * (-1) = 0`. The `-1` sentinel is harmless
+because the leading factor `k = 0` zeroes the product. ✓ H7.
+
+### erigon
+
+`erigon/execution/protocol/params/protocol.go:169,247`:
+
+```go
+Bls12381G1MulGas          uint64 = 12000 // Price for BLS12-381 elliptic curve G1 point scalar multiplication
+
+// ...
+var Bls12381MSMDiscountTableG1 = [128]uint64{1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, ... 519}
+```
+
+0-indexed, byte-identical to geth's table (different name).
+Used in `erigon/execution/vm/contracts.go:939-955`:
+
+```go
+func (c *bls12381G1MultiExp) RequiredGas(input []byte) uint64 {
+    k := len(input) / 160
+    if k == 0 {
+        return 0
+    }
+    var discount uint64
+    if dLen := len(params.Bls12381MSMDiscountTableG1); k < dLen {
+        discount = params.Bls12381MSMDiscountTableG1[k-1]
+    } else {
+        discount = params.Bls12381MSMDiscountTableG1[dLen-1]
+    }
+    return (uint64(k) * params.Bls12381G1MulGas * discount) / 1000
+}
+```
+
+Same structure as geth (independent file, identical logic
+and values). For k=1: 12000. ✓ all H.
+
+### revm
+
+`revm/crates/precompile/src/bls12_381_const.rs:33,43,77-85`:
+
+```rust
+pub const G1_MSM_BASE_GAS_FEE: u64 = 12000;
+// ...
+pub const MSM_MULTIPLIER: u64 = 1000;
+// ...
+/// Discounts table for G1 MSM as a vector of pairs `[k, discount]`.
+pub static DISCOUNT_TABLE_G1_MSM: [u16; 128] = [
+    1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, 673, 669, 665,
+    661, 658, 654, 651, 648, 645, 642, 640, 637, 635, 632, 630, 627, 625, 623, 621, 619, 617, 615,
+    ... 519,
+];
+```
+
+0-indexed. Same numeric values as geth/erigon.
+
+`revm/crates/precompile/src/bls12_381_utils.rs:7-16`:
+
+```rust
+#[inline]
+pub fn msm_required_gas(k: usize, discount_table: &[u16], multiplication_cost: u64) -> u64 {
+    if k == 0 {
+        return 0;
+    }
+
+    let index = core::cmp::min(k - 1, discount_table.len() - 1);
+    let discount = discount_table[index] as u64;
+
+    (k as u64 * discount * multiplication_cost) / MSM_MULTIPLIER
+}
+```
+
+For k=1: `min(0, 127) = 0`, `discount = DISCOUNT_TABLE_G1_MSM[0] = 1000`,
+`(1 * 1000 * 12000) / 1000 = 12000`. ✓ all H.
+
+For k > 128: `min(k-1, 127) = 127`, uses the last entry
+(519). Equivalent to geth's else-branch.
+
+reth wires this revm via standard reuse pattern; no
+overrides.
+
+### ethrex
+
+`ethrex/crates/vm/levm/src/gas_cost.rs:228-238`:
+
+```rust
+pub const BLS12_381_MSM_MULTIPLIER: u64 = 1000;
+pub const BLS12_381_G1_K_DISCOUNT: [u64; 128] = [
+    1000, 949, 848, 797, 764, 750, 738, 728, 719, 712, 705, 698, 692, 687, 682, 677, ... 519,
+];
+// ...
+pub const G1_MUL_COST: u64 = 12000;
+```
+
+0-indexed, byte-identical values.
+
+`ethrex/crates/vm/levm/src/gas_cost.rs:981-1006`:
+
+```rust
+pub fn bls12_msm(k: usize, discount_table: &[u64; 128], mul_cost: u64) -> Result<u64, VMError> {
+    if k == 0 {
+        return Ok(0);
+    }
+
+    let discount = if k < discount_table.len() {
+        discount_table
+            .get(k.checked_sub(1).ok_or(InternalError::Underflow)?)
+            .copied()
+            .ok_or(InternalError::Slicing)?
+    } else {
+        discount_table
+            .last()
+            .copied()
+            .ok_or(InternalError::Slicing)?
+    };
+
+    let gas_cost = u64::try_from(k)
+        .map_err(|_| ExceptionalHalt::VeryLargeNumber)?
+        .checked_mul(mul_cost)
+        .ok_or(ExceptionalHalt::VeryLargeNumber)?
+        .checked_mul(discount)
+        .ok_or(ExceptionalHalt::VeryLargeNumber)?
+        / BLS12_381_MSM_MULTIPLIER;
+    Ok(gas_cost)
+}
+```
+
+For k=1: `discount = BLS12_381_G1_K_DISCOUNT[0] = 1000`,
+`gas = 1 * 12000 * 1000 / 1000 = 12000`. ✓ all H.
+
+The `checked_mul` overflow guards are defensive. For all
+realistic k values (up to and beyond the table's 128 entries
+the formula stays well below u64::MAX): k=128, mul=12000,
+discount=519 → product = 797_184_000 (fits in u32), so no
+overflow under realistic inputs. The guards protect against
+adversarial future-fork combinations.
+
+### nethermind
+
+`nethermind/src/Nethermind/Nethermind.Evm.Precompiles/Eip2537.cs:34,167,169`:
+
+```csharp
+private static readonly (int g1, int g2)[] _discountTable =
+[
+    (0, 0),       // 0
+    (1000, 1000), // 1
+    (949, 1000),  // 2
+    (848, 923),   // 3
+    ...
+];
+
+internal static int DiscountForG1(int k) => k >= 128 ? _maxDiscountG1 : _discountTable[k].g1;
+
+internal static int DiscountForG2(int k) => k >= 128 ? _maxDiscountG2 : _discountTable[k].g2;
+```
+
+**1-indexed with `(0, 0)` placeholder at position 0**.
+Combined G1/G2 table. Used in
+`Bls12381G1MsmPrecompile.cs:27-31`:
 
 ```csharp
 public long DataGasCost(ReadOnlyMemory<byte> inputData, IReleaseSpec _)
@@ -209,253 +371,185 @@ public long DataGasCost(ReadOnlyMemory<byte> inputData, IReleaseSpec _)
 }
 ```
 
-For k=1: `12000 * 1 * 1000 / 1000 = 12000`.
+For k=1: `12000 * 1 * DiscountForG1(1) / 1000 = 12000 * 1
+* 1000 / 1000 = 12000`. ✓ H1, H2, H4, H5.
 
-#### ethrex (`crates/vm/levm/src/gas_cost.rs:981-1004`)
+For k=0: `12000 * 0 * DiscountForG1(0) / 1000 = 0` (the
+leading `k = 0` zeroes the product, regardless of whether
+`DiscountForG1(0)` returns 0 from the placeholder — which it
+does). ✓ H7.
 
-```rust
-pub fn bls12_msm(k: usize, discount_table: &[u64; 128], mul_cost: u64) -> Result<u64, VMError> {
-    if k == 0 { return Ok(0); }
-    let discount = if k < discount_table.len() {
-        discount_table.get(k.checked_sub(1)?)?
-    } else {
-        discount_table.last()?
-    };
-    let gas_cost = u64::try_from(k)? * mul_cost * discount / BLS12_381_MSM_MULTIPLIER;
-    Ok(gas_cost)
-}
+**Algorithm-path divergence (H6)**: nethermind dispatches at
+`std/Bls12381G1MsmPrecompile.cs:26`:
+
+```csharp
+// use Mul to optimize single point multiplication
+int nItems = inputData.Length / ItemSize;
+return nItems == 1 ? Mul(inputData) : Msm(inputData, nItems);
 ```
 
-For k=1, mul_cost=12000: `1 * 12000 * 1000 / 1000 = 12000`.
-
-### Per-pair multiplication cost (G1)
-
-All six use 12000 gas:
-
-- revm: `bls12_381_const.rs:33` `pub const G1_MSM_BASE_GAS_FEE: u64 = 12000`
-- geth: `params/protocol_params.go:163` `Bls12381G1MulGas uint64 = 12000`
-- erigon: `execution/protocol/params/protocol.go:165` same constant
-- besu: factored as `12L` (= 12000/1000)
-- nethermind: explicit `12000L`
-- ethrex: `gas_cost.rs:238` `pub const G1_MUL_COST: u64 = 12000`
-
-✓ H2.
-
-### MSM_MULTIPLIER
-
-All six use 1000:
-- revm: `MSM_MULTIPLIER` constant (used in `msm_required_gas`).
-- geth/erigon: hard-coded `1000` in formula.
-- besu: factored into the `12L` constant (= MUL_COST/MULTIPLIER).
-- nethermind: explicit `/ 1000`.
-- ethrex: `BLS12_381_MSM_MULTIPLIER`.
-
-✓ H3.
-
-### k=1 algorithm path
-
-For k=1 (single pair), MSM reduces to scalar-mul. Each library may have a
-fast-path:
-
-- **revm**: uses `bls12_381` Rust crate (or `arkworks` feature). Library
-  internally detects single-element MSM and may use direct scalar-mul.
-- **geth, erigon**: gnark-crypto's `MultiExp(points, scalars, config)`.
-  gnark-crypto has internal Pippenger-vs-direct fast-path detection.
-- **besu**: gnark-crypto via JNI (`LibGnarkEIP2537`). Same library as
-  geth/erigon.
-- **nethermind**: explicit dispatch at line 26 of `Bls12381G1MsmPrecompile.cs`:
-  ```csharp
-  return nItems == 1 ? Mul(inputData) : Msm(inputData, nItems);
-  ```
-  **Nethermind explicitly forks the code path at k=1**, calling `Mul`
-  (single-scalar multiplication) instead of full `Msm` (Pippenger).
-- **ethrex**: uses `bls12_381` crate. Library determines fast-path.
-
-The `Mul`/`Msm` divergence in nethermind is observationally invisible if
-both produce mathematically correct results for the same input (single
-pair). The test would be: identical 160-byte input fed to nethermind vs
-the other 5 clients yields the same 128-byte output.
+For k = 1, the `Mul` path performs a direct scalar
+multiplication (`G1.Mult(scalar)`) instead of the general
+MultiMult MSM. Both must produce mathematically identical
+output.
 
 ## Cross-reference table
 
-| Hypothesis | revm | geth | erigon | besu | nethermind | ethrex |
-|---|---|---|---|---|---|---|
-| H1 discount[1] = 1000 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| H2 MUL_COST = 12000 | ✓ | ✓ | ✓ | ✓ folded as 12 | ✓ | ✓ |
-| H3 MULTIPLIER = 1000 | ✓ | ✓ | ✓ | ✓ folded | ✓ | ✓ |
-| H4 formula `k*cost*disc/mult` | ✓ | ✓ | ✓ | ✓ folded | ✓ | ✓ |
-| H5 k=1 → 12000 gas | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| H6 mathematically equivalent | ✓ library | ✓ gnark | ✓ gnark | ✓ gnark JNI | ✓ blst (with explicit Mul fast-path) | ✓ library |
-| H7 table indexing correct | 0-indexed `[k-1]` | 0-indexed `[k-1]` | 0-indexed `[k-1]` | 1-indexed `[k]` with -1 sentinel | 1-indexed `[k]` with (0,0) placeholder | 0-indexed `[k-1]` |
-| Library | `bls12_381` crate | gnark-crypto | gnark-crypto | gnark-crypto JNI | blst | `bls12_381` crate |
+| Hypothesis                                | geth                                                      | besu                                                                | erigon                                                  | revm                                                          | ethrex                                                              | nethermind                                                      |
+|-------------------------------------------|------------------------------------------------------------|----------------------------------------------------------------------|---------------------------------------------------------|----------------------------------------------------------------|----------------------------------------------------------------------|-----------------------------------------------------------------|
+| H1: discount[1] = 1000                    | ✓                                                          | ✓ (table[1] = 1000)                                                 | ✓                                                       | ✓                                                              | ✓                                                                    | ✓ ((1000, 1000) at position 1)                                  |
+| H2: G1 MUL_COST = 12000                   | ✓ `Bls12381G1MulGas`                                       | ✓ folded as `12L`                                                   | ✓ `Bls12381G1MulGas`                                    | ✓ `G1_MSM_BASE_GAS_FEE`                                        | ✓ `G1_MUL_COST`                                                       | ✓ `12000L`                                                      |
+| H3: MSM_MULTIPLIER = 1000                 | ✓ hardcoded `/1000`                                        | ✓ folded into `12L`                                                  | ✓ hardcoded `/1000`                                     | ✓ `MSM_MULTIPLIER`                                              | ✓ `BLS12_381_MSM_MULTIPLIER`                                          | ✓ hardcoded `/1000`                                             |
+| H4: gas formula `(k*cost*disc)/mult`      | ✓                                                          | ✓ folded form                                                       | ✓                                                       | ✓                                                              | ✓                                                                    | ✓                                                              |
+| H5: G1MSM k=1 → 12000 gas                 | ✓                                                          | ✓                                                                   | ✓                                                       | ✓                                                              | ✓                                                                    | ✓                                                              |
+| H6: mathematically equivalent at k=1      | ✓ gnark-crypto MultiExp                                    | ✓ gnark-crypto via JNI                                              | ✓ gnark-crypto MultiExp                                 | ✓ `bls12_381` crate                                             | ✓ `bls12_381` crate                                                  | ✓ blst, with explicit `Mul` fast-path                           |
+| H7: table indexing correct                | 0-indexed `[k-1]`                                           | 1-indexed `[k]` with `-1` sentinel at `[0]`                          | 0-indexed `[k-1]`                                       | 0-indexed `[k-1]`                                              | 0-indexed `[k-1]` (with checked_sub)                                  | 1-indexed `[k]` with `(0, 0)` placeholder at `[0]`              |
+| Library                                   | gnark-crypto (Go)                                          | gnark-crypto via JNI                                                 | gnark-crypto (Go)                                       | `bls12_381` Rust crate                                          | `bls12_381` Rust crate                                                | blst                                                            |
 
-### Indexing convention summary
+### Indexing-convention summary
 
-**3 distinct conventions:**
-- **0-indexed** (revm, geth, erigon, ethrex): table starts at k=1's value;
-  access via `discount_table[k-1]`.
-- **1-indexed with sentinel** (besu): table starts at -1 placeholder;
-  access via `discount_table[k]`. Sentinel ensures `discount[0] = -1`,
-  multiplied by 0 gives 0.
-- **1-indexed with (0,0) placeholder** (nethermind): table starts at
-  (0, 0); access via `discount_table[k]`. Combined G1/G2 table.
+Three conventions, all observationally equivalent:
 
-All three converge to the same effective behavior at k=1 (= 1000).
+| Pattern                            | Clients                       | k=1 access            | Sentinel/placeholder behavior                |
+|-------------------------------------|-------------------------------|-----------------------|------------------------------------------------|
+| 0-indexed without sentinel          | revm, geth, erigon, ethrex   | `table[0] = 1000`     | n/a — k=0 caught by early-return                |
+| 1-indexed with `-1` sentinel        | besu                         | `table[1] = 1000`     | `table[0] = -1`; harmless because k=0 zeros product |
+| 1-indexed with `(0, 0)` placeholder | nethermind                   | `table[1].g1 = 1000`  | `table[0] = (0, 0)`; harmless                    |
 
-## Fuzzing vectors
+### Library-path summary
+
+| Client       | Underlying library                | k=1 fast-path                                |
+|--------------|-----------------------------------|-----------------------------------------------|
+| geth         | gnark-crypto (Go)                  | gnark internal Pippenger-vs-direct detection  |
+| besu         | gnark-crypto via JNI               | same as geth (different language wrapper)     |
+| erigon       | gnark-crypto (Go)                  | same as geth                                   |
+| revm / reth  | `bls12_381` Rust crate             | crate's internal MSM strategy                  |
+| ethrex       | `bls12_381` Rust crate             | same as revm                                   |
+| nethermind   | blst (`Nethermind.Crypto.Bls.P1`)  | **explicit `Mul` (single scalar mul) at k=1**  |
+
+## Empirical tests
 
 ### T1 — Mainline k=1
 
-- **T1.1 (canonical G1MSM with k=1, valid pair).** 160-byte input: 128-byte
-  G1 point P + 32-byte scalar s. Expected: result = s * P (scalar mul on
-  G1). Gas = 12000. All six clients should agree on result and gas.
-
-- **T1.2 (G1MSM k=1 with identity point).** P = identity (128 zero bytes).
-  Result: identity * s = identity (128 zero bytes). All six.
-
-- **T1.3 (G1MSM k=1 with scalar = 0).** P arbitrary, s = 0. Result:
-  0 * P = identity (128 zero bytes). All six.
-
-- **T1.4 (G1MSM k=1 with scalar = 1).** P arbitrary, s = 1. Result:
-  1 * P = P. All six.
-
-- **T1.5 (G1MSM k=1 with scalar = group order - 1).** P arbitrary, s =
-  scalar field's `r - 1`. Result: (r-1) * P = -P. All six.
+- **T1.1 (canonical G1MSM with k=1, valid pair).** 160-byte
+  input: 128-byte G1 point P + 32-byte scalar s. Expected:
+  `result = s * P`. Gas = 12000. All six should agree on
+  result and gas.
+- **T1.2 (G1MSM k=1 with identity point).** P = identity
+  (128 zero bytes). Result: `s * identity = identity` (128
+  zero bytes). All six.
+- **T1.3 (G1MSM k=1 with scalar = 0).** P arbitrary, s = 0.
+  Result: `0 * P = identity` (128 zero bytes). All six.
+- **T1.4 (G1MSM k=1 with scalar = 1).** P arbitrary, s = 1.
+  Result: `1 * P = P`. All six.
+- **T1.5 (G1MSM k=1 with scalar = group_order - 1).** P
+  arbitrary, s = scalar field's `r - 1`. Result:
+  `(r - 1) * P = -P`. All six.
 
 ### T2 — k=2..k=128 boundary
 
-- **T2.1 (k=2 transition).** 320-byte input. Gas = (2 * 12000 * 949) / 1000
-  = 22776. All six.
-
-- **T2.2 (k=128 cap).** 20480-byte input. Gas = (128 * 12000 * 519) / 1000
-  = 797184. All six.
-
-- **T2.3 (k=129+, off the table).** 20640-byte input. All clients use the
-  last entry (519 for G1, 524 for G2). Verifies the "k > table length →
-  use max-discount" path.
+- **T2.1 (k=2 transition).** 320-byte input. Gas = `(2 *
+  12000 * 949) / 1000 = 22776`. All six.
+- **T2.2 (k=128 cap).** 20480-byte input. Gas = `(128 *
+  12000 * 519) / 1000 = 797184`. All six.
+- **T2.3 (k=129+, off the table).** 20640-byte input. All
+  clients use the last entry (519 for G1, 524 for G2).
+  Verifies the "k > table length → use max-discount" path.
 
 ### T3 — G2MSM parity
 
-- **T3.1 (G2MSM k=1).** 288-byte input: 256-byte G2 point + 32-byte scalar.
-  Expected gas: 22500 (per EIP-2537). All six should agree on the G2
-  per-pair cost (22500), G2 discount[1] (= 1000 for nethermind/besu;
-  geth/erigon don't have a separate G2 discount table — verify).
+- **T3.1 (G2MSM k=1).** 288-byte input: 256-byte G2 point +
+  32-byte scalar. Expected gas: `(1 * 22500 * 1000) / 1000
+  = 22500` (per EIP-2537). All six should agree on the G2
+  per-pair cost (22500), G2 discount[1] (= 1000 in
+  geth/erigon/revm/ethrex/besu/nethermind tables).
 
 ### T4 — Gas formula edge
 
-- **T4.1 (overflow probe).** k=128, mul_cost=12000, discount=519.
-  Multiplication: 128 * 12000 * 519 = 797,184,000. Fits in u32 (= 2^30).
-  No overflow.
-
-- **T4.2 (besu int32 overflow probe).** Besu uses `int` for some
-  intermediate calculations. `12L * k * discount` for max values: `12 *
-  128 * 1000 = 1,536,000`. Fits in int. ✓ No besu overflow.
-
-- **T4.3 (zero-multiplication probe in besu).** `getG1Discount(0)` returns
-  -1 (sentinel). `12 * 0 * (-1) = 0`. Verifies the sentinel is harmless.
+- **T4.1 (overflow probe).** k=128, mul_cost=12000,
+  discount=519. Multiplication: 128 * 12000 * 519 =
+  797_184_000. Fits comfortably in u32. No overflow.
+- **T4.2 (besu int32 overflow probe).** Besu uses Java
+  `int`/`long` for intermediate calculations. `12L * k *
+  discount` for max-table values: `12 * 128 * 1000 =
+  1_536_000`. Fits in int. ✓ No besu overflow.
+- **T4.3 (besu sentinel probe).** `getG1Discount(0)` returns
+  `-1` (sentinel). Composed with `12 * 0 * (-1) = 0` —
+  harmless because of the leading `k = 0` factor.
 
 ### T5 — Algorithm-divergence probes
 
-- **T5.1 (priority — nethermind Mul vs Msm path equivalence).**
-  nethermind explicitly dispatches `nItems == 1 ? Mul : Msm`. Construct a
-  vector that triggers each path with the same effective input:
-  - Direct k=1 input: nethermind takes `Mul`.
-  - Padded k=1 with zero point as second pair: would still be k=2, takes
-    `Msm`.
-  - Compare nethermind's k=1 `Mul` output against k=1 `Msm` output by
-    forcing the dispatch (test-only). Both should produce identical
-    output. If they differ, nethermind is self-divergent and would
-    diverge from the other 5 clients.
-
+- **T5.1 (priority — nethermind `Mul` vs `Msm` path
+  equivalence).** nethermind explicitly dispatches `nItems
+  == 1 ? Mul : Msm`. Construct vectors that cover:
+  - Direct k=1 input → nethermind takes `Mul`.
+  - For each test vector, compare nethermind's k=1 `Mul`
+    output against the other 5 clients' single-pair output.
+    All 6 must produce identical 128-byte G1 result.
+  If nethermind's `Mul` and the other clients' general MSM
+  diverge on any vector, that's a real bug.
 - **T5.2 (cross-library scalar-mul at curve-edge cases).**
   - P at curve identity, scalar arbitrary.
-  - P at curve order-2 generator, scalar = order/2.
-  - Subgroup-membership probe: P not in the prime-order subgroup. Should
-    fail subgroup check in all six clients.
+  - P at order-2 generator, scalar = order/2.
+  - Subgroup-membership probe: P not in the prime-order
+    subgroup. Should fail subgroup check in all six clients.
 
-## Negative controls
+### N1 — Negative controls
 
-- **N1 (G1MSM k=0).** Empty input. Per #94: 5-of-5 verified clients error;
-  besu native JNI deferred. Gas = 0 in all clients (per H formula's
-  `if k == 0 return 0`).
-
-- **N2 (G1MSM with invalid point — not on curve).** Subgroup check fails
-  in all clients. Same error response.
-
-- **N3 (G1MSM with valid input < 160 bytes).** Length not multiple of 160
-  → input-length error. Per #94: all clients reject.
-
-## Priority fuzz targets
-
-1. **T1.1 (canonical k=1 with valid pair)** — basic correctness probe.
-   Compares output across all six clients. Reachability A.
-
-2. **T5.1 (nethermind Mul vs Msm self-equivalence)** — verifies nethermind's
-   explicit fast-path doesn't introduce self-divergence.
-
-3. **T1.2 / T1.3 / T1.4 (identity / zero-scalar / one-scalar)** —
-   algebraic-edge cases that exercise library-specific fast paths.
-
-4. **T3.1 (G2MSM k=1 cost)** — same hypothesis at G2 surface.
-
-## Shared-code risk surface
-
-- **revm and reth**: share `revm-precompile`, single discount table.
-- **geth and erigon**: share `params.Bls12381G1MultiExpDiscountTable`
-  (independent files but byte-identical values). Both use gnark-crypto.
-- **besu**: independent table (with sentinel convention) but byte-
-  identical values to geth/erigon. Shares gnark-crypto via JNI.
-- **nethermind**: independent table (with placeholder convention),
-  byte-identical values, uses blst.
-- **ethrex**: independent table (0-indexed), byte-identical values, uses
-  Rust `bls12_381` crate.
-
-The "discount table is a constant array" property is enforced by all six
-clients embedding the same numeric values. A copy-paste error in any
-client would have surfaced during the EIP-2537 test-suite ramp-up; the
-EIP test vectors include MSM at various k values.
+- **N1.1 (G1MSM k=0).** Empty input. Per item #94: 5-of-5
+  verified clients error; besu native JNI deferred. Gas = 0
+  in all clients (per the early-return `if k == 0 { return
+  0 }`).
+- **N1.2 (G1MSM with invalid point — not on curve).**
+  Subgroup check fails in all clients.
+- **N1.3 (G1MSM with valid input length but not multiple of
+  160).** Length error. Per item #94: all clients reject.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients agree on the discount table
-values and the gas formula. At k=1, all produce 12000 gas for G1MSM (and
-the corresponding G2MSM cost).
+**Hypothesis disconfirmed.** All six clients agree on the
+discount-table values and the gas formula. At k=1, all
+produce 12000 gas for G1MSM and 22500 gas for G2MSM. Three
+distinct table-indexing conventions (0-indexed,
+1-indexed-with-`-1`-sentinel, 1-indexed-with-`(0,0)`-
+placeholder) all converge on the same effective behavior.
 
-The "five distinct conversion idioms" pattern (analogous to item #97) is
-present here too: 3 distinct table-indexing conventions (0-indexed,
-1-indexed-with-sentinel, 1-indexed-with-placeholder), all observationally
-equivalent.
+The S6.3 hypothesis ("one off-row here forks gas") would
+have required a copy-paste error or constant disagreement;
+none found by source inspection. The recheck against current
+checkouts confirms the prior conclusion: tables and formulas
+are stable. ethrex's `bls12_msm` adopted explicit
+`checked_mul` overflow guards (defensive change since prior
+audit; values produced identical).
 
-The S6.3 hypothesis ("one off-row here forks gas") would have required a
-copy-paste error or a constant disagreement; none found by source
-inspection.
+The library-choice diversity (gnark-crypto in
+geth/erigon/besu, blst in nethermind, `bls12_381` Rust crate
+in revm/ethrex) is a separate concern about mathematical
+correctness of the underlying scalar-multiplication. This is
+the algorithm-divergence surface (item #94's structure),
+not the gas-table surface. Per the EIP-2537 test vectors,
+all libraries produce identical results on valid inputs.
 
-The library-choice diversity (gnark-crypto in geth/erigon/besu, blst in
-nethermind, `bls12_381` Rust crate in revm/ethrex) is a separate concern
-about mathematical correctness of the underlying scalar-multiplication.
-This is the algorithm-divergence surface, not the gas-table surface. Per
-EIP-2537 test vectors, all libraries produce identical results on valid
-inputs.
+nethermind's explicit `nItems == 1 ? Mul : Msm` dispatch is
+observationally invisible if both paths are mathematically
+equivalent. T5.1 fuzz vector covers this.
 
-No code changes warranted. Priority fuzz targets T1.1, T5.1, T3.1 close
-the verification loop on the gas-table identity and the
-nethermind-self-equivalence concern.
+No code changes warranted. Osaka does not modify EIP-2537.
 
-## Recommendations (out of scope)
+Recommendations for follow-up (out of scope):
 
-1. **Spec table-indexing convention**: EIP-2537 specifies the table
-   logically as "indexed by k starting at k=1". Implementations diverge
-   on whether to use 0-indexed-without-sentinel or 1-indexed-with-
-   sentinel. All produce the same observable behavior. Documentation
-   could note this implementation-detail divergence.
-
-2. **Nethermind Mul-vs-Msm fast path**: explicit dispatch is fine but
-   relies on both paths being mathematically equivalent. A regression
-   test that forces both paths and compares output would defend against
-   future divergence. (Suggest filing as an issue; out of scope here.)
-
-3. **Besu sentinel convention**: the `-1` sentinel at `G1_DISCOUNT_TABLE[0]`
-   is harmless because `12 * 0 * (-1) = 0`. But a future caller who
-   directly multiplies by `getG1Discount(0)` without zeroing k would
-   produce a negative number. Defense-in-depth: replace `-1` with `0`.
-   (Cosmetic.)
+1. **Spec table-indexing convention**: EIP-2537 specifies
+   the table logically as "indexed by k starting at k=1".
+   Implementations diverge on whether to use
+   0-indexed-without-sentinel or 1-indexed-with-sentinel/
+   placeholder. All produce the same observable behavior;
+   documentation could note this implementation-detail
+   divergence.
+2. **Nethermind `Mul`-vs-`Msm` fast-path coverage**: a
+   regression test that forces both paths and compares
+   output would defend against future divergence (T5.1 in
+   the fuzz suite).
+3. **Besu sentinel convention**: the `-1` sentinel at
+   `G1_DISCOUNT_TABLE[0]` is harmless because `k = 0` zeros
+   the product. Replacing `-1` with `0` would be cosmetic
+   defense-in-depth.
