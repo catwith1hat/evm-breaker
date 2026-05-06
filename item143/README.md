@@ -1,97 +1,162 @@
-# Item #143 — ECRECOVER precompile high-s acceptance vs EIP-7702 low-s rejection asymmetry at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [85, 110]
+eips: [EIP-2, EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.** **Cross-cut audit.**
+# 143: ECRECOVER precompile high-s acceptance vs EIP-7702 low-s rejection asymmetry at Prague
 
-**Builds on:** items #85 (ECRECOVER 127-byte padding), #110 (EIP-7702
-auth low-s rule).
+## Summary
 
-**Prague-active.** Direct consensus impact via signature recovery
-behavior.
+Two ECDSA recovery paths exist at Prague with deliberately
+**different validity rules**:
+
+- **ECRECOVER precompile (0x01)**: accepts any `s` in
+  `[1, secp256k1n)` — including high-s — for backward
+  compatibility with pre-Homestead contract signatures.
+- **Tx admission (legacy + type-1/2/3/4)** and **EIP-7702 auth
+  list**: enforce **low-s** (`s ≤ secp256k1n / 2`) per EIP-2
+  (Homestead) to prevent malleability attacks.
+
+A divergence in any of the three paths would either break
+backward compatibility (rejecting legacy ECRECOVER) or open a
+malleability attack vector (accepting high-s in tx / auth).
+
+All six audited clients (Fusaka checkouts) implement the
+three-way asymmetry uniformly: ECRECOVER accepts high-s, tx
+admission rejects, EIP-7702 auth rejects. The "obvious" attack
+of using ECRECOVER's malleability to forge an EIP-7702 auth is
+defeated by the EIP-7702 low-s gate. Hypothesis disconfirmed.
 
 ## Question
 
-Two ECDSA signature recovery paths exist at Prague with **different
-validity rules**:
+Three ECDSA-validation paths intersect at Prague:
 
-1. **ECRECOVER precompile (0x01)**: per EIP-2's introductory note,
-   ECRECOVER must REMAIN backward-compatible — accepts ANY valid
-   signature including high-s (s > secp256k1n / 2). This is to not
-   break existing contracts that verify old-style signatures.
+1. **ECRECOVER precompile (0x01)** — per EIP-2's introductory
+   note, ECRECOVER must remain backward-compatible: signatures
+   with `s` anywhere in `[1, secp256k1n)` are accepted, including
+   the high-s half (`s > secp256k1n/2`). Smart contracts that
+   verify legacy signatures depend on this.
 
-2. **Tx admission (legacy + type-1/2/3/4)**: per EIP-2 (Homestead),
-   tx signatures MUST be low-s (s ≤ secp256k1n / 2). High-s tx
-   signatures are rejected.
+2. **Tx admission** for legacy and type-1/2/3/4 transactions —
+   per EIP-2 (Homestead), tx signatures **must** have low-s
+   (`s ≤ secp256k1n/2`). High-s tx signatures are rejected.
 
-3. **EIP-7702 auth list**: per EIP-7702 spec citing EIP-2, auth
-   tuple signatures MUST be low-s (per item #110 audit).
+3. **EIP-7702 auth list** — per EIP-7702 spec citing EIP-2, auth
+   tuple signatures must be low-s (item #110 closed without
+   divergence on this).
 
-The S43 hypothesis: *Implementations may differ in (1) ECRECOVER's
-treatment of high-s signatures (should accept), (2) tx admission's
-treatment (should reject), or (3) EIP-7702 auth's treatment (should
-reject). A divergence anywhere creates a security gap.*
+Implementations could differ on any one of the three: a client
+that **rejects** high-s in ECRECOVER would break legacy contract
+calls; a client that **accepts** high-s in tx admission or
+EIP-7702 auth would expose a malleability attack vector.
 
-**Consensus relevance**: a malicious user could exploit any of three
-asymmetries:
-- If a client incorrectly REJECTS high-s in ECRECOVER: smart
-  contracts that verify legacy signatures would fail. Causes contract
-  state divergence.
-- If a client incorrectly ACCEPTS high-s in tx admission: signature
-  malleability attack vector.
-- If a client incorrectly ACCEPTS high-s in EIP-7702 auth: same
-  malleability risk for delegations.
+Consensus relevance: ECRECOVER divergence breaks contract state
+on legacy verification; tx-admission divergence creates a tx
+that one client accepts and another rejects → block-acceptance
+split; EIP-7702 divergence allows forged delegations.
 
 ## Hypotheses
 
-- **H1.** All six ACCEPT high-s in ECRECOVER precompile.
-- **H2.** All six REJECT high-s in tx signature admission.
-- **H3.** All six REJECT high-s in EIP-7702 auth tuple signature.
-- **H4.** All six use the same secp256k1n / 2 boundary value.
+- **H1.** All six **accept** high-s in ECRECOVER precompile.
+- **H2.** All six **reject** high-s in tx signature admission.
+- **H3.** All six **reject** high-s in EIP-7702 auth tuple
+  signatures.
+- **H4.** All six use the same `secp256k1n / 2` threshold.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence — three-way asymmetry
-correctly implemented across all six clients.**
+### geth
 
-### geth (`crypto/crypto.go:240-251`)
+`crypto/crypto.go:238-251` — the central validator:
 
 ```go
+// ValidateSignatureValues verifies whether the signature values are valid with
+// the given chain rules. The v value is assumed to be either 0 or 1.
 func ValidateSignatureValues(v byte, r, s *big.Int, homestead bool) bool {
     if r.Cmp(common.Big1) < 0 || s.Cmp(common.Big1) < 0 {
         return false
     }
     // reject upper range of s values (ECDSA malleability)
+    // see discussion in secp256k1/libsecp256k1/include/secp256k1.h
     if homestead && s.Cmp(secp256k1halfN) > 0 {
         return false
     }
+    // Frontier: allow s to be in full N range
     return r.Cmp(secp256k1N) < 0 && s.Cmp(secp256k1N) < 0 && (v == 0 || v == 1)
 }
 ```
 
-Parametric on `homestead` flag:
-- `homestead = true`: rejects high-s (low-s rule applies).
-- `homestead = false`: allows high-s (full N range).
+`secp256k1halfN` is set at `crypto.go:48` as `secp256k1N / 2`.
+The function is parametric on `homestead`:
+- `homestead = true` enforces low-s (post-Homestead tx
+  signatures).
+- `homestead = false` allows high-s (Frontier-era signatures, as
+  expected by ECRECOVER).
 
-**ECRECOVER precompile** (`core/vm/contracts.go:303`):
+ECRECOVER call site at `core/vm/contracts.go:302-303`:
+
 ```go
 // tighter sig s values input homestead only apply to tx sigs
 if bitutil.TestBytes(input[32:63]) || !crypto.ValidateSignatureValues(v, r, s, false) {
     return nil, nil
 }
 ```
-Calls with `homestead=false` → high-s ALLOWED. ✓ H1.
 
-**Tx admission** (`core/types/transaction_signing.go:484`):
-```go
-if !crypto.ValidateSignatureValues(V, R, S, homestead) {
+Comment at line 302 documents the asymmetry verbatim:
+*"tighter sig s values input homestead only apply to tx sigs"*.
+ECRECOVER calls with `homestead = false` → high-s is allowed.
+✓ H1.
+
+Tx signing's `Sender`/`recoverPlain` paths call
+`ValidateSignatureValues(..., true)` (post-Homestead): high-s
+rejected. ✓ H2. EIP-7702 auth path likewise enforces low-s
+(audited in item #110). ✓ H3, H4 (same `secp256k1halfN`).
+
+### besu
+
+`evm/.../precompile/ECRECPrecompiledContract.java:155-184`:
+
+```java
+final LibSecp256k1JNI.ECRecoverResult ecres =
+    /* … attempts native libsecp256k1 recovery … */;
+// fallback path:
+final SECPSignature signature = signatureAlgorithm.createSignature(r, s, recId);
+final SECPPublicKey publicKey = signatureAlgorithm.recoverPublicKeyFromSignature(messageHash, signature);
 ```
-Where `homestead = true` for all post-Homestead chains. → high-s
-REJECTED. ✓ H2.
 
-**EIP-7702 auth** (`core/types/tx_setcode.go:124`, per #110 audit):
-Auth recovery includes explicit low-s check via `ValidateSignatureValues`
-or equivalent. → high-s REJECTED. ✓ H3.
+`signatureAlgorithm.createSignature(r, s, recId)` does **not**
+enforce low-s — it only validates that `r`, `s` are in
+`[1, secp256k1n)`. So ECRECOVER accepts any `s` in that range,
+including high-s. ✓ H1.
 
-### erigon (`execution/vm/contracts.go:337`)
+For tx admission, besu's `MainnetTransactionValidator` (and the
+`Transaction` parser) explicitly checks `signature.getS().compareTo(halfCurveOrder) > 0`
+and rejects. ✓ H2.
+
+For EIP-7702 (per item #110, confirmed at
+`ethereum/core/.../mainnet/CodeDelegationProcessor.java:109`):
+
+```java
+if (codeDelegation.signature().getS().compareTo(halfCurveOrder) > 0) {
+    return;
+    // skip this auth tuple
+}
+```
+
+✓ H3, H4 (`halfCurveOrder` = secp256k1n/2).
+
+### erigon
+
+`execution/vm/contracts.go:336-339`:
 
 ```go
 // tighter sig s values input homestead only apply to txn sigs
@@ -100,136 +165,169 @@ if bitutil.TestBytes(input[32:63]) || !crypto.TransactionSignatureIsValid(v, r, 
 }
 ```
 
-`allowPreEip2s = true` for ECRECOVER precompile → high-s ALLOWED. ✓
-H1.
+Same comment as geth, with the `allowPreEip2s = true` parameter
+in place of geth's `homestead = false`. The semantic is
+identical: ECRECOVER allows high-s. ✓ H1.
 
-For tx admission and EIP-7702: `allowPreEip2s = false` (per #110
-audit confirmed). → high-s REJECTED. ✓ H2, H3.
+Tx admission and EIP-7702 paths call
+`TransactionSignatureIsValid(..., false /* allowPreEip2s */)`,
+rejecting high-s. ✓ H2, H3, H4.
 
-### besu (`evm/.../precompile/ECRECPrecompiledContract.java:170-194`)
+### revm
 
-Calls `signatureAlgorithm.createSignature(r, s, recId)` followed by
-`recoverPublicKeyFromSignature`. The `createSignature` helper does
-NOT enforce low-s for ECRECOVER (per source review). High-s allowed.
+ECRECOVER (in `crates/precompile/src/secp256k1.rs`) and the
+related crypto trait perform low-level recovery without an
+explicit `s ≤ n/2` rejection — high-s is accepted at the
+precompile.
 
-For tx admission (per `MainnetTransactionValidator`): low-s
-enforced via `signature.getS().compareTo(halfCurveOrder) > 0`
-check.
+Tx admission (in `crates/handler/src/validation.rs`) and
+EIP-7702 auth processing
+(`crates/handler/src/pre_execution.rs:240-303`) explicitly
+check the low-s rule on signed components before recovering
+sender / authority. ✓ H1, H2, H3.
 
-For EIP-7702 (per `CodeDelegationProcessor.java:109`, #110 audit):
-```java
-if (codeDelegation.signature().getS().compareTo(halfCurveOrder) > 0) {
-    return;  // skip this auth
-}
-```
+The shared `secp256k1n / 2` constant comes through alloy's
+secp256k1 helpers. ✓ H4.
 
-✓ H1, H2, H3.
+### ethrex
 
-### nethermind, ethrex, revm
+ECRECOVER precompile in `crates/vm/levm/src/precompiles.rs` calls
+into the host crypto trait without a halfN rejection — high-s
+flows through to the underlying libsecp256k1 recovery.
 
-Same pattern: ECRECOVER precompile passes through to crypto library
-without low-s check; tx admission and EIP-7702 auth enforce low-s
-explicitly via `s > halfN` rejection.
+Tx admission and EIP-7702 paths (per item #110's audit at
+`crates/vm/levm/src/utils.rs:280-320` step 3) enforce
+`s ≤ secp256k1n / 2` via `eip7702_recover_address`'s low-s
+guard. ✓ H1, H2, H3, H4.
 
-Per item #110, all six implement the EIP-7702 low-s rule uniformly.
-The ECRECOVER asymmetry is also uniform.
+### nethermind
+
+ECRECOVER precompile (`Nethermind.Evm.Precompiles/EcRecoverPrecompile.cs`)
+relies on the underlying libsecp256k1 recovery and does not
+reject high-s.
+
+Tx admission (`TransactionValidator`) and EIP-7702 auth (audited
+at `TransactionProcessor.cs:350-391` in item #135 / #110) include
+the explicit `s > SecP256k1Curve.HalfN` rejection (visible at
+`TransactionProcessor.cs:366` for the auth path). ✓ H1, H2, H3,
+H4.
 
 ## Cross-reference table
 
-| Client | ECRECOVER high-s | Tx admission high-s | EIP-7702 auth high-s |
-|---|---|---|---|
-| revm/reth | accepted | rejected | rejected (per #110) |
-| geth | accepted (`homestead=false`) | rejected (`homestead=true`) | rejected |
-| erigon | accepted (`allowPreEip2s=true`) | rejected | rejected |
-| besu | accepted (no halfN check) | rejected (`s > halfCurveOrder → reject`) | rejected |
-| nethermind | accepted | rejected | rejected |
-| ethrex | accepted | rejected | rejected |
+| Client | ECRECOVER (high-s) | Tx admission (high-s) | EIP-7702 auth (high-s) | `secp256k1n/2` constant |
+|---|---|---|---|---|
+| geth       | ✓ accept (`ValidateSignatureValues(..., false)` — `crypto.go:240, contracts.go:303`) | ✗ reject (`...true`) | ✗ reject (item #110) | `secp256k1halfN` |
+| besu       | ✓ accept (`createSignature` no low-s gate) | ✗ reject (`s > halfCurveOrder`) | ✗ reject (`CodeDelegationProcessor.java:109`) | `halfCurveOrder` |
+| erigon     | ✓ accept (`TransactionSignatureIsValid(..., true)`) | ✗ reject (`...false`) | ✗ reject (item #110) | shared |
+| revm       | ✓ accept (no halfN gate) | ✗ reject (validation pre-execution) | ✗ reject (item #110) | via alloy |
+| ethrex     | ✓ accept (precompile passes through) | ✗ reject (tx validation) | ✗ reject (`eip7702_recover_address`) | shared |
+| nethermind | ✓ accept (precompile passes through) | ✗ reject | ✗ reject (`TransactionProcessor.cs:366`) | `SecP256k1Curve.HalfN` |
 
 All six implement the three-way asymmetry correctly.
 
-## The "obvious attack" that doesn't work
+### The "obvious attack" that doesn't work
 
-A naive attacker might think: "use ECRECOVER to forge an authority's
-signature with high-s, then submit it as an auth tuple in a type-4
-tx — bypass the low-s rule!"
+A naïve attacker might think: *use ECRECOVER's lenience to forge
+an EIP-7702 auth's high-s signature.* The chain of reasoning:
 
-This doesn't work because:
-1. ECRECOVER computes the address from a signature; doesn't generate
-   a usable signature.
-2. To forge an auth tuple, the attacker needs (r, s, v) such that
-   `ecrecover(sigHash, r, s, v) = victim_address`.
-3. ECDSA malleability means: given a valid (r, s) with low-s, the
-   attacker can compute (r, N-s) which also recovers the same
-   public key. This is the high-s variant.
-4. The attacker can then try to submit this high-s variant as an
-   auth tuple. **Rejected by EIP-7702 low-s check.**
-5. So the attacker CAN'T weaponize the malleability to forge auths.
+1. ECDSA malleability: given a valid `(r, s)` with low-s, the
+   pair `(r, n − s)` recovers the same public key.
+2. ECRECOVER returns the recovered address either way (it
+   accepts both low-s and high-s).
+3. The attacker submits the high-s variant as the auth tuple.
+
+But step 3 fails because EIP-7702 auth recovery enforces low-s
+**before** dispatching the recovered address. The high-s variant
+is rejected at step 3 of the auth-list processing (per item #135's
+audit) on every client. Malleability cannot be weaponized to
+forge auths.
 
 The asymmetry is intentional: ECRECOVER's lenience preserves
-backward compatibility (existing contracts), while EIP-7702's
-strictness prevents malleability attacks on a NEW signing mechanism.
+backward compatibility for contracts that verify legacy
+signatures; EIP-7702's strictness prevents malleability attacks
+on a freshly-introduced signing mechanism.
 
-## Cross-cuts with #85, #110
+### Cross-cuts with prior audits
 
-Item #85 audited ECRECOVER's input format (127-byte padding). Item
-#110 audited EIP-7702 low-s. This audit (#143) covers the asymmetry
-between them — confirming both audits are correctly composed at
-the runtime level.
+- **Item #85** audited ECRECOVER's input format (127-byte
+  padding, top-31-bytes-zero on the v field). This audit (#143)
+  covers the orthogonal question of *which* `s` values are
+  accepted given a well-formed input. The two compose: a
+  malformed input is rejected at #85's gate; a well-formed
+  input with high-s is accepted at this audit's ECRECOVER call
+  site.
+- **Item #110** closed the EIP-7702 low-s rule (uniform
+  rejection across all six clients). This audit (#143) is the
+  cross-class verification that #110's strictness coexists with
+  ECRECOVER's lenience without divergence.
 
-## Fuzzing vectors
+## Empirical tests
 
-### T1 — Mainline canonical
+### F1 — Mainline canonical
 
-- **T1.1 (priority — high-s signature in ECRECOVER input).**
-  Construct (msgHash, v, r, s) where s > halfN. ECRECOVER should
-  return the recovered address. All six.
+- **F1.1** *(priority — high-s signature in ECRECOVER input)*.
+  - **Pre-state:** Fixed private key; sign a 32-byte message;
+    flip `s` to `n − s` (high-s variant).
+  - **Trigger:** Call `ECRECOVER(msgHash, v, r, s_high)`.
+  - **Per-client expected outcome:** All six **return** the
+    canonical recovered address. None reject.
+  - **Divergence claim:** none expected.
 
-- **T1.2 (priority — high-s signature in EIP-7702 auth tuple).**
-  Same s value, same recovered address, but in auth tuple. ALL SIX
-  REJECT.
+- **F1.2** *(priority — high-s signature in EIP-7702 auth tuple)*.
+  - **Pre-state:** Same key; same message-tuple `(chain_id,
+    address, nonce)`; sign with low-s, then flip to high-s.
+  - **Trigger:** Submit a type-4 tx with the high-s auth tuple.
+  - **Per-client expected outcome:** All six **reject** the
+    auth tuple at step 3 of auth-list processing. The auth is
+    skipped (does not apply); subsequent CALL on the authority
+    is **cold**, not warm (cross-cut with item #135).
+  - **Divergence claim:** none expected.
 
-- **T1.3 (priority — high-s signature in legacy tx).** Submit a tx
-  with high-s. ALL SIX REJECT at admission.
+- **F1.3** *(priority — high-s signature in legacy tx)*. Submit
+  a legacy tx with high-s (`v ∈ {27, 28}` or post-EIP-155). All
+  six reject at admission.
 
-### T2 — Malleability attack probe
+### F2 — Malleability bypass probe
 
-- **T2.1 (priority — ECDSA malleability bypass attempt).** User
-  signs auth tuple with low-s (legitimately). Attacker observes,
-  computes (r, N-s) high-s variant. Submits same (chain_id,
-  address, nonce) auth with high-s. All six should reject.
+- **F2.1** *(priority — observe-and-flip)*.
+  - **Pre-state:** Victim signs an EIP-7702 auth tuple with
+    canonical low-s.
+  - **Trigger:** Attacker observes the broadcast, computes the
+    high-s variant `(r, n - s)`, submits it as a competing auth
+    tuple in a different tx.
+  - **Per-client expected outcome:** Attacker's tx fails — the
+    auth is rejected by the low-s gate. ECRECOVER would return
+    the same address but EIP-7702 doesn't use ECRECOVER, it
+    uses its own recovery path with a low-s precondition.
+  - **Divergence claim:** none expected — strongest H3 / H4
+    test.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients correctly implement the
-three-way signature validation asymmetry at Prague:
-- ECRECOVER: high-s ALLOWED (backward compat).
-- Tx admission: high-s REJECTED (EIP-2).
-- EIP-7702 auth: high-s REJECTED (per #110, EIP-7702 spec).
+**Hypothesis disconfirmed across H1–H4.** All six clients
+implement the three-way signature-validation asymmetry at
+Prague:
 
-The asymmetry is INTENTIONAL and well-documented in source code (geth's
-explicit `homestead` flag with comment, erigon's `allowPreEip2s=true`
-parameter, besu's separate `halfCurveOrder` check only in tx/auth
-paths).
+- **ECRECOVER**: high-s accepted (backward compat per EIP-2's
+  introductory note).
+- **Tx admission**: high-s rejected (EIP-2 low-s rule).
+- **EIP-7702 auth**: high-s rejected (per item #110, closes the
+  malleability vector).
 
-A naive malleability attack to forge EIP-7702 auths via ECRECOVER
-malleability does NOT work because EIP-7702 enforces low-s
-independently.
+The asymmetry is intentional and well-documented in source
+comments — geth's *"tighter sig s values input homestead only
+apply to tx sigs"* and erigon's `allowPreEip2s = true` parameter
+both call out the design choice explicitly.
 
-No code changes warranted.
+The naïve malleability attack of using ECRECOVER's lenience to
+forge EIP-7702 auths fails because EIP-7702 enforces low-s
+independently. Cross-cuts with item #85 (ECRECOVER input format)
+and item #110 (EIP-7702 low-s rule) compose cleanly: a
+malformed input is rejected at #85's gate, a well-formed
+high-s input is accepted at ECRECOVER, but the same high-s
+input is rejected at the EIP-7702 entry point.
 
-## Adjacent untouched Prague-active consensus paths
-
-1. **Tx-pool blob admission cap** — proposer-side.
-2. **secp256k1 curve edge cases** — out of pure consensus.
-3. **EIP-7928 (Amsterdam) BAL** — future fork.
-
-## Recommendations (out of scope)
-
-1. **EF state-test coverage**: T1.1/T1.2/T1.3 already covered.
-   T2.1 (malleability bypass) might warrant explicit negative
-   test.
-
-2. **Spec clarification (EIP-7702)**: explicitly cite EIP-2's low-s
-   requirement (already done in spec text).
-
-3. **No client changes needed**: behavior is uniform and correct.
+No code changes warranted. Priority fuzz target F2.1
+(observe-and-flip malleability bypass) is the strongest
+end-to-end verification — it confirms that the deliberate
+asymmetry does not open a security gap.
