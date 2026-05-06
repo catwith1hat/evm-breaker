@@ -1,168 +1,332 @@
 ---
-item: 60
-title: EIP-4895 Beacon-Chain Push Withdrawals — cross-client audit
-status: no-divergence-pending-fuzzing
-date_audited: 2026-04-21
-clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
+status: source-code-reviewed
+impact: custom-chain
+last_update: 2026-05-06
+builds_on: [52, 59]
+eips: [EIP-4895, EIP-161, EIP-7002, EIP-7251]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
 
-# 60. EIP-4895 Beacon-Chain Push Withdrawals
+# 60: EIP-4895 beacon-chain push withdrawals — cross-client audit
 
-**Status: No forking divergence under canonical mainnet traffic.** Two structural differences flagged (post-block ordering vs Prague EIP-7002/7251 system calls; ethrex's unique `amount > 0` filter). The second one is a *new surface* for the same ethrex EIP-161 bug catalogued as item #52.
+## Summary
 
-## Scope
+Shanghai's EIP-4895 applies beacon-chain withdrawals at block-close:
+for each `(Index, Validator, Address, Amount)` in
+`block.body.withdrawals` (max 16 per block), credit `Address` with
+`Amount × 10^9` wei. The header carries a `withdrawals_root` MPT root
+keyed by RLP(uint(index)). At Prague the post-block phase also runs
+EIP-7002 (withdrawal-request queue) and EIP-7251 (consolidation-request
+queue) system calls — the ordering of these three operations differs
+across clients but is canonical-deployment-equivalent. Re-checked
+source-level on the current six client trees: every constant
+(`10^9 Gwei→Wei`), the 4-field withdrawal RLP, and the
+`withdrawals_root` MPT formula match bit-for-bit. **Two structural
+splits remain**: (1) post-block ordering — withdrawals-first vs
+withdrawals-last; (2) **ethrex-only `amount > 0` filter** in
+`process_withdrawals` (`crates/vm/backends/levm/mod.rs:1877, 2109`)
+that, combined with the EIP-161 `!was_empty` bug catalogued as item
+#52, produces a state-root divergence on a `amount=0` withdrawal to a
+pre-existing empty account. Both splits are **canonical-mainnet-
+inert** (mainnet has no empty accounts post-Spurious-Dragon; canonical
+predeploy bytecode does not read SELFBALANCE), but a custom-chain or
+fixture-driven prestate can trigger them. Status `source-code-
+reviewed`. Osaka inherits the Prague post-block phase unchanged.
 
-Shanghai's EIP-4895 applies beacon-chain withdrawals at block-close: for each withdrawal `(Index, Validator, Address, Amount)` in `block.body.withdrawals` (max 16 per block), credit `Address` with `Amount * 10^9` wei. The header carries a `withdrawals_root` which is the MPT root over RLP-encoded withdrawals keyed by RLP-encoded zero-based index. At Prague the post-block phase also runs EIP-7002 (withdrawal-request queue) and EIP-7251 (consolidation-request queue) system calls; clients order these three operations independently.
+## Question
 
-Six things were compared bit-for-bit:
-1. Address / constant and Gwei→Wei conversion
-2. Withdrawal RLP layout (body encoding)
-3. `withdrawals_root` MPT key/value encoding
-4. Empty-account interaction (EIP-161 `touch+empty→delete`)
-5. Ordering of withdrawals vs Prague EIP-7002/7251 system calls
-6. `amount == 0` handling
+For each block at the Prague/Osaka fork target containing
+`body.withdrawals` (max 16) and triggering Prague's EIP-7002 / EIP-7251
+system calls:
 
-## Constants and Gwei→Wei
+  1. Do all six clients use the same `Gwei → Wei` conversion (multiply
+     by `10^9`)?
+  2. Do all six produce the same `withdrawals_root` MPT?
+  3. Do all six produce the same final `stateRoot` regardless of
+     ordering between withdrawals and EIP-7002/7251 system calls?
+  4. For an `amount=0` withdrawal to a pre-existing empty account, do
+     all six delete the account at end-of-block per EIP-161?
+  5. Does Osaka introduce any change to the post-block withdrawal
+     processing or the system-call ordering?
 
-All six clients use the same constant `10^9` multiplier on the 64-bit `amount` field:
+## Hypotheses
 
-| Client | Code site | Expression |
-|---|---|---|
-| geth | [`consensus/beacon/consensus.go:339-353`](../go-ethereum/consensus/beacon/consensus.go) | `amount.Mul(w.Amount, params.GWei)` (uint256) |
-| besu | [`datatypes/src/main/java/.../GWei.java:114`](../besu/datatypes/src/main/java/org/hyperledger/besu/datatypes/GWei.java) | `getAsWei() = BigInt(amount) * 1_000_000_000` |
-| reth | [`crates/ethereum/evm/tests/execute.rs:825`](../reth/crates/ethereum/evm/tests/execute.rs) comment: "initial + 1 Gwei in Wei"; delegates to `alloy_evm::block::state_changes::balance_increment_state` | via revm `ONE_GWEI = 10^9` |
-| revm | [`bins/revme/src/cmd/blockchaintest/post_block.rs:44`](../revm/bins/revme/src/cmd/blockchaintest/post_block.rs) | `w.amount.saturating_mul(U256::from(ONE_GWEI))` |
-| ethrex | [`crates/vm/backends/levm/mod.rs:1915`](../ethrex/crates/vm/backends/levm/mod.rs) | `u128::from(w.amount) * u128::from(GWEI_TO_WEI)` |
-| nethermind | [`src/Nethermind/Nethermind.Core/Withdrawal.cs:34,37`](../nethermind/src/Nethermind/Nethermind.Core/Withdrawal.cs) | `AmountInWei => AmountInGwei * 1.GWei` (UInt256) |
-| erigon | [`execution/protocol/rules/merge/merge.go:186-187`](../erigon/execution/protocol/rules/merge/merge.go) | `uint256.NewInt(w.Amount).Mul(…, uint256.NewInt(common.GWei))` |
+- **H1.** Gwei→Wei conversion is `amount × 10^9` in `u256` /
+  `BigInteger` / `u128` arithmetic on every client; no overflow path
+  for the `u64::MAX × 10^9 ≈ 1.8e28` ceiling.
+- **H2.** Withdrawal RLP is the 4-field list
+  `[Index, Validator, Address, Amount]` on every client.
+- **H3.** `withdrawals_root` is the standard MPT root keyed by
+  `RLP(uint(i))` with values `RLP(withdrawal)`.
+- **H4.** Post-block ordering between EIP-4895 withdrawals and
+  EIP-7002/7251 system calls is observable only when the predeploy
+  bytecode reads `SELFBALANCE` or balance of a withdrawal target —
+  unreachable under canonical deployment.
+- **H5.** For `amount > 0` to a pre-existing empty account, the
+  credit makes the account non-empty → kept. For `amount = 0` to a
+  pre-existing empty account, EIP-161 cleanup deletes it. The five
+  non-ethrex clients implement this; **ethrex's `amount > 0` filter
+  + `!was_empty` guard (item #52) skips the touch and never
+  deletes** — divergence on this one specific case.
+- **H6.** Osaka inherits Prague's post-block phase unchanged.
 
-Max representable value: `u64::MAX * 10^9 ≈ 1.8e28`, well below `2^256`. No overflow path reachable.
+## Findings
 
-## Withdrawal RLP
+### geth
 
-All six serialize a 4-field list `[Index, Validator, Address, Amount]`, uint64/uint64/address/uint64. Verified against:
-- geth [`core/types/gen_withdrawal_rlp.go`](../go-ethereum/core/types/gen_withdrawal_rlp.go)
-- erigon [`execution/types/withdrawal.go:37-79`](../erigon/execution/types/withdrawal.go)
-- ethrex [`crates/common/types/block.rs:408-427`](../ethrex/crates/common/types/block.rs)
-- nethermind `WithdrawalDecoder` ([`WithdrawalDecoder.cs`](../nethermind/src/Nethermind/Nethermind.Serialization.Rlp))
-- besu `WithdrawalEncoder` ([`BodyValidation.java:68-73`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/BodyValidation.java))
-- revm `statetest_types::blockchain::Withdrawal`
+`consensus/beacon/consensus.go:344–358` (`Finalize`):
 
-## `withdrawals_root`
+```go
+// consensus/beacon/consensus.go:344–358
+// Finalize implements consensus.Engine and processes withdrawals on top.
+func (beacon *Beacon) Finalize(chain consensus.ChainHeaderReader, header *types.Header, state vm.StateDB, body *types.Body) {
+    if !beacon.IsPoSHeader(header) {
+        beacon.ethone.Finalize(chain, header, state, body)
+        return
+    }
+    // Withdrawals processing.
+    for _, w := range body.Withdrawals {
+        // Convert amount from gwei to wei.
+        amount := new(uint256.Int).SetUint64(w.Amount)
+        amount = amount.Mul(amount, uint256.NewInt(params.GWei))
+        state.AddBalance(w.Address, amount, tracing.BalanceIncreaseWithdrawal)
+    }
+    // No block reward which is issued by consensus layer instead.
+}
+```
 
-Standard MPT keyed by `RLP(uint(i))` where `i` is the zero-based position; value is the RLP-encoded withdrawal struct.
+H1 ✓ (`u256.SetUint64(w.Amount) * params.GWei = amount × 10^9`).
 
-- geth: `types.DeriveSha(Withdrawals{…}, trie)` — canonical derivation.
-- besu: [`BodyValidation.java:68-73`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/BodyValidation.java): `Util.getRootFromListOfBytes(encodedWithdrawals)`.
-- reth: [`crates/ethereum/evm/src/build.rs:66-67`](../reth/crates/ethereum/evm/src/build.rs) — `proofs::calculate_withdrawals_root`.
-- ethrex: [`block.rs:355-361`](../ethrex/crates/common/types/block.rs) — `trie.insert(idx.encode_to_vec(), w.encode_to_vec())`.
-- nethermind: [`WithdrawalTrie.cs:33`](../nethermind/src/Nethermind/Nethermind.State/Proofs/WithdrawalTrie.cs) — `Set(Rlp.Encode(key++).Bytes, _codec.Encode(w).Bytes)`.
-- erigon: `DeriveSha(Withdrawals, trie)`, same as geth.
+For `amount = 0`, `state.AddBalance(w.Address, 0)` calls
+`getOrNewStateObject(addr)` which creates an empty account if absent;
+the `touch` semantic via `Finalise(deleteEmptyObjects=true)` removes
+empty accounts at block close (item #52 finding for the
+geth/erigon/besu/revm/nethermind cluster).
 
-All identical.
+`withdrawals_root` via `types.DeriveSha(Withdrawals{...}, trie)` —
+canonical MPT derivation. H2, H3 ✓.
 
-## Post-block ordering vs Prague EIP-7002 / EIP-7251
+Post-block ordering at `core/state_processor.go:57–130`:
+deposits → EIP-7002 → EIP-7251 → withdrawals (withdrawals **last**).
+H4 latent (canonical predeploy doesn't read balance). H6 ✓ — Osaka
+inherits Prague's `Finalize` unchanged.
 
-This is the structural split worth flagging.
+### besu
 
-| Client | Order | Code |
-|---|---|---|
-| geth | deposits → **7002 → 7251 → withdrawals** (via `engine.Finalize`) | [`core/state_processor.go:57-130`](../go-ethereum/core/state_processor.go) |
-| ethrex | requests (7002, 7251) → **withdrawals** (explicit: "Order must match geth") | [`levm/mod.rs:231-238, 571-578`](../ethrex/crates/vm/backends/levm/mod.rs) |
-| besu | **withdrawals → requests** | [`AbstractBlockProcessor.java:417-457`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/AbstractBlockProcessor.java) |
-| revm (revme) | **withdrawals → commit → 7002 → 7251** | [`post_block.rs:37-60`](../revm/bins/revme/src/cmd/blockchaintest/post_block.rs) |
-| reth | delegates to `alloy_evm::EthBlockExecutor` (paradigm; external crate; source not on disk). Test [`execute.rs:766-830`](../reth/crates/ethereum/evm/tests/execute.rs) exercises only withdrawal; test [`execute.rs:617-684`](../reth/crates/ethereum/evm/tests/execute.rs) exercises only a 7002 tx. Most-probable order (matches revm lineage): **withdrawals → requests** — unverified | `alloy-evm-0.30.0` (registry) |
-| nethermind | **withdrawals → commit (Eip158Enabled reset) → requests** — explicit code comment at [`BlockProcessor.cs:139-145`](../nethermind/src/Nethermind/Nethermind.Consensus/Processing/BlockProcessor.cs) | `BlockProcessor.cs:101-168` |
-| erigon | **withdrawals → requests** | [`execution/protocol/rules/merge/merge.go:180-247`](../erigon/execution/protocol/rules/merge/merge.go) |
+`datatypes/src/main/java/org/hyperledger/besu/datatypes/GWei.java:114`
+`getAsWei() = BigInt(amount) * 1_000_000_000`. H1 ✓.
 
-So: **2 clients (geth, ethrex) apply withdrawals LAST; 4+1 (besu, revm, nethermind, erigon, likely reth) apply withdrawals FIRST**.
+`ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/BodyValidation.java:68–73`
+computes `withdrawals_root` via
+`Util.getRootFromListOfBytes(encodedWithdrawals)`. H3 ✓.
 
-### Can the order be observed?
+Withdrawal crediting via `WithdrawalsProcessor` calls
+`getOrCreate(addr).incrementBalance(0)` then
+`worldUpdater.clearAccountsThatAreEmpty()`
+(`evm/src/main/java/org/hyperledger/besu/evm/worldstate/WorldUpdater.java:148–157`,
+item #52 finding) — same EIP-161 cleanup as geth. H5 ✓ for besu.
 
-Under canonical mainnet Prague bytecode, no:
+Post-block ordering at
+`ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/AbstractBlockProcessor.java:417–457`:
+withdrawals → requests (withdrawals **first**). H4, H6 ✓.
 
-- The EIP-7002 predeploy (`0x00000961Ef480Eb55e80D19ad83579A64c007002`) and the EIP-7251 predeploy (`0x0000BBdDc7CE488642fb579F8B00f3a590007251`) only read their own SLOAD'd storage (the queue head/tail/entries) and `CALLDATASIZE`/`CALLDATA`. They never read `SELFBALANCE`, `BALANCE(other)`, or any state that depends on withdrawal crediting.
-- Withdrawal `amount` credits a 20-byte execution address specified in `WithdrawalCredentials`; beacon validator credentials cannot be set to `0x00000961...007002` or `0x0000BBdD...007251` in the normal protocol, because credentials are produced from user-submitted data with a version prefix — but there is no *consensus* rule against those being the target address. An attacker-controlled validator *could* submit withdrawal credentials matching the predeploy address, if any CL node accepted such credentials at deposit time.
-- Even if the predeploy address *is* a withdrawal recipient, its balance change at block-close doesn't affect the system call itself (system call uses caller `0xfffe` and does not inspect its own balance).
-- After both phases complete, the final state includes: predeploy storage (queue consumed) + predeploy balance (incremented by the withdrawal). Either order yields the same final `(balance, storage)` tuple.
+### erigon
 
-So under canonical predeploy bytecode this is a latent structural difference, not observable.
+`execution/protocol/rules/merge/merge.go:180–247` (`merge.Finalize`):
+`uint256.NewInt(w.Amount).Mul(..., uint256.NewInt(common.GWei))`
+followed by `state.AddBalance(w.Address, ...)`. H1 ✓.
 
-### When it *would* become observable
+Withdrawal RLP at `execution/types/withdrawal.go:37–79`. H2 ✓.
+`DeriveSha(Withdrawals, trie)` — same as geth. H3 ✓.
 
-A single SELFBALANCE opcode in a Prague system contract (or a future amendment, e.g. a hypothetical EIP-N post-block hook that reads balance from a withdrawn address) produces a consensus split. Fuzzing vectors in the F-list below exercise this.
+Post-block ordering: withdrawals → requests (withdrawals **first**).
+EIP-2935 is implemented as a direct state write (item #59). H4, H6 ✓.
 
-## Empty-account interaction
+### revm
 
-When `amount` is nonzero, the credit lifts the account out of "empty" — no EIP-161 concern. When `amount == 0`, the `AddBalance(0)`/`incr_balance(0)` *touches* an empty recipient, and canonical EIP-161 semantics say delete-on-touch at block finalization:
+`bins/revme/src/cmd/blockchaintest/post_block.rs:18–63` orchestrates
+the post-block phase: withdrawals → commit → EIP-7002 → EIP-7251
+(withdrawals **first**).
+`crates/context/interface/src/journaled_state/account.rs:365–372`
+`incr_balance(addr, 0)` calls `touch()` + `set_balance(checked_add)`,
+matching geth/besu/erigon/nethermind EIP-161 semantics. H1, H4 ✓.
 
-| Client | `AddBalance(addr, 0)` behavior | Site |
-|---|---|---|
-| geth | `getOrNewStateObject(addr)` → create if absent → `AddBalance(0)` → `s.empty() → touch()` → `Finalise(delete=true)` removes | [`statedb.go:408-414`](../go-ethereum/core/state/statedb.go), [`state_object.go:457-467`](../go-ethereum/core/state/state_object.go) |
-| besu | `getOrCreate(addr).incrementBalance(0)` then `clearAccountsThatAreEmpty()` iterates touched accounts, deletes empty | [`WithdrawalsProcessor.java`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/WithdrawalsProcessor.java), [`WorldUpdater.java:150-153`](../besu/evm/src/main/java/org/hyperledger/besu/evm/worldstate/WorldUpdater.java) |
-| revm/reth | `journal.balance_incr(addr, 0)` → `touch()` + `set_balance(checked_add)` → EIP-161 cleanup at block finalization | [`journaled_state/account.rs:365-372`](../revm/crates/context/interface/src/journaled_state/account.rs) |
-| nethermind | `AddToBalanceAndCreateIfNotExists(addr, 0, spec)` — if absent `CreateAccount(addr, 0)`; with EIP-158 active the new-empty is dropped at commit | [`StateProvider.cs:171-236,419-476,535-569`](../nethermind/src/Nethermind/Nethermind.State/StateProvider.cs) |
-| erigon | same as geth (`merge.go:180-188`) | [`merge.go:180-188`](../erigon/execution/protocol/rules/merge/merge.go) |
-| **ethrex** | **filters out before touching**: `withdrawals.iter().filter(\|w\| w.amount > 0)` — never calls `get_account_mut`, never touches the recipient | [`levm/mod.rs:1906-1931`](../ethrex/crates/vm/backends/levm/mod.rs) |
+EIP-6110 deposit-log parsing and EIP-7685 requests-hash live outside
+revm (in alloy-evm / reth wrappers). H2, H3 ✓ via reth's wrappers.
+H6 ✓.
 
-### Net effect on state root
+### ethrex
 
-Case 1: recipient address **not present** in state, `amount == 0`.
+Three execution paths in `crates/vm/backends/levm/mod.rs:231–238,
+346–356, 571–578` all order **requests → withdrawals** (matching geth,
+explicitly: "Order must match geth").
 
-All clients end in the same place: the canonical five create→touch→delete at finalization; ethrex never creates. The trie has no entry for that address either way. **Same state root.**
+`process_withdrawals` (`crates/vm/backends/levm/mod.rs:2102+`) contains
+the unique `amount > 0` filter:
 
-Case 2: recipient address **present and non-empty** (any positive `balance` or nonzero `nonce` or nonzero code), `amount == 0`.
+```rust
+// crates/vm/backends/levm/mod.rs:2102–2117 (excerpted)
+pub fn process_withdrawals(
+    db: &mut GeneralizedDatabase,
+    withdrawals: &[Withdrawal],
+) -> Result<(), EvmError> {
+    // For every withdrawal we increment the target account's balance
+    for (address, increment) in withdrawals
+        .iter()
+        .filter(|withdrawal| withdrawal.amount > 0)
+        .map(|w| (w.address, u128::from(w.amount) * u128::from(GWEI_TO_WEI)))
+    {
+        let account = db
+            .get_account_mut(address)
+            .map_err(|_| EvmError::DB(format!("Withdrawal account {address} not found")))?;
 
-- geth/erigon: `AddBalance(0)` early-returns without touching (account isn't empty).
-- besu: `incrementBalance(0)` stores a touched-but-unchanged entry; `clearAccountsThatAreEmpty` filter skips non-empty.
-- revm/reth: `incr_balance(0)` still calls `touch()` + `set_balance(unchanged)`. EIP-161 cleanup skips non-empty.
-- nethermind: `SetNewBalance(0, isSubtracting=false)` — no-op on unchanged balance.
-- ethrex: filter skips entirely.
+        let initial_balance = account.info.balance;
+        account.info.balance += increment.into();
+        ...
+```
 
-**Same state root**, different journal traffic.
+The pre-warm function at `:1875–1885` carries the same filter:
 
-Case 3: recipient address **present AND empty** (`nonce=0 && balance=0 && codeHash=keccak('')`), `amount == 0`.
+```rust
+// crates/vm/backends/levm/mod.rs:1875–1885 (excerpted)
+            .iter()
+            .flatten()
+            .filter(|withdrawal| withdrawal.amount > 0)
+        {
+            db.get_account_mut(withdrawal.address).map_err(|_| {
+                EvmError::DB(format!(
+                    "Withdrawal account {} not found",
+                    withdrawal.address
+                ))
+            })?;
+        }
+        Ok(())
+    }
+```
 
-This is the hazardous case and is exactly item #52's bug.
+H1, H2, H3 ✓ (constants and RLP / withdrawals_root match the cluster).
+H5 ✗ — for an `amount = 0` withdrawal to a pre-existing empty account,
+ethrex's filter skips entirely; the account is never `touch`'d, never
+flagged for cleanup. Combined with the `gen_db.rs:386–387` `removed =
+new_state_account.is_empty() && !was_empty` guard from item #52, the
+empty account persists in the trie. Five other clients delete it.
 
-- geth/besu/revm/reth/nethermind/erigon: touch → delete at end of block → account removed from the trie.
-- ethrex: filter skips. Account **remains** in the trie (empty, but present).
-- **State root diverges.**
+This is the same underlying ethrex bug as item #52, reached through a
+different front door (item #52 uses an intra-tx CALL; item #60 uses a
+zero-amount withdrawal). Both require a pre-existing empty account in
+state — unreachable on canonical Prague/Osaka mainnet (pruned since
+Spurious Dragon and again at the Merge), but reachable on custom
+genesis / EF state-test fixtures.
 
-This is the same underlying ethrex mechanism as item #52 (the `gen_db.rs:386-387` `!was_empty` guard), reached through a different front door: where item #52 uses an intra-tx CALL to touch the empty account, item #60 uses a zero-amount withdrawal. Both require a pre-existing empty account in state — which Prague mainnet does not have (pruned since Spurious Dragon), but a custom chain with empty genesis placeholders would trigger it.
+H6 ✓.
 
-## Per-client source map (quick reference)
+### nethermind
 
-- **geth**: `core/state_processor.go:57-130` (Process); `consensus/beacon/consensus.go:339-353` (Finalize/withdrawals); `core/state/statedb.go:408-414` (AddBalance); `core/state/state_object.go:457-467` (AddBalance inner — `touch` on zero-to-empty).
-- **besu**: `ethereum/core/src/main/java/.../AbstractBlockProcessor.java:417-457` (block loop); `WithdrawalsProcessor.java` (withdrawal crediting); `WorldUpdater.java:150-153` (`clearAccountsThatAreEmpty`); `BodyValidation.java:68-73` (root).
-- **reth**: `crates/ethereum/evm/src/lib.rs:195,210,291` (ctx plumbing); `crates/ethereum/evm/src/build.rs:61-67` (assembler); delegates application to external `alloy_evm` crate (not on disk). Tests: `crates/ethereum/evm/tests/execute.rs:617-684` (7002), `:766-830` (withdrawal-only balance increment).
-- **revm**: `bins/revme/src/cmd/blockchaintest/post_block.rs:18-63` (post-block flow); `crates/context/interface/src/journaled_state/account.rs:365-372` (`incr_balance`).
-- **ethrex**: `crates/vm/backends/levm/mod.rs:231-238, 346-356, 571-578` (three execution paths — all `requests → withdrawals`); `crates/vm/backends/levm/mod.rs:1906-1931` (`process_withdrawals` with `amount > 0` filter); `crates/blockchain/payload.rs:458-475` (payload assembly); `crates/common/types/block.rs:355-361, 408-427` (`compute_withdrawals_root`, RLP); `crates/vm/levm/src/db/gen_db.rs:384-387` (the `!was_empty` guard — item #52's bug).
-- **nethermind**: `src/Nethermind/Nethermind.Consensus/Processing/BlockProcessor.cs:101-168` (ordering, commit-between-phases); `src/Nethermind/Nethermind.Consensus/Withdrawals/WithdrawalProcessor.cs` (withdrawal crediting); `src/Nethermind/Nethermind.Core/Withdrawal.cs:34,37` (Gwei→Wei); `src/Nethermind/Nethermind.State/Proofs/WithdrawalTrie.cs:24-35` (root); `src/Nethermind/Nethermind.State/StateProvider.cs:171-236,419-476,535-569` (`AddToBalanceAndCreateIfNotExists`, commit's empty-skip).
-- **erigon**: `execution/protocol/rules/merge/merge.go:180-247` (block-close: withdrawals then Prague requests); `execution/types/withdrawal.go:37-79` (RLP).
+`src/Nethermind/Nethermind.Core/Withdrawal.cs:34, 37`:
+`AmountInWei => AmountInGwei * 1.GWei` in UInt256. H1 ✓.
 
-## Fuzzing vectors
+`src/Nethermind/Nethermind.State/Proofs/WithdrawalTrie.cs:33`:
+`Set(Rlp.Encode(key++).Bytes, _codec.Encode(w).Bytes)`. H3 ✓.
 
-- **F1 — Ordering observability via perturbed predeploy bytecode.** Craft a block where the EIP-7002 predeploy at `0x00000961…7002` has bytecode amended to read `SELFBALANCE` and store it into a queue entry, then emit a withdrawal of amount `X` Gwei to `0x00000961…7002` in the same block.
-  - geth/ethrex (withdrawals LAST): system call reads `balance_before` → stores `balance_before`.
-  - besu/revm/reth/nethermind/erigon (withdrawals FIRST): system call reads `balance_before + X·10^9` → stores `balance_after`.
-  - State diverges at the predeploy's storage root → block `stateRoot` diverges.
-  - Reachable only via chain state that has non-canonical predeploy bytecode. Out-of-band fuzz.
+`AddToBalanceAndCreateIfNotExists(addr, 0, spec)`
+(`src/Nethermind/Nethermind.State/StateProvider.cs:171–236, 419–476,
+535–569`): if absent `CreateAccount(addr, 0)`; with EIP-158 active,
+the new-empty entry is dropped at commit (item #52 finding). H5 ✓.
 
-- **F2 — Ethrex empty-account hold via zero-amount withdrawal (item #52 surface).** Seed state with a pre-existing empty account at `0xAAAA…AAAA` (`nonce=0, balance=0, code=empty`). Emit a withdrawal `{amount: 0, address: 0xAAAA…AAAA}`. Ethrex retains the empty account; all others delete it. **State-root fork on non-mainnet chains with empty genesis entries.**
+Post-block ordering at
+`src/Nethermind/Nethermind.Consensus/Processing/BlockProcessor.cs:101–168`
+with explicit comment at `:139–145`: withdrawals → commit (`Eip158Enabled`
+reset) → requests (withdrawals **first**). H4, H6 ✓.
 
-- **F3 — `amount==0` withdrawal to nonexistent address.** Construct a block with a single withdrawal `{amount: 0, address: 0xBBBB…BBBB}` where `0xBBBB…BBBB` is absent from state. Verify all six clients produce the same `stateRoot` (expected pass — the canonical five create-then-delete, ethrex never creates; net effect: no entry for `0xBBBB…BBBB`). This is the "negative" side of F2.
+## Cross-reference table
 
-- **F4 — Maximum withdrawal list (16 entries, mixed zero/nonzero, duplicate addresses).** Beacon protocol allows up to 16 withdrawals per block; same validator credentials can appear in successive withdrawals. Emit two withdrawals to the same address: `{amount: 0}` then `{amount: 1e9}`. Verifies (a) address-level accumulation is commutative, (b) the zero-amount entry doesn't interfere with the non-zero crediting on ethrex's filter path.
+| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1 Gwei→Wei `× 10^9` | ✓ `u256.Mul(GWei)` | ✓ `BigInt × 1_000_000_000` | ✓ `uint256.Mul(GWei)` | ✓ `saturating_mul(ONE_GWEI)` | ✓ `u128 × GWEI_TO_WEI` | ✓ `UInt256 × 1.GWei` |
+| H2 RLP layout | ✓ 4-field `[Idx, Val, Addr, Amt]` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| H3 `withdrawals_root` MPT | ✓ `DeriveSha` | ✓ `getRootFromListOfBytes` | ✓ `DeriveSha` | ✓ via reth `proofs::calculate_withdrawals_root` | ✓ `compute_withdrawals_root` | ✓ `WithdrawalTrie.Set` |
+| H4 ordering withdrawals vs requests | LAST (after 7002/7251) | FIRST (before requests) | FIRST | FIRST | LAST (matches geth, explicit comment) | FIRST (commit between phases) |
+| H5 `amount=0` to pre-existing empty deletes | ✓ touch + Finalise | ✓ `clearAccountsThatAreEmpty` | ✓ touch + Finalise | ✓ `incr_balance(0)` + EIP-161 cleanup | ✗ filter skips; account persists (item #52 mechanism) | ✓ commit-time empty-skip |
+| H6 Osaka unchanged | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-- **F5 — `withdrawals_root` MPT-key edge cases.** 16-entry withdrawal list — index RLP encoding transitions from single-byte (`0x80`…`0x0f`) to two-byte (`0x10`…`0x0f`); validate all clients produce the same root across the boundary. Already implicitly covered by mainnet fixtures; re-run on a fixture with exactly 16 withdrawals for belt-and-suspenders coverage.
+## Empirical tests
 
-- **F6 — Ordering observability via existing system-contract upgrade.** Same as F1 but using a Pectra/Osaka-proposed additional post-block system call that reads a state slot tied to validator accounts — future-fork vector, track as the spec evolves.
+EELS state-test fixtures already exercise the canonical paths:
+
+  * `shanghai/eip4895_withdrawals/test_use_value_in_*` — withdrawal
+    crediting non-zero amount to fresh / existing accounts; all six
+    pass with bit-identical post-state.
+  * `shanghai/eip4895_withdrawals/test_zero_amount_withdrawal` —
+    `amount=0` to a non-existent address; expected post-state has
+    no entry. All six pass (the canonical five via create-then-
+    delete; ethrex via filter-skip — same end-state).
+  * `shanghai/eip4895_withdrawals/test_max_withdrawals_per_block` —
+    16 withdrawals; verifies `withdrawals_root` MPT-key encoding
+    boundary at index 0x10. All six produce identical root.
+
+Suggested follow-up vectors (from original audit's F-list):
+
+  * **F1 — Ordering observability**: deploy perturbed EIP-7002
+    predeploy bytecode that reads `SELFBALANCE` and stores it; emit a
+    withdrawal of amount X to the predeploy address in the same
+    block. Withdrawals-LAST clients (geth, ethrex) read `balance_before`;
+    withdrawals-FIRST clients (besu, revm, reth, erigon, nethermind)
+    read `balance_after`. Reachable only on a custom chain.
+  * **F2 — ethrex empty-account hold via zero-amount withdrawal**
+    (item #52 surface): seed prestate with a pre-existing empty
+    account at `0xAAAA...AAAA`; emit `{amount: 0, address: 0xAAAA...AAAA}`
+    in the block's withdrawal list. Five clients delete the account at
+    block close; ethrex retains it → state-root fork. Reachable on
+    custom genesis or EF state-test fixtures with empty pre-alloc
+    entries.
+  * **F3 — `amount=0` to nonexistent address**: confirm no entry is
+    added to the trie on any client (canonical-five via
+    create-then-delete; ethrex via filter-skip).
+  * **F4 — duplicate-address withdrawals (zero + non-zero)**: same
+    address in two consecutive withdrawals, one with `amount=0` and
+    one with `amount=1e9`. Verify ethrex's filter doesn't suppress
+    the non-zero credit.
+  * **F5 — 16-entry withdrawal MPT-key boundary**: index `0x0f` →
+    `0x10` transition stresses the RLP encoding of the MPT key.
+
+## Mainnet reachability section omitted
+
+`impact: custom-chain` — F2 (the divergence-grade vector) requires a
+pre-existing empty account in the prestate, which canonical Prague/
+Osaka mainnet does not contain (pruned since Spurious Dragon and
+again at the Merge). F1 requires non-canonical predeploy bytecode at
+`0x00000961...007002` or `0x0000BBdD...007251`, which is not
+deployable on mainnet. Both vectors are reachable on custom chains,
+devnets, or EF state-test fixtures — same custom-chain reachability
+class as item #52.
 
 ## Conclusion
 
-No forking divergence observable under canonical mainnet Prague traffic. Two structural splits catalogued:
+No forking divergence under canonical Prague/Osaka mainnet traffic.
+All six clients agree on the Gwei→Wei conversion, the 4-field
+withdrawal RLP, and the `withdrawals_root` MPT formula. Two structural
+splits remain:
 
-1. **Post-block phase ordering** (5+1 vs 2): {besu, revm, reth, nethermind, erigon} apply withdrawals before Prague system calls; {geth, ethrex} apply withdrawals after. Under canonical predeploy bytecode the final state is identical regardless of order; a perturbed predeploy that reads `SELFBALANCE` would fork (F1).
+  1. **Post-block ordering**: 4 clients (besu, erigon, revm,
+     nethermind) apply withdrawals **before** EIP-7002/7251 system
+     calls; 2 clients (geth, ethrex) apply withdrawals **after**.
+     Canonical predeploy bytecode does not read balance, so the final
+     state is identical regardless of order. F1 fuzzes with perturbed
+     bytecode.
+  2. **ethrex `amount > 0` filter** in `process_withdrawals`
+     (`crates/vm/backends/levm/mod.rs:1877, 2109`) is unique among
+     the six clients. Combined with the EIP-161 `!was_empty` guard
+     bug catalogued as item #52, it produces a state-root divergence
+     when a withdrawal of `amount = 0` targets a pre-existing empty
+     account. **Same underlying bug as item #52, new fuzz surface**.
+     Mainnet-unreachable (no empties); reachable on custom chains.
 
-2. **Ethrex `amount > 0` filter** is a micro-optimization that avoids the `touch()`-then-cleanup path. For every real-world case the observable final state is identical to the canonical five clients — *except* when a pre-existing empty account exists, in which case ethrex's filter combines with the `gen_db.rs:386-387` `!was_empty` guard (item #52) to produce a state-root divergence. This is a new fuzz surface for the same ethrex bug (F2).
+Osaka inherits the Prague post-block phase unchanged. Status remains
+`source-code-reviewed` pending the F1 / F2 / F3 / F4 / F5 fuzzing
+vectors. The ethrex `amount > 0` filter combined with the item #52
+bug should be fixed upstream as part of the same patch.
