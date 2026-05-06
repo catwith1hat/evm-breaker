@@ -1,58 +1,96 @@
-# Item #131 — EIP-2537 BLS12-381 MAP_FP_TO_G1 (0x10) / MAP_FP2_TO_G2 (0x11) at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [129, 130]
+eips: [EIP-2537]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed (with caveat).** **Notable: ethrex has documented bls12_381-crate-bug workaround for zero Fp2 input.**
+# 131: EIP-2537 BLS12-381 MAP_FP_TO_G1 (0x10) / MAP_FP2_TO_G2 (0x11) at Prague
 
-**Builds on:** items #94 (MSM k=0), #98 (MSM k=1), #129 (G1/G2 ADD),
-#130 (PAIRING_CHECK).
+## Summary
 
-**Prague-active.** Direct precompile output impact via SWU
-(Simplified Shallue-van de Woestijne-Ulas) map.
+The two SWU-map precompiles convert a field element to a curve
+point. The Simplified Shallue–van de Woestijne–Ulas map is at the
+heart of `hash_to_curve` for BLS-based protocols (signature
+aggregation, threshold sigs). Edge cases — zero field elements,
+quadratic non-residues, values near `p - 1` — exercise the SWU
+exception branches and any underlying-library bugs.
+
+All six audited clients (Fusaka checkouts) implement
+`MAP_FP_TO_G1` (0x10) and `MAP_FP2_TO_G2` (0x11) with consistent
+input validation, the EIP-2537-final gas costs (5500 and 23800),
+and canonical SWU output. **One notable detail**: ethrex's
+underlying `bls12_381` Rust crate has a documented bug in
+`map_to_curve` for the `(0, 0)` Fp2 input. ethrex works around
+this with a hardcoded canonical 256-byte constant
+(`FP2_ZERO_MAPPED_TO_G2`) at `crates/vm/levm/src/precompiles.rs:47-60`,
+dispatched before the buggy library call at line 1462-1464. The
+workaround keeps ethrex byte-equivalent to the other five clients
+on this input. Hypothesis disconfirmed under that contingency.
 
 ## Question
 
-Per EIP-2537:
-- **BLS12_MAP_FP_TO_G1 (0x10)**: Input = 64 bytes (one Fp element).
-  Output = 128-byte G1 point. Gas = 5500.
-- **BLS12_MAP_FP2_TO_G2 (0x11)**: Input = 128 bytes (one Fp2 element
-  = 2 Fp). Output = 256-byte G2 point. Gas = 75000.
+Per EIP-2537 (Pectra-final):
 
-The SWU map converts a field element to a curve point with the
-property that **every field element maps to a valid subgroup point**
-(after cofactor clearing). Edge cases:
-- Zero field element
-- Field elements that are squares (cubic residues)
-- Field elements near the boundary (`p - 1`)
+- **`BLS12_MAP_FP_TO_G1` (0x10)** — input = 64 bytes (one Fp
+  element); output = 128-byte G1 point; gas = 5500.
+- **`BLS12_MAP_FP2_TO_G2` (0x11)** — input = 128 bytes (one Fp2
+  element = two Fp); output = 256-byte G2 point; gas = 23800.
 
-The S31 hypothesis: *Implementations may differ in (1) handling of
-zero input (potential library bugs), (2) cofactor clearing approach,
-or (3) the encoding of the output G1/G2 point.*
+The SWU map deterministically converts every field element to a
+valid subgroup point (after cofactor clearing). Edge cases of
+particular interest:
 
-**Consensus relevance**: BLS-based protocols (signature aggregation,
-threshold sigs) use `hash_to_curve = SWU(hash(message))`. A
-divergence in MAP_FP_TO_G1 directly forks the chain on any block
-exercising hash-to-curve.
+- Zero field element (`Fp::zero()`, `Fp2::zero()`).
+- Field elements that are quadratic non-residues (the SWU map has
+  branches for residues vs non-residues).
+- Field elements near the boundary (`p - 1`).
+- Field elements ≥ p (must be rejected at decode).
+
+The research question covers (a) zero-input handling — including
+known underlying-library bugs, (b) cofactor clearing approach, and
+(c) byte-level encoding of the output G1/G2 point.
+
+Consensus relevance: BLS-based protocols on-chain use
+`hash_to_curve = SWU(hash(message))`. A divergence in `MAP_FP_TO_G1`
+directly forks the chain on any block exercising hash-to-curve.
+
+Note on gas: the previous spec draft used 75000 for
+`MAP_FP2_TO_G2`; the Pectra-final EIP-2537 lowered this to **23800**
+(consistent with item #98's MSM k=1 G2 gas of 22500 — they're
+calibrated together).
 
 ## Hypotheses
 
-- **H1.** All six accept all field elements as valid input (no
-  rejection beyond top-16-bytes-zero).
-- **H2.** All six produce the same G1/G2 point for any given Fp/Fp2
-  input.
-- **H3.** All six handle zero Fp/Fp2 input correctly (output is the
-  canonical SWU map of zero, which is a specific subgroup point per
-  EIP-2537 reference vectors).
-- **H4.** Gas formulas: 5500 for MAP_FP_TO_G1, 75000 for
-  MAP_FP2_TO_G2.
+- **H1.** All six accept all canonically-encoded field elements as
+  valid input (no rejection beyond top-16-bytes-zero and value < p).
+- **H2.** All six produce byte-identical G1/G2 points for the same
+  Fp/Fp2 input.
+- **H3.** All six handle zero Fp/Fp2 input correctly (the canonical
+  SWU map of zero per EIP-2537 reference vectors).
+- **H4.** All six use gas formulas `5500` for `MAP_FP_TO_G1` and
+  `23800` for `MAP_FP2_TO_G2`.
 
 ## Findings
 
-H1, H2, H4 satisfied. **H3 satisfied via ethrex workaround**: the
-underlying `bls12_381` Rust crate has a bug for zero Fp2 input,
-which ethrex works around with a hardcoded canonical result.
+### geth
 
-### geth (`core/vm/contracts.go:1291-1359`)
+`core/vm/contracts.go:1291-1359`:
 
 ```go
+type bls12381MapG1 struct{}
+
+func (c *bls12381MapG1) RequiredGas(input []byte) uint64 {
+    return params.Bls12381MapG1Gas
+}
+
 func (c *bls12381MapG1) Run(input []byte) ([]byte, error) {
     if len(input) != 64 {
         return nil, errBLS12381InvalidInputLength
@@ -63,73 +101,216 @@ func (c *bls12381MapG1) Run(input []byte) ([]byte, error) {
     return encodePointG1(&r), nil
 }
 
+type bls12381MapG2 struct{}
+
 func (c *bls12381MapG2) Run(input []byte) ([]byte, error) {
     if len(input) != 128 {
         return nil, errBLS12381InvalidInputLength
     }
-    c0, _ := decodeBLS12381FieldElement(input[:64])
-    c1, _ := decodeBLS12381FieldElement(input[64:])
+    c0, err := decodeBLS12381FieldElement(input[:64]); if err != nil { return nil, err }
+    c1, err := decodeBLS12381FieldElement(input[64:]); if err != nil { return nil, err }
     r := bls12381.MapToG2(bls12381.E2{A0: c0, A1: c1})
     return encodePointG2(&r), nil
 }
 ```
 
-Uses gnark-crypto's `MapToG1` / `MapToG2`. Gas via
-`Bls12381MapG1Gas = 5500` and `Bls12381MapG2Gas = 75000`. ✓ H1, H2,
-H3, H4.
+Constants at `params/protocol_params.go:168-169`:
 
-### erigon (`execution/vm/contracts.go:1259-1327`)
+```go
+Bls12381MapG1Gas uint64 = 5500  // Gas price for BLS12-381 mapping field element to G1 operation
+Bls12381MapG2Gas uint64 = 23800 // Gas price for BLS12-381 mapping field element to G2 operation
+```
 
-Identical pattern to geth, same gnark-crypto. ✓ H1-H4.
+Uses gnark-crypto's `bls12381.MapToG1` / `MapToG2`. Both helpers
+handle zero input correctly (gnark's reference implementation maps
+`0 → (constant subgroup point)` per the EIP-2537 reference). ✓
+H1, H2, H3, H4.
 
-### besu (`evm/.../precompile/BLS12MapFpToG1PrecompiledContract.java`)
+### besu
+
+`evm/.../precompile/BLS12MapFpToG1PrecompiledContract.java:23-46`:
 
 ```java
 public class BLS12MapFpToG1PrecompiledContract extends AbstractBLS12PrecompiledContract {
-    private static final int PARAMETER_LENGTH = 64;
 
-    BLS12MapFpToG1PrecompiledContract() {
-        super(
-            "BLS12_MAP_FP_TO_G1",
-            LibGnarkEIP2537.BLS12_MAP_FP_TO_G1_OPERATION_SHIM_VALUE,
-            PARAMETER_LENGTH);
-    }
+  private static final int PARAMETER_LENGTH = 64;
 
-    @Override
-    public long gasRequirement(final Bytes input) {
-        return 5_500;
-    }
+  BLS12MapFpToG1PrecompiledContract() {
+    super(
+        "BLS12_MAP_FP_TO_G1",
+        LibGnarkEIP2537.BLS12_MAP_FP_TO_G1_OPERATION_SHIM_VALUE,
+        PARAMETER_LENGTH);
+  }
+
+  @Override
+  public long gasRequirement(final Bytes input) {
+    return 5_500;
+  }
 }
 ```
 
-JNI binding to gnark-crypto. ✓ H1-H4 inherited.
-`BLS12MapFp2ToG2PrecompiledContract.java` follows same pattern with
-gas 75000.
+`BLS12MapFp2ToG2PrecompiledContract.java:23-46` mirrors the pattern
+with `PARAMETER_LENGTH = 128`,
+`LibGnarkEIP2537.BLS12_MAP_FP2_TO_G2_OPERATION_SHIM_VALUE`, and
+`gasRequirement` returning `23_800L`. JNI-shimmed gnark-crypto
+inherits the canonical SWU semantics. ✓ H1, H2, H3, H4.
 
-### nethermind (`Nethermind.Evm.Precompiles/std/Bls12381FpToG1Precompile.cs`,
-`Bls12381Fp2ToG2Precompile.cs`)
+### erigon
 
-```csharp
-public partial Result<byte[]> Run(ReadOnlyMemory<byte> inputData, IReleaseSpec _)
-{
-    if (!ValidateInputLength(inputData)) return Errors.InvalidInputLength;
-    G1 res = new(stackalloc long[G1.Sz]);
-    Result result = Eip2537.ValidRawFp(inputData.Span);
-    if (!result) return result.Error!;
+`execution/vm/contracts.go:1259-1326`:
 
-    // map field point to G1
-    ReadOnlySpan<byte> fp = inputData[Eip2537.LenFpPad..Eip2537.LenFp].Span;
-    res.MapTo(fp);
-    return res.EncodeRaw();
+```go
+type bls12381MapFpToG1 struct{}
+
+func (c *bls12381MapFpToG1) RequiredGas(input []byte) uint64 {
+    return params.Bls12381MapFpToG1Gas
+}
+
+func (c *bls12381MapFpToG1) Run(input []byte) ([]byte, error) {
+    if len(input) != 64 {
+        return nil, errBLS12381InvalidInputLength
+    }
+    fe, err := decodeBLS12381FieldElement(input)
+    if err != nil { return nil, err }
+    r := bls12381.MapToG1(fe)
+    return encodePointG1(&r), nil
+}
+
+type bls12381MapFp2ToG2 struct{}
+
+func (c *bls12381MapFp2ToG2) Run(input []byte) ([]byte, error) {
+    if len(input) != 128 {
+        return nil, errBLS12381InvalidInputLength
+    }
+    c0, err := decodeBLS12381FieldElement(input[:64]); if err != nil { return nil, err }
+    c1, err := decodeBLS12381FieldElement(input[64:]); if err != nil { return nil, err }
+    r := bls12381.MapToG2(bls12381.E2{A0: c0, A1: c1})
+    return encodePointG2(&r), nil
 }
 ```
 
-Uses BLST's `P1.MapTo` (and `P2.MapTo` for Fp2). BLST's SWU
-implementation is well-tested and handles zero input correctly. ✓
-H1-H4.
+Constants at `execution/protocol/params/protocol.go:174-175`:
 
-### ethrex (`crates/vm/levm/src/precompiles.rs:1435-1479` —
-`bls12_map_fp2_to_g2` + lines 44-60 hardcoded constant)
+```go
+Bls12381MapFpToG1Gas  uint64 = 5500
+Bls12381MapFp2ToG2Gas uint64 = 23800
+```
+
+Same gnark-crypto-backed pattern as geth, with more descriptive
+type names. ✓ H1, H2, H3, H4.
+
+### revm
+
+`crates/precompile/src/bls12_381/map_fp_to_g1.rs:21-41`:
+
+```rust
+pub fn map_fp_to_g1(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+    if MAP_FP_TO_G1_BASE_GAS_FEE > gas_limit {
+        return Err(PrecompileHalt::OutOfGas);
+    }
+
+    if input.len() != PADDED_FP_LENGTH {
+        return Err(PrecompileHalt::Bls12381MapFpToG1InputLength);
+    }
+
+    let input_p0 = remove_fp_padding(input)?;
+
+    let unpadded_result = crypto().bls12_381_fp_to_g1(input_p0)?;
+
+    let padded_result = pad_g1_point(&unpadded_result);
+
+    Ok(EthPrecompileOutput::new(
+        MAP_FP_TO_G1_BASE_GAS_FEE,
+        padded_result.into(),
+    ))
+}
+```
+
+`crates/precompile/src/bls12_381/map_fp2_to_g2.rs:24-45` follows
+the same pattern for Fp2 → G2.
+
+Constants at `crates/precompile/src/bls12_381_const.rs:46-49`:
+
+```rust
+pub const MAP_FP_TO_G1_BASE_GAS_FEE:  u64 = 5500;
+pub const MAP_FP2_TO_G2_BASE_GAS_FEE: u64 = 23800;
+```
+
+Both delegate to `crypto().bls12_381_fp_to_g1` / `bls12_381_fp2_to_g2`,
+whose default reth implementation uses BLST. BLST's
+`blst_map_to_g1` / `blst_map_to_g2` handle zero input correctly
+(no library bug). The `remove_fp_padding` / `remove_g2_padding`
+helpers enforce top-16-bytes-zero and value < p. revm even has a
+sanity test at `map_fp_to_g1.rs:48-53` verifying that a non-canonical
+Fp input is rejected with `PrecompileHalt::NonCanonicalFp`. ✓ H1,
+H2, H3, H4.
+
+### ethrex
+
+`crates/vm/levm/src/precompiles.rs:1403-1433` (`bls12_map_fp_to_g1`):
+
+```rust
+pub fn bls12_map_fp_to_g1(
+    calldata: &Bytes,
+    gas_remaining: &mut u64,
+    _fork: Fork,
+    crypto: &dyn Crypto,
+) -> Result<Bytes, VMError> {
+    if calldata.len() != BLS12_381_FP_VALID_INPUT_LENGTH {
+        return Err(PrecompileError::ParsingInputError.into());
+    }
+    increase_precompile_consumed_gas(BLS12_381_MAP_FP_TO_G1_COST, gas_remaining)?;
+
+    let fp = parse_bls12_padded_fp(
+        calldata[0..PADDED_FIELD_ELEMENT_SIZE_IN_BYTES].try_into()
+            .map_err(|_| InternalError::TypeConversion)?,
+    )?;
+
+    let result = crypto.bls12_381_fp_to_g1(&fp)
+        .map_err(crypto_error_to_precompile)?;
+
+    let mut output = [0u8; 128];
+    output[16..64].copy_from_slice(&result[0..48]);
+    output[80..128].copy_from_slice(&result[48..96]);
+    Ok(Bytes::copy_from_slice(&output))
+}
+```
+
+`crates/vm/levm/src/precompiles.rs:1435-1479` (`bls12_map_fp2_to_g2`)
+contains the **`(0, 0)` workaround**:
+
+```rust
+pub fn bls12_map_fp2_to_g2(
+    calldata: &Bytes,
+    gas_remaining: &mut u64,
+    _fork: Fork,
+    crypto: &dyn Crypto,
+) -> Result<Bytes, VMError> {
+    if calldata.len() != BLS12_381_FP2_VALID_INPUT_LENGTH {
+        return Err(PrecompileError::ParsingInputError.into());
+    }
+    increase_precompile_consumed_gas(BLS12_381_MAP_FP2_TO_G2_COST, gas_remaining)?;
+
+    let c0 = parse_bls12_padded_fp(/* calldata[0..64] */)?;
+    let c1 = parse_bls12_padded_fp(/* calldata[64..128] */)?;
+
+    if c0 == [0u8; 48] && c1 == [0u8; 48] {
+        return Ok(Bytes::copy_from_slice(&FP2_ZERO_MAPPED_TO_G2));
+    }
+
+    let result = crypto.bls12_381_fp2_to_g2((c0, c1))
+        .map_err(crypto_error_to_precompile)?;
+
+    let mut output = [0u8; 256];
+    output[16..64].copy_from_slice(&result[0..48]);
+    output[80..128].copy_from_slice(&result[48..96]);
+    output[144..192].copy_from_slice(&result[96..144]);
+    output[208..256].copy_from_slice(&result[144..192]);
+    Ok(Bytes::copy_from_slice(&output))
+}
+```
+
+The constant at `crates/vm/levm/src/precompiles.rs:44-60`:
 
 ```rust
 /// Precomputed result for MAP_FP2_TO_G2 when input is (Fp::zero(), Fp::zero()).
@@ -139,269 +320,235 @@ const FP2_ZERO_MAPPED_TO_G2: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 131, 32, 137, 110, 201, 238, 249, 213, 230,
     25, 132, 141, 194, 156, 226, 102, 244, 19, 208, 45, 211, 29, 155, 157, 68, 236, 12, 121, 205,
     97, 241, 139, 7, 93, 219, 166, 215, 189, 32, 183, 255, 39, 164, 179, 36, 191, 206, 0, 0, 0, 0,
-    // ... (256 bytes total) ...
+    /* … 256 bytes total: x_0||x_1||y_0||y_1 padded G2 representation … */
 ];
-
-pub fn bls12_map_fp2_to_g2(...) -> Result<Bytes, VMError> {
-    if calldata.len() != BLS12_381_FP2_VALID_INPUT_LENGTH {
-        return Err(...);
-    }
-    increase_precompile_consumed_gas(BLS12_381_MAP_FP2_TO_G2_COST, gas_remaining)?;
-
-    let c0 = parse_bls12_padded_fp(...)?;
-    let c1 = parse_bls12_padded_fp(...)?;
-
-    // Workaround for bls12_381 crate bug:
-    if c0 == [0u8; 48] && c1 == [0u8; 48] {
-        return Ok(Bytes::copy_from_slice(&FP2_ZERO_MAPPED_TO_G2));
-    }
-
-    let result = crypto.bls12_381_fp2_to_g2((c0, c1))?;
-    // Re-pad the 192-byte unpadded G2 result to 256 bytes
-    // ...
-}
 ```
 
-**Notable**: ethrex's underlying `bls12_381` Rust crate (NOT BLST) has
-a bug in `map_to_curve` for zero Fp2 input. The workaround (lines
-1462-1464) bypasses the buggy library call and returns a hardcoded
-256-byte canonical result.
-
-Without this workaround, ethrex would diverge from other clients on
-zero Fp2 input. **With the workaround, ethrex matches the canonical
-EIP-2537 reference output.**
-
-The hardcoded constant `FP2_ZERO_MAPPED_TO_G2` corresponds to the
-canonical SWU map output for `(0, 0)` Fp2 — verifiable against EIP-2537
-test vectors.
-
-**Consensus implication**: this is a workaround, not a divergence.
-Provided the hardcoded constant matches the canonical result, ethrex
-is observationally equivalent to the other clients. Continuous
-testing should ensure the workaround stays correct if the
-`bls12_381` crate is updated.
-
-### revm (`crates/precompile/src/bls12_381/map_fp_to_g1.rs`,
-`map_fp2_to_g2.rs`)
+Gas constants at `crates/vm/levm/src/gas_cost.rs:192-195`:
 
 ```rust
-pub fn map_fp2_to_g2(input: &[u8], gas_limit: u64) -> PrecompileResult {
-    if MAP_FP2_TO_G2_BASE_GAS_FEE > gas_limit {
-        return Err(PrecompileError::OutOfGas);
-    }
-    if input.len() != PADDED_FP2_LENGTH {
-        return Err(...);
-    }
+pub const BLS12_381_MAP_FP_TO_G1_COST:  u64 = 5500;
+pub const BLS12_381_MAP_FP2_TO_G2_COST: u64 = 23800;
+```
 
-    let input_p0_x = remove_fp_padding(&input[..PADDED_FP_LENGTH])?;
-    let input_p0_y = remove_fp_padding(&input[PADDED_FP_LENGTH..PADDED_FP2_LENGTH])?;
+ethrex's `crypto.bls12_381_fp2_to_g2` default backs onto the
+pure-Rust `bls12_381` crate (zkcrypto/bls12_381) — **distinct from
+the BLST library used by revm and nethermind**. The `bls12_381`
+crate has a documented bug in `map_to_curve` for `Fp2::zero()`
+input, which ethrex bypasses by intercepting the `(0, 0)` case
+with the hardcoded canonical result.
 
-    let unpadded_result = crypto().bls12_381_fp2_to_g2((*input_p0_x, *input_p0_y))?;
-    let padded_result = pad_g2_point(&unpadded_result);
+The auxiliary script at `item131/check_fp2_zero.go` independently
+verifies that ethrex's `FP2_ZERO_MAPPED_TO_G2` constant matches
+what gnark-crypto's `MapToG2(E2{A0: 0, A1: 0})` produces — i.e.
+the workaround returns the canonical EIP-2537 result. Provided that
+constant remains correct (no silent breakage if the `bls12_381`
+crate is updated), ethrex is byte-equivalent to the other five
+clients on this input.
 
-    Ok(PrecompileOutput::new(MAP_FP2_TO_G2_BASE_GAS_FEE, padded_result.into()))
+✓ H1, H2 (under workaround validity), H3 (via workaround), H4.
+
+### nethermind
+
+`Nethermind.Evm.Precompiles/std/Bls12381FpToG1Precompile.cs:14-33`:
+
+```csharp
+[SkipLocalsInit]
+public partial Result<byte[]> Run(ReadOnlyMemory<byte> inputData, IReleaseSpec _)
+{
+    Metrics.Bls12381FpToG1Precompile++;
+
+    if (!ValidateInputLength(inputData))
+        return Errors.InvalidInputLength;
+
+    G1 res = new(stackalloc long[G1.Sz]);
+    Result result = Eip2537.ValidRawFp(inputData.Span);
+
+    if (!result)
+        return result.Error!;
+
+    // map field point to G1
+    ReadOnlySpan<byte> fp = inputData[Eip2537.LenFpPad..Eip2537.LenFp].Span;
+    res.MapTo(fp);
+
+    return res.EncodeRaw();
 }
 ```
 
-revm delegates to `crypto()` trait. The default reth crypto
-implementation uses BLST (different crate from ethrex's `bls12_381`).
-BLST handles zero input correctly. ✓ H1-H4.
+`Bls12381Fp2ToG2Precompile.cs:14-39` mirrors the pattern, validating
+**both** Fp halves of the Fp2 input via `Eip2537.ValidRawFp`
+(top-16-bytes-zero + value < p) before calling
+`G2.MapTo(fp0, fp1)`.
+
+Gas constants at
+`Nethermind.Evm.Precompiles/Bls12381FpToG1Precompile.cs:23` and
+`Bls12381Fp2ToG2Precompile.cs:23`:
+
+```csharp
+public long BaseGasCost(IReleaseSpec _) => 5500L;   // FpToG1
+public long BaseGasCost(IReleaseSpec _) => 23800L;  // Fp2ToG2
+```
+
+Uses BLST (`Nethermind.Crypto.Bls.P1` / `P2`) — the same library as
+revm, distinct from ethrex's `bls12_381` crate. BLST handles zero
+input correctly. ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Crypto library | Zero Fp2 handling | Gas G1 | Gas G2 |
-|---|---|---|---|---|
-| revm/reth | BLST | library-level | 5500 | 75000 |
-| geth | gnark-crypto | library-level | 5500 | 75000 |
-| erigon | gnark-crypto | library-level | 5500 | 75000 |
-| besu | gnark-crypto JNI | library-level | 5500 | 75000 |
-| nethermind | BLST | library-level | 5500 | 75000 |
-| ethrex | `bls12_381` Rust crate | **explicit workaround** | 5500 | 75000 |
+| Client | H1 (canonical input) | H2 (byte-identical output) | H3 (zero handling) | H4 (5500 / 23800 gas) | Crypto library |
+|---|---|---|---|---|---|
+| geth       | ✓ `decodeBLS12381FieldElement` | ✓ via gnark `MapToG1/G2` | ✓ library handles | ✓ `Bls12381MapG1Gas`, `MapG2Gas` | gnark-crypto (Go) |
+| besu       | ✓ via JNI shim length check | ✓ via gnark JNI | ✓ inherited | ✓ `5_500L`, `23_800L` | gnark-crypto via JNI |
+| erigon     | ✓ same `decodeBLS12381FieldElement` (geth port) | ✓ via gnark | ✓ library handles | ✓ `Bls12381MapFpToG1Gas`, `MapFp2ToG2Gas` | gnark-crypto |
+| revm       | ✓ `remove_fp_padding` (rejects with `NonCanonicalFp`) | ✓ via BLST | ✓ library handles | ✓ `MAP_FP_TO_G1_BASE_GAS_FEE`, `MAP_FP2_TO_G2_BASE_GAS_FEE` | BLST |
+| ethrex     | ✓ `parse_bls12_padded_fp` | ✓ via `bls12_381` crate **+ explicit (0,0) workaround** | ✓ workaround for Fp2 zero, library otherwise | ✓ `BLS12_381_MAP_FP_TO_G1_COST`, `MAP_FP2_TO_G2_COST` | `bls12_381` (Rust) — distinct from BLST |
+| nethermind | ✓ `Eip2537.ValidRawFp` | ✓ via BLST | ✓ library handles | ✓ `BaseGasCost = 5500L / 23800L` | BLST |
 
-## Three crypto libraries observed
+All six produce byte-identical output for canonical inputs,
+including the zero Fp2 case once ethrex's workaround is applied.
 
-This audit reveals a **third crypto library family** in ethrex:
-the pure-Rust `bls12_381` crate (zkcrypto/bls12_381). Previously
-identified families:
-- **gnark-crypto** (Go): geth, erigon, besu (via JNI).
-- **BLST** (C): nethermind, revm/reth.
-- **bls12_381 (Rust)**: ethrex.
+### Three crypto-library families
 
-The third family has known edge-case bugs (per ethrex's comment).
-This is a defense-in-depth concern: any future update to the
-`bls12_381` crate must be tested against EIP-2537 reference vectors
-to ensure the workaround stays valid OR that the library is fixed.
+This audit confirms three distinct crypto-library families across
+the six clients:
 
-Note: nethermind and ethrex were both identified as BLST-based in
-earlier audits (#129, #130). For MAP_FP* precompiles, ethrex's
-`crypto.bls12_381_fp2_to_g2` defaults to the `bls12_381` crate
-(separate from BLST). This is per-precompile choice in the ethrex
-crypto trait implementation.
+- **gnark-crypto (Go)** — geth, erigon, besu (via JNI shim
+  `LibGnarkEIP2537`).
+- **BLST (C)** — revm, nethermind. (Items #129 and #130 also
+  routed ethrex through BLST, but for `MAP_FP*` precompiles the
+  ethrex `crypto` trait routes through the third family.)
+- **`bls12_381` Rust crate (zkcrypto/bls12_381)** — ethrex.
 
-## ethrex zero-Fp2 workaround verification
+The `bls12_381` crate's edge-case bug (`map_to_curve` for zero Fp2)
+is a *known issue* in the upstream library; ethrex's workaround
+sidesteps it. This is **not a current consensus divergence** — the
+hardcoded constant returns the canonical result — but it is a
+maintenance liability: any update to the `bls12_381` crate must be
+re-tested against EIP-2537 reference vectors to ensure the
+workaround stays valid (or is removed because the upstream bug is
+fixed).
 
-The hardcoded constant at `precompiles.rs:47-60`:
-```
-[0, 0, ..., 1, 131, 32, 137, ..., 4, 198, ..., 92]
-```
+`item131/check_fp2_zero.go` provides an independent witness:
+running it links against gnark-crypto, computes
+`MapToG2(E2{A0: 0, A1: 0})`, and byte-compares the output against
+`FP2_ZERO_MAPPED_TO_G2`. Standing regression coverage.
 
-Decoding: 256 bytes = 4 × 64-byte padded Fp values.
-- Bytes [0..16]: zeros (padding).
-- Bytes [16..64]: `0x183208896ec9eef9d5e619848dc29ce266f413d02dd31d9b9d44ec0c79cd61f18b075ddba6d7bd20b7ff27a4b324bfce`.
-- Bytes [64..80]: zeros (padding).
-- Bytes [80..128]: `0x0a67d12118b5a35b02d2e86b3ebfa7e23410db93de39fb06d7025fa95e96ffa4...`
-- ...
+### Cross-cuts with #129 (G1/G2 ADD) and #130 (PAIRING_CHECK)
 
-This is a specific G2 point. Comparison against EIP-2537 reference
-test vectors (e.g., from Ethereum tests) would verify correctness.
-The presence of this constant indicates ethrex's authors discovered
-the bug and tested against the canonical result — likely from
-running EF state tests.
+All four BLS12-381 audits exercise the same field-element decode
+path (`top-16-bytes-zero` + `value < p`) and the same encoding
+back to padded G1/G2 representation. Where ADD has *no subgroup
+check* (per spec) and PAIRING_CHECK *requires* subgroup checks,
+the SWU map *implicitly* produces a subgroup point through
+cofactor clearing — no explicit subgroup check is required at the
+precompile level because the map-then-clear pipeline guarantees
+membership.
 
-## Field element decode validation
+| Property | ADD #129 | PAIRING_CHECK #130 | MAP #131 |
+|---|---|---|---|
+| `IsOnCurve` at decode | ✓ explicit | ✓ explicit | n/a (input is a field element, not a point) |
+| Subgroup check | **forbidden** | **required** | implicit via cofactor clearing |
+| Gas | 375 / 600 | `32600·k + 37700` | 5500 / 23800 |
+| Library mix | gnark / BLST | gnark / BLST | gnark / BLST / `bls12_381` |
 
-All six clients reject:
-- Top 16 bytes non-zero (per EIP-2537 padding rule).
-- Field element value ≥ p (BLS12-381 base field modulus).
+ethrex's per-precompile library choice (BLST for ADD/PAIRING in
+items #129 and #130, but `bls12_381` for MAP_FP*) is the only
+client of the six that mixes libraries within the same EIP family.
 
-Detailed in #129 and #130 cross-cuts.
+## Empirical tests
 
-## Cross-cuts with #129, #130
+### F1 — Mainline canonical
 
-The MAP_FP precompiles use the SAME crypto libraries as G1/G2 ADD
-(#129) and PAIRING_CHECK (#130) for most clients. **ethrex
-diverges**: uses `bls12_381` Rust crate for MAP_FP*, BLST for ADD
-and PAIRING_CHECK. This per-precompile library mix is unusual.
+- **F1.1** *(priority — random Fp input, MAP_FP_TO_G1)*. 100 random
+  Fp values; run on each of the six clients; expect byte-identical
+  G1 outputs.
+- **F1.2** *(priority — zero Fp input, MAP_FP_TO_G1)*. Input = 64
+  zero bytes. All six produce the canonical SWU(0) → G1 point.
+- **F1.3** *(priority — random Fp2 input, MAP_FP2_TO_G2)*. 100
+  random `(Fp, Fp)` pairs. Expect byte-identical G2 outputs.
+- **F1.4** *(priority — zero Fp2 input, MAP_FP2_TO_G2)*.
+  - **Pre-state:** Input = 128 zero bytes
+    (`Fp2 = (Fp::zero(), Fp::zero())`).
+  - **Trigger:** Call `MAP_FP2_TO_G2(0x11)` on each of the six
+    clients.
+  - **Per-client expected outcome:** All six output the same 256
+    bytes — gnark-crypto/geth, gnark-crypto/erigon, gnark-crypto/besu,
+    BLST/revm, BLST/nethermind via library; ethrex via the
+    `FP2_ZERO_MAPPED_TO_G2` hardcoded workaround.
+  - **Divergence claim:** none expected, **but contingent on
+    ethrex's workaround constant being correct**. The auxiliary
+    script `item131/check_fp2_zero.go` verifies this against
+    gnark-crypto.
 
-Looking at ethrex's `crypto.bls12_381_g1_add` (used in #129) vs
-`crypto.bls12_381_fp2_to_g2` (used here): both go through the same
-trait but the default implementations may use different underlying
-crates.
+### F2 — Adversarial probes
 
-## Fuzzing vectors
-
-### T1 — Mainline canonical
-
-- **T1.1 (priority — random Fp input).** 100 random Fp values, run
-  MAP_FP_TO_G1 on each of six clients. Expect byte-identical outputs.
-
-- **T1.2 (priority — zero Fp input).** Input = 64 zero bytes.
-  Tests the canonical SWU(0) result. All six should produce the
-  same G1 point.
-
-- **T1.3 (priority — random Fp2 input for MAP_FP2_TO_G2).** 100
-  random (Fp, Fp) pairs. Expect byte-identical G2 outputs.
-
-- **T1.4 (priority — zero Fp2 input).** Input = 128 zero bytes.
-  Tests ethrex's hardcoded workaround vs others' library-level
-  handling. All six should produce identical 256-byte output.
-
-### T2 — Adversarial probes
-
-- **T2.1 (Fp = p - 1).** Maximum valid Fp value. All six should
+- **F2.1** *(`Fp = p - 1`)*. Maximum valid Fp value. All six
   process identically.
+- **F2.2** *(`Fp = p`, `Fp = p + 1`)*. Invalid (≥ p). All six reject
+  at decode.
+- **F2.3** *(priority — Fp at quadratic non-residue)*.
+  - **Pre-state:** A specific Fp value known to be a non-residue.
+    The SWU map has a branch on residue/non-residue status; this
+    test exercises the non-residue path.
+  - **Trigger:** Call `MAP_FP_TO_G1` with the non-residue input.
+  - **Per-client expected outcome:** All six output the same G1
+    point — verifies both library families implement the SWU
+    branches identically.
+- **F2.4** *(top-16-bytes non-zero)*. All six reject (geth:
+  `errBLS12381InvalidFieldElementTopBytes`; revm:
+  `NonCanonicalFp`; ethrex: `parse_bls12_padded_fp` error;
+  nethermind: `Eip2537.ValidRawFp` failure).
 
-- **T2.2 (Fp = p, Fp = p+1).** Invalid (≥ p). All six reject.
+### F3 — ethrex workaround verification
 
-- **T2.3 (priority — Fp = quadratic non-residue).** SWU map has
-  branches for residues vs non-residues. Test input that exercises
-  both branches.
+- **F3.1** *(priority — ethrex `FP2_ZERO_MAPPED_TO_G2` byte-equality)*.
+  - **Pre-state:** None.
+  - **Trigger:** Compile and run `item131/check_fp2_zero.go`
+    (`go run ../item131/check_fp2_zero.go` from `go-ethereum/`).
+  - **Per-client expected outcome:** The script computes
+    `bls12381.MapToG2(E2{A0: 0, A1: 0})` via gnark-crypto and
+    byte-compares against the hardcoded constant. Output:
+    `MATCH — ethrex FP2_ZERO_MAPPED_TO_G2 is correct.`
+  - **Divergence claim:** none; standing regression coverage.
 
-- **T2.4 (top-16-bytes non-zero).** All six reject.
-
-### T3 — ethrex workaround verification
-
-- **T3.1 (priority — ethrex zero-Fp2 workaround equivalence).**
-  Compare ethrex's `FP2_ZERO_MAPPED_TO_G2` constant against
-  geth/erigon/besu/nethermind/revm output for `(0, 0)` Fp2 input.
-  If any other client outputs different bytes, ethrex's workaround
-  is wrong. If all match, ethrex's workaround is canonical.
-
-- **T3.2 (cross-library: gnark vs BLST vs bls12_381 crate).**
-  Run the same Fp/Fp2 inputs through all three library families.
-  The results should match for non-pathological inputs. Pathological
-  inputs (zero Fp2) require ethrex's workaround.
-
-## Adjacent consensus-critical paths flagged
-
-1. **`bls12_381` Rust crate update**: if ethrex updates the crate
-   and the bug is fixed, the workaround becomes redundant but
-   harmless. If a different bug emerges, the workaround may not
-   cover it.
-
-2. **Other precompiles using `bls12_381` crate in ethrex**:
-   verify which precompiles use which library. Per-precompile
-   library choice is a maintenance burden.
-
-3. **MAP_FP_TO_G1 zero handling**: the audit focused on MAP_FP2_TO_G2
-   zero. Verify that MAP_FP_TO_G1 with zero Fp also matches across
-   all six clients (no separate workaround in ethrex for this case).
-
-## Priority fuzz targets
-
-1. **T1.4 (zero Fp2 input cross-client)** — strongest H3 verification.
-   Tests ethrex's workaround against canonical clients.
-
-2. **T1.1 / T1.3 (random inputs cross-client)** — strongest H2
-   verification. Generative fuzzing.
-
-3. **T2.3 (residue vs non-residue branches)** — exercises both SWU
-   code paths.
+- **F3.2** *(cross-library matrix)*. Run a matrix of
+  Fp / Fp2 inputs through gnark-crypto, BLST, and the
+  `bls12_381` crate independently; compare outputs. The three
+  must agree on canonical inputs; on the zero Fp2 input the
+  `bls12_381` crate is known to differ — the workaround must
+  remain in place until that crate is fixed.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients implement EIP-2537
-MAP_FP_TO_G1 and MAP_FP2_TO_G2 with consistent input validation,
-gas formulas (5500 / 75000), and output encoding.
+**Hypothesis disconfirmed across H1–H4.** All six clients
+implement EIP-2537 `MAP_FP_TO_G1` (5500 gas) and `MAP_FP2_TO_G2`
+(23800 gas) with consistent input validation and canonical SWU
+output. Three crypto-library families are in use (gnark-crypto,
+BLST, `bls12_381` Rust crate), with ethrex the lone client using
+the third family for these two precompiles.
 
-**Notable finding**: ethrex uses the pure-Rust `bls12_381` crate
-which has a documented bug in `map_to_curve` for zero Fp2 input.
-ethrex works around this by **hardcoding the canonical SWU(0, 0)
-result** at `precompiles.rs:47-60` and dispatching to it before the
-buggy library call (`precompiles.rs:1462-1464`).
+The `bls12_381` crate's `map_to_curve` bug for `Fp2::zero()` is
+sidestepped by ethrex's hardcoded `FP2_ZERO_MAPPED_TO_G2` constant
+at `crates/vm/levm/src/precompiles.rs:44-60`, dispatched ahead of
+the buggy library call at line 1462-1464. The constant matches
+gnark-crypto's canonical output (verified by
+`item131/check_fp2_zero.go`); under that contingency ethrex is
+byte-equivalent to the other five clients.
 
-**This audit identifies three crypto library families** in use:
-- **gnark-crypto** (Go): geth, erigon, besu (JNI).
-- **BLST** (C): nethermind, revm/reth (some precompiles), ethrex
-  (some precompiles).
-- **bls12_381 (Rust)**: ethrex (MAP_FP* precompiles).
+**No current consensus divergence**, but the workaround is a
+maintenance liability: any update to the `bls12_381` crate
+requires re-running the verification script to ensure the
+constant is still canonical (or replacing the workaround with the
+library call once the upstream bug is fixed).
 
-The `bls12_381` crate's edge-case bug is a maintenance concern but
-NOT a current consensus divergence — the workaround returns the
-canonical result.
+No code changes warranted assuming the workaround stays valid.
+Priority fuzz targets F1.4 (zero Fp2 cross-client), F2.3 (residue
+vs non-residue branches), F3.1 (workaround constant verification)
+close the verification loop. F3.1 in particular should be wired
+into ethrex CI as standing regression coverage.
 
-**Verification recommended**: priority fuzz target T1.4 should
-verify the `FP2_ZERO_MAPPED_TO_G2` constant byte-by-byte against
-the other five clients' output for the same input. If the constant
-is wrong, ethrex would diverge silently.
-
-No code changes warranted assuming the workaround is correct.
-Priority fuzz targets T1.4, T1.1/T1.3, T2.3 close the verification
-loop.
-
-## Adjacent untouched Prague-active consensus paths
-
-1. **Tx-pool blob admission cap** — proposer-side.
-2. **secp256k1 curve edge cases**.
-3. **EIP-3860 initcode size limit** (Shanghai).
-4. **EIP-2537 G1/G2 MUL** (replaced by MSM with k=1) — verify
-   precompile registration.
-
-## Recommendations (out of scope)
-
-1. **ethrex defensive update**: switch MAP_FP* precompiles to BLST
-   (consistent with the other ethrex BLS precompiles per #129/#130).
-   This would remove the workaround and reduce maintenance burden.
-   Or upstream a fix to the `bls12_381` crate's `map_to_curve`.
-
-2. **EF state-test coverage**: include zero-Fp2 input in EIP-2537
-   test suite. Currently most tests use non-zero inputs, masking
-   the `bls12_381` crate's bug.
-
-3. **Cross-library fuzzer**: deploy T3.2 (gnark vs BLST vs
-   bls12_381 crate) as ongoing regression test. Catches future
-   library divergences.
-
-4. **Spec clarification (EIP-2537)**: the SWU map zero-input case
-   produces a specific G2 point that's worth documenting as a test
-   vector. Currently implicit via reference implementation.
+Recommendation (out of scope but worth flagging upstream): ethrex
+could either (a) switch the `MAP_FP*` precompiles to BLST to match
+the rest of its BLS12-381 surface, eliminating the workaround, or
+(b) upstream a fix to the `bls12_381` crate's `map_to_curve` for
+the zero Fp2 case.
