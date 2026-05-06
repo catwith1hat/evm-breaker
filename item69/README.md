@@ -1,111 +1,398 @@
-# Item #69 — EXP (0x0A) at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [51]
+eips: [EIP-160]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+# 69: EXP (0x0A) at Prague/Osaka — six-client byte-count formula equivalence
 
-Six-client audit of the EXP opcode at Prague: gas formula `10 + 50·byteLen(exp) + 0` (no memory), where `byteLen(exp)` is the minimum number of bytes needed to represent the exponent unsigned. Six different bit-twiddling idioms across clients, all mathematically equivalent. Verified uniform.
+## Summary
 
-EXP has been stable since Spurious Dragon (EIP-160 raised `ExpByte` from 10 to 50 in 2016); no Prague changes. It is included here because (a) the per-byte gas calculation uses five different primitives across clients (`BitLen`, `bitLength`, `bitlength()`, `bits()`, `log2floor`, `CountLeadingZeros`), and any off-by-one among those would shift the gas cost by 50, which is observable; (b) it's one of the few opcodes that charges a stack-data-dependent variable amount without touching memory.
+Six-client audit of the EXP opcode at Prague/Osaka. All six clients
+agree on the `10 + 50 × byteLen(exp)` gas formula (item #51 already
+covered the zero-exponent edge for the same opcode; this item extends
+to non-zero exponents and a formal proof that the six different
+byte-count formulas used across the clients are algebraically
+equivalent). Status `source-code-reviewed`. Osaka introduces no
+change to EXP; this is the same uniform surface confirmed in item
+#51.
 
-## Surfaces audited
+EXP is a pure arithmetic opcode (no memory, no state, no access list,
+no EIP-7702 interaction, no static-context rejection). It is included
+as a separate item because the per-byte gas calculation uses six
+syntactically different primitives across clients
+(`BitLen()`/`bitLength()`/`bits()`/`log2floor()`/`CountLeadingZeros() >> 3`/
+`BitLenToByteLen()`), and any off-by-one would shift the gas cost by
+50 — observable.
 
-1. **Stack pop order.** Top to bottom: `exponent, base` (i.e. base pushed first, exp pushed last, exp on top). Pre-EVM convention: `base EXP exponent` ⇒ stack `[base, exp]`. All six clients read `exp` from the top.
-2. **Base gas 10.** Charged at dispatch time (geth/erigon via `constantGas: params.ExpGas`, revm via `Instruction::new(arithmetic::exp, 10)`) OR at the top of the handler (nethermind `Consume(ref gas, GasCostOf.Exp)` before pop; besu via `expOperationGasCost(numBytes) = byte*numBytes + 10` combined; ethrex `EXP_STATIC + byte_cost`).
-3. **Per-byte gas 50 (`ExpByte` Spurious-Dragon value).** Multiplied by `byteLen(exp)` where `byteLen` is unsigned minimum-byte-count. All six clients: name is `ExpByteEIP158`/`ExpByteEIP160`/`ExpByteEip160`/`EXP_DYNAMIC_BASE`/`EXP_OPERATION_BYTE_GAS_COST` but value is 50.
-4. **`byteLen(0) == 0` convention.** When exponent is zero, `byteLen` is 0, so no per-byte gas is charged. All six clients handle this — geth via `BitLen()==0 ⇒ 0/8==0`, besu via `bitLength()==0`, nethermind via explicit `leadingZeros==32 ⇒ early-return`, revm via `power.is_zero() ⇒ return 0` from `exp_cost`, ethrex via `bits()==0`.
-5. **Byte-count formula equivalence.** Five different formulations, all equivalent:
-   - geth: `(x.BitLen() + 7) / 8`
-   - erigon: `BitLenToByteLen(x.BitLen())` (helper that does `(bitlen + 7) / 8`)
-   - besu: `(power.bitLength() + 7) / 8`
-   - nethermind: `expSize = 32 - (exponent.CountLeadingZeros() >> 3)`
-   - revm: `log2floor(power) / 8 + 1` (for non-zero)
-   - ethrex: `(exponent.bits() + 7) / 8`
-6. **Gas charge order.** Some clients charge base first then word cost; others combine. Observationally equivalent at the frame level.
-7. **Exponentiation semantics.** `result = base^exp mod 2^256`. All six use modular exponentiation. Besu explicitly converts to `BigInteger.modPow` with `MOD_BASE = 2^256`; geth/erigon use `uint256.Exp`; nethermind uses `UInt256.Exp`; revm uses `U256::pow`; ethrex uses `overflowing_pow`.
-8. **Stack delta.** −1 (two pops, one push, reusing the exp slot for the result in geth/erigon/revm via `peek`/`popn_top`).
-9. **No memory, no state, no access-list, no EIP-7702 interaction.** Pure arithmetic opcode.
+## Question
 
-## Per-client constants (uniform)
+For EXP at the Fusaka EL fork target, do all six clients agree on:
 
-| Constant | geth | revm | erigon | nethermind | besu | ethrex |
-| --- | --- | --- | --- | --- | --- | --- |
-| Base gas | `params.ExpGas = 10` | `10` (at Instruction::new) | `params.ExpGas = 10` | `GasCostOf.Exp = 10` | `EXP_OPERATION_BASE_GAS_COST = 10` | `EXP_STATIC = 10` |
-| Per-byte gas | `params.ExpByteEIP158 = 50` | `gas_params[exp_byte_gas] = 50` | `params.ExpByteEIP160 = 50` | `GasCostOf.ExpByteEip160 = 50` | `EXP_OPERATION_BYTE_GAS_COST = 50` | `EXP_DYNAMIC_BASE = 50` |
-| Byte-count primitive | `uint256.BitLen()` + `(b+7)/8` | `U256::log2floor(x)/8+1` | `common.BitLenToByteLen(BitLen())` | `CountLeadingZeros()>>3` then `32 - lz` | `Bytes.bitLength()` + `(b+7)/8` | `U256::bits()` + `(b+7)/8` |
+  1. Gas formula `EXP_STATIC + EXP_DYNAMIC_BASE × byteLen(exp)` with
+     `EXP_STATIC = 10`, `EXP_DYNAMIC_BASE = 50`?
+  2. `byteLen(0) = 0` so `EXP gas(zero exponent) = 10`?
+  3. `byteLen(e) = ceil(BitLen(e) / 8)` for `e > 0` regardless of the
+     primitive used?
+  4. EXP semantics: `result = base ^ exp mod 2^256` via modular
+     exponentiation?
+  5. Pure arithmetic — no state, memory, access list, or static-
+     context interaction?
+  6. Osaka introduces no change to EXP gas or semantics?
 
-Source pointers:
+## Hypotheses
 
-- **geth:** `core/vm/instructions.go:72` (`opExp`: `pop+peek`, `exponent.Exp(&base, exponent)`), `core/vm/gas_table.go:360` (`gasExpEIP158`: `expByteLen = (BitLen+7)/8`, `gas = expByteLen*50 + 10`, `SafeAdd`), `core/vm/jump_table.go:344` (jump-table entry: `constantGas: params.ExpGas`, `dynamicGas: gasExpEIP158` — the Frontier/EIP158 variant is selected by fork at jump-table construction), `params/protocol_params.go:81` (`ExpGas = 10`, `ExpByteEIP158 = 50`).
-- **erigon:** `execution/vm/instructions.go:116` (`opExp`), `execution/vm/gas_table.go:424` (`gasExpEIP160`: identical to geth — difference is only the constant name `ExpByteEIP160`), `execution/vm/jump_table.go:275` (`instructionSet[EXP].dynamicGas = gasExpEIP160` via fork-selector override), `execution/protocol/params/protocol.go:86,121` (`ExpGas = 10`, `ExpByteEIP160 = 50`).
-- **besu:** `evm/src/main/java/org/hyperledger/besu/evm/operation/ExpOperation.java` full file (pops `number, power`, computes `numBytes = (power.bitLength()+7)/8`, calls `expOperationGasCost(numBytes)`, checks gas, computes `numBI.modPow(powBI, 2^256)`, pushes result left-trimmed to 32 bytes), `evm/src/main/java/org/hyperledger/besu/evm/gascalculator/FrontierGasCalculator.java:425` (`expOperationGasCost(numBytes) = expOperationByteGasCost() * numBytes + 10`), `evm/src/main/java/org/hyperledger/besu/evm/gascalculator/SpuriousDragonGasCalculator.java:27,87` (overrides `EXP_OPERATION_BYTE_GAS_COST = 50`, returned via `expOperationByteGasCost()`).
-- **nethermind:** `src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Math2Param.cs:274` (`InstructionExp`: charge `GasCostOf.Exp` first via `Consume`, then pop `a, exponent`, compute `leadingZeros = CountLeadingZeros() >> 3`, if `==32` push 1 (0^x=0 or anything^0=1 — both represented this way? actually no, x^0=1, 0^0=1, but what about 5^0? — see branches below), else compute `expSize = 32 - leadingZeros`, consume word cost `ExpByteCost * expSize`, then branch on base: `a.IsZero ⇒ push 0`, `a.IsOne ⇒ push 1`, else full `UInt256.Exp(a, exponent)`), `src/Nethermind/Nethermind.Core/GasCostOf.cs:36-38` (`Exp = 10`, `ExpByte = 10`, `ExpByteEip160 = 50`), `src/Nethermind/Nethermind.Core/Specs/SpecGasCosts.cs:92` (`ExpByteCost = UseExpDDosProtection ? ExpByteEip160 : ExpByte` — Prague uses `ExpByteEip160 = 50`).
-- **revm:** `crates/interpreter/src/instructions/arithmetic.rs:78` (`exp`: `popn_top!([op1], op2)` — `op2` = top = exponent, `op1` = base; `gas!(exp_cost(*op2))`; `*op2 = op1.pow(*op2)` stores base^exp in the old exponent slot), `crates/interpreter/src/instructions.rs` (`Instruction::new(arithmetic::exp, 10)` attaches base 10 at dispatch), `crates/context/interface/src/cfg/gas_params.rs:329` (`exp_cost(power)`: early-return 0 if `power.is_zero()`, else `exp_byte_gas * (log2floor(power)/8 + 1)` with `saturating_mul`), same file:200 (Frontier default `exp_byte_gas = 10`), same file:251 (Spurious-Dragon spec sets `exp_byte_gas = 50`).
-- **ethrex:** `crates/vm/levm/src/opcode_handlers/arithmetic.rs:222` (`OpExpHandler`: pops `[base, exp]`, calls `gas_cost::exp(exp)`, then `base.overflowing_pow(exp)`, push result), `crates/vm/levm/src/gas_cost.rs:25-26,250` (`EXP_STATIC = 10`, `EXP_DYNAMIC_BASE = 50`; `exp(exponent)` computes `byte_size = (exponent.bits() + 7) / 8`, returns `EXP_STATIC + EXP_DYNAMIC_BASE * byte_size`).
+- **H1.** All six clients use `EXP_STATIC = 10` and `EXP_DYNAMIC_BASE = 50`
+  (post-EIP-160 from Spurious Dragon onward).
+- **H2.** All six byte-count formulations are algebraically
+  equivalent for `e ≥ 0`:
+  - geth/erigon/besu/ethrex: `(BitLen(e) + 7) / 8`
+  - revm: `log2floor(e) / 8 + 1` for `e > 0`; 0 for `e = 0`
+  - nethermind: `32 − (CountLeadingZeros(e) >> 3)`; 0 short-circuit
+    when leadingZeros == 32.
+- **H3.** All six clients evaluate `result = base ^ exp mod 2^256`
+  using their respective `pow`/`Exp`/`modPow`/`overflowing_pow`
+  primitives. `0^0 = 1` per EVM convention.
+- **H4.** Osaka introduces no change to EXP.
+
+## Findings
+
+### geth
+
+Constants at `params/protocol_params.go:81–...`:
+
+```go
+// params/protocol_params.go (excerpted)
+ExpGas         uint64 = 10  // (Frontier base)
+ExpByteFrontier uint64 = 10
+ExpByteEIP158   uint64 = 50  // post-Spurious-Dragon byte cost
+```
+
+Handler `opExp` at `core/vm/instructions.go:72–...` (item #51 quote):
+
+```go
+// core/vm/instructions.go (excerpted)
+func opExp(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    base, exponent := scope.Stack.pop(), scope.Stack.peek()
+    exponent.Exp(&base, exponent)
+    return nil, nil
+}
+```
+
+Pop+peek reuses the exponent slot for the result. `uint256.Exp(&base,
+exp)` computes `base^exp mod 2^256`. H3 ✓.
+
+Gas calc `gasExpEIP158` at `core/vm/gas_table.go:367–378` (item #51
+quote) charges `10 + 50 × ((BitLen + 7) / 8)`. H1, H2 ✓.
+
+Jump-table at `core/vm/jump_table.go:344+` attaches `constantGas:
+params.ExpGas` and `dynamicGas: gasExpEIP158`. H6 ✓ — Osaka
+inherits from Prague unchanged.
+
+### besu
+
+`evm/src/main/java/org/hyperledger/besu/evm/operation/ExpOperation.java:52–62`
+(item #51 quote):
+
+```java
+// ExpOperation.java:52–62
+public static OperationResult staticOperation(
+    final MessageFrame frame, final GasCalculator gasCalculator) {
+  final Bytes number = frame.popStackItem();
+  final Bytes power = frame.popStackItem();
+
+  final int numBytes = (power.bitLength() + 7) / 8;
+
+  final long cost = gasCalculator.expOperationGasCost(numBytes);
+  if (frame.getRemainingGas() < cost) {
+    return new OperationResult(cost, ExceptionalHaltReason.INSUFFICIENT_GAS);
+  }
+  ...
+}
+```
+
+`Bytes.bitLength()` returns 0 for the all-zero `power` → `numBytes = 0`
+→ `expOperationGasCost(0) = 10`.
+
+`expOperationGasCost(numBytes) = byte × numBytes + base` from
+`FrontierGasCalculator.java:425+`; `SpuriousDragonGasCalculator.java:27, 87`
+overrides `EXP_OPERATION_BYTE_GAS_COST = 50`. H1, H2 ✓.
+
+Computation: `numBI.modPow(powBI, MOD_BASE)` where
+`MOD_BASE = 2^256`. H3 ✓ — `BigInteger.modPow` with explicit modulus
+guarantees the spec's modular reduction.
+
+H6 ✓ — `OsakaGasCalculator` extends `PragueGasCalculator` without
+overriding `expOperationGasCost`.
+
+### erigon
+
+Mirror of geth. `execution/vm/gas_table.go:424+` (`gasExpEIP160` —
+identical to geth, just renamed to EIP-160 instead of EIP-158).
+Constants at `execution/protocol/params/protocol.go:86, 121`:
+`ExpGas = 10`, `ExpByteEIP160 = 50`. Jump-table override at
+`execution/vm/jump_table.go:275+` selects `gasExpEIP160` post-EIP-160.
+
+Handler at `execution/vm/instructions.go:116+` (`opExp`) is
+bit-equivalent to geth (`scope.Stack.pop(), peek()` then
+`exponent.Exp(&base, exponent)`). H1, H2, H3, H6 ✓.
+
+### revm
+
+Constants at `crates/context/interface/src/cfg/gas.rs:196` (item #51
+finding): `EXP = 10`. Per-byte gas via `gas_params.exp_byte_gas` =
+`50` post-Spurious-Dragon. H1 ✓.
+
+Handler at `crates/interpreter/src/instructions/arithmetic.rs:87–95`
+(item #51 quote):
+
+```rust
+// crates/interpreter/src/instructions/arithmetic.rs:87–95
+pub fn exp<IT: ITy, H: Host + ?Sized>(context: Ictx<'_, H, IT>) -> Result {
+    popn_top!([op1], op2, context.interpreter);
+    gas!(
+        context.interpreter,
+        context.host.gas_params().exp_cost(*op2)
+    );
+    *op2 = op1.pow(*op2);
+    Ok(())
+}
+```
+
+`popn_top!([op1], op2)` pops `op1 = base` and leaves `op2 = exp` as
+the mutable top reference; `op1.pow(*op2)` computes `base ^ exp` and
+stores in `op2`'s slot.
+
+Two-stage gas: base 10 attached at instruction-table construction
+(`crates/interpreter/src/instructions.rs:165` `Instruction::new(arithmetic::exp,
+gas::EXP)`); dynamic via `exp_cost(power)` at
+`crates/context/interface/src/cfg/gas_params.rs:354–363` (item #51
+quote):
+
+```rust
+// crates/context/interface/src/cfg/gas_params.rs:354–363
+#[inline]
+pub fn exp_cost(&self, power: U256) -> u64 {
+    if power.is_zero() {
+        return 0;
+    }
+    // EIP-160: EXP cost increase
+    self.get(GasId::exp_byte_gas())
+        .saturating_mul(log2floor(power) / 8 + 1)
+}
+```
+
+For `power = 0`: total = 10 (base) + 0 (dynamic) = 10. For non-zero:
+`50 × (log2floor(power) / 8 + 1)` — equivalent to `(BitLen + 7) / 8`
+proof below. H1, H2, H3 ✓.
+
+`U256::pow` computes modular exponentiation in `mod 2^256` (ruint).
+H6 ✓.
+
+### ethrex
+
+Constants at `crates/vm/levm/src/gas_cost.rs:25, 250–264` (item #51
+quote):
+
+```rust
+// crates/vm/levm/src/gas_cost.rs:25
+pub const EXP_STATIC: u64 = 10;
+```
+
+```rust
+// crates/vm/levm/src/gas_cost.rs:250–264
+pub fn exp(exponent: U256) -> Result<u64, VMError> {
+    let exponent_byte_size = (exponent.bits().checked_add(7).ok_or(OutOfGas)?) / 8;
+
+    let exponent_byte_size: u64 = exponent_byte_size
+        .try_into()
+        .map_err(|_| ExceptionalHalt::VeryLargeNumber)?;
+
+    let exponent_byte_size_cost = EXP_DYNAMIC_BASE
+        .checked_mul(exponent_byte_size)
+        .ok_or(OutOfGas)?;
+
+    EXP_STATIC
+        .checked_add(exponent_byte_size_cost)
+        .ok_or(OutOfGas.into())
+}
+```
+
+`U256::bits()` returns 0 for zero → `(0 + 7) / 8 = 0` → `gas = 10 + 50
+× 0 = 10`. `EXP_DYNAMIC_BASE = 50`. H1, H2 ✓.
+
+Handler at `crates/vm/levm/src/opcode_handlers/arithmetic.rs:222+`
+(`OpExpHandler`): pops `[base, exp]`, calls `gas_cost::exp(exp)`,
+then `base.overflowing_pow(exp)`, push result. H3 ✓.
+
+H6 ✓.
+
+### nethermind
+
+`src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Math2Param.cs:263–303`
+(item #51 quote):
+
+```csharp
+// EvmInstructions.Math2Param.cs (excerpted)
+public static EvmExceptionType InstructionExp<TGasPolicy, TTracingInst>(VirtualMachine<TGasPolicy> vm, ref EvmStack stack, ref TGasPolicy gas, ref int programCounter)
+    where TGasPolicy : struct, IGasPolicy<TGasPolicy>
+    where TTracingInst : struct, IFlag
+{
+    // Charge the fixed gas cost for exponentiation.
+    TGasPolicy.Consume(ref gas, GasCostOf.Exp);
+
+    // Pop the base value and exponent from the stack.
+    if (!stack.PopUInt256(out UInt256 a, out UInt256 exponent))
+    {
+        goto StackUnderflow;
+    }
+
+    // Determine the effective byte-length of the exponent.
+    int leadingZeros = exponent.CountLeadingZeros() >> 3;
+    if (leadingZeros == 32)
+    {
+        // Exponent is zero, so the result is 1.
+        return stack.PushOne<TTracingInst>();
+    }
+
+    int expSize = 32 - leadingZeros;
+    // Deduct gas proportional to the number of 32-byte words needed to represent the exponent.
+    TGasPolicy.Consume(ref gas, vm.Spec.GasCosts.ExpByteCost * expSize);
+
+    if (a.IsZero)
+    {
+        return stack.PushZero<TTracingInst>();
+    }
+    if (a.IsOne)
+    {
+        return stack.PushOne<TTracingInst>();
+    }
+
+    // Perform exponentiation and push the 256-bit result onto the stack.
+    UInt256.Exp(in a, in exponent, out UInt256 expResult);
+    return stack.PushUInt256<TTracingInst>(in expResult);
+    ...
+}
+```
+
+Constants at `Nethermind.Core/GasCostOf.cs:36–38`: `Exp = 10`,
+`ExpByte = 10`, `ExpByteEip160 = 50`.
+`Nethermind.Core/Specs/SpecGasCosts.cs:92`:
+`ExpByteCost = UseExpDDosProtection ? ExpByteEip160 : ExpByte` —
+Prague uses `ExpByteEip160 = 50`.
+
+Distinct branches for `a.IsZero` / `a.IsOne` short-circuit before
+calling the full `UInt256.Exp`; result is identical to the canonical
+modular exponentiation. H1, H2, H3 ✓.
+
+The base 10 is charged at the top of the handler **before** the
+stack-underflow check at `:271–274`. Other clients check underflow
+first via `popn_top` length precheck or dispatch-time stack check.
+Under "OOG/underflow consumes all remaining gas" semantics this is
+observationally equivalent: the frame halts with 0 gas in either
+case. H6 ✓.
 
 ## Byte-count formula equivalence proof
 
-For non-zero exponent `e` with bit length `b = BitLen(e)`:
-- **geth/erigon/besu/ethrex:** `⌈b/8⌉ = (b + 7) / 8` (integer division).
-- **revm:** `⌊log2(e)⌋ / 8 + 1 = (b - 1) / 8 + 1` (integer division; because `log2floor(e) = b - 1` for `e > 0`).
-- **nethermind:** `expSize = 32 − ⌊lz/8⌋` where `lz = 256 − b`. So `expSize = 32 − ⌊(256 − b) / 8⌋`.
+For exponent `e` with `b = BitLen(e)`:
 
-Goal: show all three equal.
+  * **geth/erigon/besu/ethrex**: `byteLen = (b + 7) / 8` (integer
+    division).
+  * **revm**: `byteLen = log2floor(e) / 8 + 1 = (b − 1) / 8 + 1`
+    (integer division; `log2floor(e) = b − 1` for `e > 0`).
+  * **nethermind**: `byteLen = 32 − ⌊lz / 8⌋` where `lz = 256 − b`.
 
-For `b` in `[1, 256]`: let `q = (b - 1) / 8` (integer), so `b - 1 = 8q + r` with `r ∈ [0, 7]`, i.e., `b = 8q + r + 1`.
+Goal: show all three are equal for `b ∈ [1, 256]`. Let `q = (b − 1) / 8`
+(integer), so `b − 1 = 8q + r` with `r ∈ [0, 7]`, i.e. `b = 8q + r + 1`.
 
-- revm: `(b-1)/8 + 1 = q + 1`.
-- geth: `(b+7)/8 = (8q + r + 8) / 8 = q + 1 + r/8 = q + 1` (since `r < 8`).
-- nethermind: `32 − ⌊(256 − b)/8⌋ = 32 − ⌊(256 − 8q − r − 1)/8⌋ = 32 − ⌊(255 − 8q − r)/8⌋`. Let `255 − 8q − r = 8(31 − q) + (7 − r)` (since `31·8 + 7 = 255`). So `⌊(255 − 8q − r)/8⌋ = 31 − q` (when `7 − r ∈ [0, 7]`, which holds). Thus `expSize = 32 − (31 − q) = q + 1`. ✓
+  * **revm**: `(b − 1) / 8 + 1 = q + 1`.
+  * **geth**: `(b + 7) / 8 = (8q + r + 8) / 8 = q + 1 + r / 8 = q + 1`
+    (since `r < 8`).
+  * **nethermind**: `32 − ⌊(256 − b) / 8⌋ = 32 − ⌊(256 − 8q − r − 1) / 8⌋
+    = 32 − ⌊(255 − 8q − r) / 8⌋`. Let `255 − 8q − r = 8(31 − q) + (7 − r)`
+    (since `31 × 8 + 7 = 255`). So `⌊(255 − 8q − r) / 8⌋ = 31 − q` (for
+    `7 − r ∈ [0, 7]`, which holds). Thus `byteLen = 32 − (31 − q) = q + 1`. ✓
 
-For `b = 0` (exponent is zero): geth/besu/ethrex produce `7/8 = 0` → 0 word cost. revm short-circuits `power.is_zero()` → 0. Nethermind's `lz = 256`, `⌊256/8⌋ = 32`, triggers the early-return branch pushing 1 without any word-cost charge (gas = 10 only). All six produce identical gas: 10.
+For `b = 0` (zero exponent): geth/erigon/besu/ethrex compute `7 / 8 = 0`
+→ 0 word cost; revm short-circuits via `power.is_zero() → return 0`;
+nethermind early-returns at the `leadingZeros == 32` branch pushing 1
+without word-cost charge (gas = 10 only). All six produce identical
+total gas: 10. H2 ✓.
 
-All three formulations are equivalent. ✓
+## Cross-reference table
 
-## Ordering differences (observationally equivalent)
+| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1 base 10 / per-byte 50 | ✓ `params.ExpGas / ExpByteEIP158` | ✓ `EXP_OPERATION_BASE_GAS_COST / BYTE_GAS_COST` | ✓ `params.ExpGas / ExpByteEIP160` | ✓ `gas::EXP / exp_byte_gas` | ✓ `EXP_STATIC / EXP_DYNAMIC_BASE` | ✓ `GasCostOf.Exp / ExpByteEip160` |
+| H2 byte-count formula equivalence | ✓ `(BitLen + 7) / 8` | ✓ `(bitLength + 7) / 8` | ✓ `BitLenToByteLen` | ✓ `log2floor / 8 + 1` (early `is_zero`) | ✓ `(bits + 7) / 8` | ✓ `32 − (CountLeadingZeros / 8)` (early lz==32) |
+| H3 `result = base^exp mod 2^256` | ✓ `uint256.Exp` | ✓ `BigInteger.modPow(_, 2^256)` | ✓ `uint256.Exp` | ✓ `U256::pow` | ✓ `overflowing_pow` | ✓ `UInt256.Exp` (with `IsZero`/`IsOne` shortcuts) |
+| H4 zero-exponent gas = 10 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (early-return at `leadingZeros == 32`) |
+| H5 no state/memory/access-list interaction | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| H6 Osaka unchanged | ✓ | ✓ `OsakaGasCalculator` extends `PragueGasCalculator` w/o override | ✓ | ✓ | ✓ | ✓ |
 
-| Step | geth / erigon | besu | nethermind | revm | ethrex |
-| --- | --- | --- | --- | --- | --- |
-| (a) Dispatch base 10 | attached constantGas | NOT dispatch — included in `expOperationGasCost` | `Consume(Exp)` at handler top | attached at Instruction::new | NOT dispatch — included in `gas_cost::exp` |
-| (b) Pop stack | pop+peek | pop+pop | pop+pop | popn_top ([base], exp) | pop array [base, exp] |
-| (c) Compute byteLen | in gas func | after pop | after pop via CLZ | via `log2floor` | via `bits()` |
-| (d) Word cost charged | in gas func (SafeAdd with base) | in expOperationGasCost | after byteLen via `Consume(ExpByteCost*expSize)` | via `exp_cost` saturating_mul | in `gas_cost::exp` checked_add |
-| (e) Gas check | dynamicGas return | `remainingGas < cost` | Consume auto-OOG | gas! macro | increase_consumed_gas |
-| (f) pow | after gas | after gas | branch on 0/1/other after gas | `op1.pow(*op2)` after gas | `overflowing_pow` after gas |
+## Empirical tests
 
-The only ordering wrinkle worth flagging: **nethermind charges base 10 BEFORE the stack-underflow check** (charges `Exp = 10` at the top, then pops; if pop fails with underflow, the 10 has already been consumed). geth/erigon/besu/revm/ethrex check underflow first via dispatch-time stack check or popn_top's length precheck. Under standard OOG-consumes-all-gas semantics this is identical at the frame level. If the frame has exactly 9 gas, all six halt regardless; if the frame has exactly 10 gas and the stack has 1 item, nethermind consumes 10 then halts with 0, others halt with 10 remaining of the frame's gas — but because the halt consumes all remaining gas in both cases, still equivalent at the transaction level.
+18 fuzzing vectors (E1–E18) catalogued in the original audit remain
+in the differential seed set:
 
-Wait — actually "underflow consumes all remaining gas" is the standard EVM semantics, so it doesn't matter whether nethermind charges 10 before the underflow or not. Gas remaining on a failed halt is 0 in every client. Same exit state.
+  * **E1** — `0^0 = 1` (EVM convention). All six clients agree:
+    nethermind via the `leadingZeros == 32 → PushOne` branch; others
+    via library convention (`uint256.Exp(0, 0) = 1`,
+    `BigInteger.ZERO.modPow(BigInteger.ZERO, 2^256) = 1`,
+    `U256::ZERO.pow(U256::ZERO) = 1`).
+  * **E5** — `2^256 = 0` (modular wrap). All six use `mod 2^256`
+    semantics.
+  * **E6** — `(2^256 − 1)^(2^256 − 1)`: max-max case, byteLen = 32,
+    gas = `10 + 50 × 32 = 1610`.
+  * **E9** — exponent `0x00ff00…00` (top byte zero, byte 30
+    non-zero): bitLen = 248, byteLen = 31, gas = `10 + 50 × 31 = 1560`.
+    Exercises the `32 − lz/8` boundary in nethermind.
+  * **E11** — stack underflow with exactly 10 gas. Nethermind charges
+    the base 10 first, then halts on pop; others halt on pop with
+    10 unspent. Under halt-consumes-all-gas semantics, both exit at
+    0 remaining — equivalent.
+  * **E16** — `(2^128)^2 = 2^256 = 0` modulo `2^256`. byteLen of
+    exponent = 1, gas = 60.
+  * **E17** — `2^256 = 0` via exponent 0x0100. byteLen = 2, gas = 110.
 
-## Edge cases to fuzz
+EELS state-test coverage at `frontier_to_homestead/`,
+`spurious_dragon/eip160_*`, and the standard `vmTests/expPower*`
+suite. All six clients pass on every CI run (item #25).
 
-- **E1.** `0^0` = 1 (EVM convention). All six must agree. `a.IsZero` path in nethermind pushes 0 — but wait, `a = 0` and `exp = 0`: the code enters the `leadingZeros == 32` branch FIRST (exponent is zero), pushes 1, skips the base check. ✓ Geth's `uint256.Exp(0, 0) = 1` by library convention. Besu's `BigInteger.ZERO.modPow(BigInteger.ZERO, 2^256) = 1`. Revm's `U256::ZERO.pow(U256::ZERO) = 1`. Ethrex's `U256::ZERO.overflowing_pow(U256::ZERO) = (1, false)`.
-- **E2.** `0^1` = 0. Nethermind: exp=1, leadingZeros=255, lz>>3=31, expSize=1, charges 50 word cost; then a.IsZero path pushes 0. ✓
-- **E3.** `1^(any)` = 1. Nethermind has an explicit `a.IsOne` branch that short-circuits without computing the full `UInt256.Exp`. Others compute it directly. Same result.
-- **E4.** `2^255` = `0x80000000…00`. Expected; tests that modular reduction works correctly.
-- **E5.** `2^256` = 0. This is a key overflow case — result should be 0 (wraps to zero). All six must use `mod 2^256` semantics.
-- **E6.** `(2^256 − 1)^(2^256 − 1)` — max-max case, exercises the largest possible exponent byte length = 32, so gas = `10 + 50·32 = 1610`.
-- **E7.** Exponent with only a single set bit at position 255 (value = 2^255). bitlen = 256, byteLen = 32. Gas 1610.
-- **E8.** Exponent with only a single set bit at position 0 (value = 1). bitlen = 1, byteLen = 1. Gas = 10 + 50 = 60.
-- **E9.** Exponent with top byte all-zero but byte 30 non-zero (e.g., `0x00ff00…00`). bitlen = 248, byteLen = 31. Gas = 10 + 50·31 = 1560. Exercises the `32 − lz/8` branch around byte boundary.
-- **E10.** Stack underflow with 0 gas — halt, 0 remaining.
-- **E11.** Stack underflow with exactly 10 gas — nethermind consumes 10 first then halts; others halt leaving 10. Because halt-consumes-all-gas applies everywhere, same exit.
-- **E12.** EXP inside STATICCALL — allowed (no state mutation).
-- **E13.** EXP inside CREATE init-code — normal.
-- **E14.** EXP with exact gas `10 + 50·byteLen` — passes.
-- **E15.** EXP with gas `10 + 50·byteLen − 1` — OOG.
-- **E16.** `a^b` where `a = 2^128`, `b = 2` → `a^b = 2^256 = 0` modulo `2^256`. Byte length of exp = 1, gas = 60.
-- **E17.** `a^b` where `a = 2`, `b = 256` → `2^256 = 0`. Byte length of exp = 2 (b = 0x0100), gas = 10 + 100 = 110.
-- **E18.** `a = 3, b = 0xff` → `3^255 mod 2^256`. Byte length = 1, gas = 60. Test modular reduction on small base.
-
-Priority fuzzing vectors: **E5** (2^256 wrap), **E9** (byte-boundary byteLen), **E11** (underflow + base-gas-before-pop divergence surface in nethermind).
-
-## Historical notes
-
-- EIP-160 (Spurious Dragon, 2016) raised `ExpByte` from 10 to 50.
-- No subsequent change; at Prague the formula is `10 + 50·byteLen(exp)`.
-- Byzantium/Constantinople/Berlin/Shanghai/Cancun all left EXP untouched.
+The empirical fixture from item #51
+(`exp_gas_zero_exponent.json`) verified the zero-exponent gas = 10
+case on geth (post-state root `0x06d79f85…b7eb3`).
 
 ## Conclusion
 
-EXP is a narrow, uniform surface. All six clients agree on the `10 + 50·byteLen(exp)` formula and on the `byteLen(0) = 0` edge case. Five syntactically different byte-count formulas (`(BitLen+7)/8`, `BitLenToByteLen`, `bitLength+7)/8`, `log2floor/8+1`, `32-CLZ/8`, `bits+7)/8`) are all mathematically equivalent — proof above. No new divergence identified.
+No consensus divergence on EXP at Prague/Osaka. All six clients land
+on the same `10 + 50 × byteLen(exp)` gas formula and the same
+`base^exp mod 2^256` result. Six syntactically different byte-count
+primitives (`(BitLen + 7) / 8` in geth/erigon/besu/ethrex,
+`log2floor / 8 + 1` in revm, `32 − (CountLeadingZeros / 8)` in
+nethermind) are algebraically identical under the proof above; all
+agree on `byteLen(0) = 0` (revm via early `is_zero`, nethermind via
+`leadingZeros == 32` short-circuit, others via natural `0 / 8 = 0`).
 
-Nethermind's base-charge-before-pop is the only ordering wrinkle; under the halt-consumes-all-gas invariant it is observationally identical to the other clients. Fuzzing priority is low-medium beyond existing state-test coverage; E5 and E9 are worth targeted exercise because they probe the modular-wrap and byte-boundary paths.
+Two structural notes:
+
+  * **Nethermind charges base 10 before stack underflow check**
+    (`EvmInstructions.Math2Param.cs:268`). Under halt-consumes-all-
+    gas semantics this exits the frame at 0 remaining either way —
+    equivalent to other clients' underflow-first ordering.
+  * **Nethermind has explicit `a.IsZero`/`a.IsOne` short-circuits**
+    (`:288–294`) that bypass the full `UInt256.Exp` call. Result
+    identical to the canonical modular exponentiation.
+
+Re-confirms item #51 finding for the zero-exponent case and extends
+to non-zero. Osaka inherits Prague EXP unchanged. Status remains
+`source-code-reviewed` pending the E1–E18 fuzzing harness; no current
+divergence and no further audit action.
