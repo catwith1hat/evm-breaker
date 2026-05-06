@@ -4,6 +4,7 @@ impact: synthetic-state
 last_update: 2026-05-06
 builds_on: [86, 90, 105, 106]
 eips: [EIP-7002, EIP-7251, EIP-7685]
+splits: [geth]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
