@@ -1,77 +1,246 @@
-# Item #65 — SSTORE / SLOAD gas schedule at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [55, 56, 58, 63, 64]
+eips: [EIP-1706, EIP-2200, EIP-2929, EIP-2930, EIP-3529, EIP-7702, EIP-8037]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+# 65: SSTORE / SLOAD gas schedule at Prague/Osaka
 
-Six-client audit of the EIP-2200 net-gas-metered SSTORE gas schedule at Prague, composed with EIP-2929 cold/warm access, EIP-3529 refund cap (`1/5`) and reduced clearing-refund (4800), and EIP-1706 reentrancy sentry (`gas_remaining ≤ 2300 → OOG`). Also covers SLOAD access pricing for completeness.
+## Summary
 
-## Surfaces audited
+Six-client audit of the EIP-2200 net-gas-metered SSTORE schedule
+composed with EIP-2929 cold/warm access (cold = 2100, warm = 100),
+EIP-3529 refund cap (1/5) and reduced clearing-refund (4800), and
+EIP-1706 reentrancy sentry (`gas_remaining ≤ 2300 → OOG`). Eight
+surfaces audited; all six clients converge on identical observable
+gas + refund + storage state for every (original, current, new) ×
+{cold, warm} cross-product. Differences in micro-ordering inside the
+SSTORE handler (geth/erigon warm-then-check; besu warm-then-cost-
+then-sentry; revm/ethrex/nethermind sentry-first) all terminate in
+the same observable state because the journal rollback on OOG
+discards both the access-list write and the refund increment. ethrex
+carries an EIP-8037 (Amsterdam) state-gas-reservoir branch that is
+correctly fork-gated to Amsterdam and dormant under Fusaka EL
+(Osaka). Status `source-code-reviewed`. Osaka introduces no SSTORE
+schedule change.
 
-1. **EIP-1706 / EIP-2200 sentry gas.** Before any other work, if `gas_remaining ≤ CALL_STIPEND = 2300` → halt the frame with OOG (reentrancy sentry, not consumed).
-2. **Static-context rejection.** SSTORE inside a static frame halts with `ErrWriteProtection` / `OpcodeNotAllowedInStaticContext` / `ILLEGAL_STATE_CHANGE` / `StaticCallViolation` — consuming all remaining gas in the halting frame.
-3. **EIP-2929 cold/warm SSTORE access.** If `(address, slot)` not in `accessed_storage_keys`, charge `COLD_SLOAD_COST = 2100` in addition to the dynamic case cost, and add the slot to the access list. Otherwise no additional charge (warm).
-4. **EIP-2200 net-metered dynamic cost** (on top of cold adder):
-   - `new == current` (noop): `WARM_STORAGE_READ_COST = 100` (SLOAD_GAS).
-   - `original == current ∧ original == 0 ∧ new ≠ 0` (create): `SSTORE_SET_GAS = 20000`.
-   - `original == current ∧ original ≠ 0` (clean reset): `SSTORE_RESET_GAS − COLD_SLOAD_COST = 5000 − 2100 = 2900`.
-   - `original ≠ current` (dirty update): `WARM_STORAGE_READ_COST = 100`.
-5. **EIP-3529 refund accounting** at London+ (Prague inherits):
-   - `original == current ∧ new == 0 ∧ original ≠ 0` (clean clear): `+SSTORE_CLEARS_SCHEDULE = SSTORE_RESET − COLD_SLOAD + ACCESS_LIST_STORAGE_KEY = 2900 + 1900 = 4800`.
-   - `original ≠ current ∧ original ≠ 0 ∧ current == 0` (recreate slot): `−4800`.
-   - `original ≠ current ∧ original ≠ 0 ∧ new == 0` (delete dirty slot): `+4800`.
-   - `original ≠ current ∧ new == original ∧ original == 0` (revert to zero): `+SSTORE_SET − SLOAD = 20000 − 100 = 19900`.
-   - `original ≠ current ∧ new == original ∧ original ≠ 0` (revert to non-zero): `+SSTORE_RESET − COLD_SLOAD − SLOAD = 2900 − 100 = 2800`.
-6. **EIP-3529 refund cap.** `refund = min(substate.refund, gas_used / 5)` applied in `state_transition` / `finalizeTx` / `calculateGasRefund` / `default_hook::compute_gas_refunded` / `refund_gas`.
-7. **SLOAD access.** Cold = 2100, warm = 100 (EIP-2929).
-8. **Journal rollback on exceptional halt.** If the frame OOGs after the access-list slot has been added, the snapshot-based journal reverts the access-list entry (same pattern as item #63 CALL ordering).
+## Question
 
-## Per-client constants
+For SSTORE / SLOAD at the Fusaka EL fork target, do all six clients
+agree on:
 
-| Constant | geth | revm | erigon | nethermind | besu | ethrex |
-| --- | --- | --- | --- | --- | --- | --- |
-| `SSTORE_SET_GAS` | 20000 | 20000 | 20000 | 20000 | 20000 | 20000 |
-| `SSTORE_RESET_GAS` (pre-Berlin base) | 5000 | 5000 | 5000 | 5000 | 5000 | 5000 |
-| `COLD_SLOAD_COST` | 2100 | 2100 | 2100 | 2100 | 2100 | 2100 |
-| `WARM_STORAGE_READ_COST` | 100 | 100 | 100 | 100 | 100 | 100 |
-| `CALL_STIPEND` (sentry) | 2300 | 2300 | 2300 | 2300 | 2300 | 2300 |
-| `SSTORE_CLEARS_SCHEDULE_REFUND` (EIP-3529) | 4800 | 4800 | 4800 | 4800 | 4800 | 4800 |
-| `REFUND_QUOTIENT` (EIP-3529) | 5 | 5 | 5 | 5 | 5 | 5 |
-| `SSTORE_SET_LESS_SLOAD` (revert-to-zero) | 19900 | 19900 | 19900 | 19900 | 19900 | 19900 |
-| `SSTORE_RESET_LESS_SLOAD` (revert-to-nonzero) | 2800 | 2800 | 2800 | 2800 | 2800 | 2800 |
+  1. EIP-1706 sentry: `gas_remaining ≤ 2300 → OOG` before any other
+     work?
+  2. SSTORE in static context → exceptional halt with full frame gas
+     burned?
+  3. EIP-2929 cold (2100) / warm (100) access for both SSTORE and
+     SLOAD?
+  4. The five-case EIP-2200 net-metered dynamic cost (noop, create,
+     clean-reset, dirty update)?
+  5. The five-case EIP-3529 refund table (clean clear +4800;
+     recreate −4800; delete dirty +4800; revert-to-zero +19900;
+     revert-to-nonzero +2800)?
+  6. Refund cap `min(refund, gas_used / 5)` applied post-execution?
+  7. Journal rollback on OOG: access-list entries and refund
+     increments discarded?
+  8. Osaka introduces no SSTORE schedule change?
 
-All canonical constants agree across all six clients.
+## Hypotheses
 
-**Source pointers.**
-- geth: `params/protocol_params.go:61-79,168-169`; `core/vm/operations_acl.go:29-92` (`makeGasSStoreFunc`); `core/vm/instructions.go:526-534` (`opSstore`); `core/state_transition.go:622-625` (refund cap).
-- erigon: `execution/protocol/params/protocol.go:52-79,175-176`; `execution/vm/operations_acl.go:36-...` (`makeGasSStoreFunc`); `execution/vm/instructions.go:801` (`opSstore`); `execution/protocol/txn_executor.go:604-629` (refund cap).
-- revm: `crates/context/interface/src/cfg/gas.rs:63-108` (constants); `crates/interpreter/src/instructions/host.rs:225-288` (`sstore`); `crates/context/interface/src/cfg/gas_params.rs:216-298,422-510` (net-metered case + refund table via `sstore_dynamic_gas` / `sstore_refund`); `crates/interpreter/src/gas.rs:118-119` (refund cap).
-- besu: `evm/.../gascalculator/BerlinGasCalculator.java:36-237`; `LondonGasCalculator.java:22-99` (EIP-3529 redefinition); `PragueGasCalculator.java:38-132`; `SStoreOperation.java:30-130` (sentry at `EIP_1706_MINIMUM = 2300`; warm-up-then-cost ordering).
-- nethermind: `Nethermind.Core/GasCostOf.cs:21-59`; `RefundOf.cs:8-15`; `SpecGasCosts.cs:16-143`; `RefundHelper.cs:12-19`; `Instructions/EvmInstructions.Storage.cs:442-586` (`InstructionSStoreMetered`).
-- ethrex: `crates/vm/levm/src/gas_cost.rs:103-112,167-171,419-454`; `crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs:254-370` (`OpSStoreHandler`); `crates/vm/levm/src/hooks/default_hook.rs:17,190,288` (refund cap).
+- **H1.** All six clients implement the EIP-1706 sentry check
+  uniformly (gas ≤ 2300 → OOG, sentry gas not consumed).
+- **H2.** SSTORE in a static frame halts with write-protection
+  consuming all remaining frame gas.
+- **H3.** Cold = 2100 / warm = 100 EIP-2929 access prices apply to
+  both SSTORE and SLOAD; constants identical across all six clients.
+- **H4.** EIP-2200 dynamic cost cases identical:
+  noop = `WARM_STORAGE_READ_COST`; create = `SSTORE_SET_GAS = 20000`;
+  clean reset = `SSTORE_RESET_GAS − COLD_SLOAD_COST = 2900`; dirty =
+  `WARM_STORAGE_READ_COST`.
+- **H5.** EIP-3529 refund table identical across all six clients
+  (constants `SSTORE_CLEARS_SCHEDULE_REFUND = 4800`,
+  `SSTORE_SET_LESS_SLOAD = 19900`, `SSTORE_RESET_LESS_SLOAD = 2800`).
+- **H6.** Refund cap formula `min(refund, gas_used / 5)` applied
+  post-execution (not in the SSTORE handler) — uniform per item #55.
+- **H7.** Access-list entries and refund increments added inside an
+  OOG-halting frame are rolled back via journal/snapshot — uniform
+  per items #55, #56, #58.
+- **H8.** Osaka inherits the Prague SSTORE schedule unchanged.
 
-## Ordering of warm-up, cost check, refund, and storage write
+## Findings
 
-All six clients converge on the same observable gas schedule even though the micro-ordering inside the SSTORE handler differs. Summary (normalized to EIP-2200 + EIP-2929 + EIP-3529 = Prague):
+### geth
 
-| Step | geth / erigon | revm | besu | nethermind | ethrex |
-| --- | --- | --- | --- | --- | --- |
-| (a) sentry check `gas ≤ 2300` | first | first | 3rd (after warm-up + cost-compute) | first (`GetRemainingGas ≤ CallStipend`) | first |
-| (b) static-context reject | first (in `opSstore`) | first (`require_non_staticcall`) | 2nd (before cost) | first (`IsStatic`) | first |
-| (c) pop stack | in handler | in handler | in handler | in handler | in handler |
-| (d) warm/cold branch: add to access list | 2nd | 2nd (`sstore_skip_cold_load`) | 2nd (`frame.warmUpStorage`) | via `ConsumeStorageAccessGas` | via `access_storage_slot_for_sstore` |
-| (e) compute dynamic case cost | 3rd | 3rd | 2nd (pre-sentry-fail) | 3rd | 3rd |
-| (f) check `gas ≥ cost` / deduct | 4th (caller-side `UseGas`) | 4th (`gas!` macro) | 4th (`remainingGas < cost`) | 4th (`UpdateGas`) | 4th (`increase_consumed_gas`) |
-| (g) refund update | in-handler (`AddRefund`) | in-handler (`record_refund`) | in-handler (`incrementGasRefund`) | in-handler (`Refund +=`) | in-handler (`substate.refunded_gas`) |
-| (h) write storage | in-handler (`SetState`) | host trait (already done in (d) via `sstore_skip_cold_load`) | in-handler (`setStorageValue`) | in-handler (`WorldState.Set`) | in-handler (`update_account_storage`) |
+Constants at `params/protocol_params.go:49–76`:
 
-The only non-trivial ordering nuance is besu: it performs `warmUpStorage` **before** the sentry check, whereas the other five check the sentry first. But besu then defers the cold-access charge to `calculateStorageCost + coldCost` and gates both on `remainingGas < cost` before decrementing gas. On OOG, the handling frame halts and its journal snapshot (taken at frame entry) is rolled back — the access-list entry added by `warmUpStorage` is discarded. **Observationally equivalent.**
+```go
+// params/protocol_params.go (excerpted)
+SstoreSetGas    uint64 = 20000 // Once per SSTORE operation.
+SstoreResetGas  uint64 = 5000  // Once per SSTORE operation if the zeroness changes from zero.
+...
+SstoreSetGasEIP2200               uint64 = 20000
+SstoreResetGasEIP2200             uint64 = 5000
+...
+ColdSloadCostEIP2929         = uint64(2100)
+WarmStorageReadCostEIP2929   = uint64(100)
+...
+SstoreClearsScheduleRefundEIP3529 uint64 = SstoreResetGasEIP2200 - ColdSloadCostEIP2929 + TxAccessListStorageKeyGas
+// = 5000 - 2100 + 1900 = 4800
+```
 
-Same argument applies to geth/erigon: `makeGasSStoreFunc` adds the slot to the access list before checking whether the caller can afford the cost, and adds the refund in-handler before gas is deducted. The comment at `operations_acl.go:45` spells this out: "*If the caller cannot afford the cost, this change will be rolled back.*" The journal rollback on OOG discards both the access-list write and the refund increment.
+`RefundQuotientEIP3529 = 5` (`:176`). H3, H5, H6 ✓.
 
-## Notable observation — ethrex state-gas reservoir (EIP-8037)
+`opSstore` at `core/vm/instructions.go:514–522` — minimal handler:
 
-ethrex carries an EIP-8037 (Amsterdam) code path in `crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs:287-307`:
+```go
+// core/vm/instructions.go:514–522
+func opSstore(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    if evm.readOnly {
+        return nil, ErrWriteProtection
+    }
+    loc := scope.Stack.pop()
+    val := scope.Stack.pop()
+    evm.StateDB.SetState(scope.Contract.Address(), loc.Bytes32(), val.Bytes32())
+    return nil, nil
+}
+```
+
+Static-context reject before storage write. H2 ✓.
+
+Dynamic cost calc in `core/vm/operations_acl.go:29–94` (`makeGasSStoreFunc`):
+
+```go
+// core/vm/operations_acl.go:29–94 (excerpted)
+func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
+    return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+        if evm.readOnly {
+            return GasCosts{}, ErrWriteProtection
+        }
+        // If we fail the minimum gas availability invariant, fail (0)
+        if contract.Gas.RegularGas <= params.SstoreSentryGasEIP2200 {
+            return GasCosts{}, errors.New("not enough gas for reentrancy sentry")
+        }
+        // Gas sentry honoured, do the actual gas calculation based on the stored value
+        var (
+            y, x              = stack.back(1), stack.peek()
+            slot              = common.Hash(x.Bytes32())
+            current, original = evm.StateDB.GetStateAndCommittedState(contract.Address(), slot)
+            cost              = uint64(0)
+        )
+        // Check slot presence in the access list
+        if _, slotPresent := evm.StateDB.SlotInAccessList(contract.Address(), slot); !slotPresent {
+            cost = params.ColdSloadCostEIP2929
+            // If the caller cannot afford the cost, this change will be rolled back
+            evm.StateDB.AddSlotToAccessList(contract.Address(), slot)
+        }
+        value := common.Hash(y.Bytes32())
+
+        if current == value { // noop (1)
+            return GasCosts{RegularGas: cost + params.WarmStorageReadCostEIP2929}, nil
+        }
+        if original == current {
+            if original == (common.Hash{}) { // create slot (2.1.1)
+                return GasCosts{RegularGas: cost + params.SstoreSetGasEIP2200}, nil
+            }
+            if value == (common.Hash{}) { // delete slot (2.1.2b)
+                evm.StateDB.AddRefund(clearingRefund)
+            }
+            return GasCosts{RegularGas: cost + (params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929)}, nil
+        }
+        if original != (common.Hash{}) {
+            if current == (common.Hash{}) { // recreate slot (2.2.1.1)
+                evm.StateDB.SubRefund(clearingRefund)
+            } else if value == (common.Hash{}) { // delete slot (2.2.1.2)
+                evm.StateDB.AddRefund(clearingRefund)
+            }
+        }
+        if original == value {
+            if original == (common.Hash{}) { // reset to original inexistent slot (2.2.2.1)
+                evm.StateDB.AddRefund(params.SstoreSetGasEIP2200 - params.WarmStorageReadCostEIP2929)
+            } else { // reset to original existing slot (2.2.2.2)
+                evm.StateDB.AddRefund((params.SstoreResetGasEIP2200 - params.ColdSloadCostEIP2929) - params.WarmStorageReadCostEIP2929)
+            }
+        }
+        return GasCosts{RegularGas: cost + params.WarmStorageReadCostEIP2929}, nil // dirty update (2.2)
+    }
+}
+```
+
+The five EIP-2200 cases plus the five EIP-3529 refund deltas in one
+function. The comment at `:48` makes the journal-rollback discipline
+explicit: "If the caller cannot afford the cost, this change will be
+rolled back". H1, H4, H5, H7 ✓.
+
+SLOAD at `:101–112` (`gasSLoadEIP2929`): cold = 2100, warm = 100,
+mirror pattern. H3 ✓ for SLOAD.
+
+Refund cap at `core/state_transition.go:622–626` — applied
+post-execution (item #55). H6 ✓. H8 ✓ — no Osaka change.
+
+### besu
+
+Constants in `evm/src/main/java/org/hyperledger/besu/evm/gascalculator/BerlinGasCalculator.java:36–237`,
+`LondonGasCalculator.java:22–99` (EIP-3529 redefinition),
+`PragueGasCalculator.java:38–132`. All match geth bit-for-bit. H3, H5
+✓.
+
+`SStoreOperation.java:30–130` — sentry at
+`EIP_1706_MINIMUM = 2300`; warm-up-then-cost-then-sentry ordering.
+The `frame.warmUpStorage(slot)` is called *before* the sentry check;
+on OOG (sentry fail or insufficient cost), the frame's journal
+revert via `MessageFrame.rollback()` (item #56) discards the
+warm-up. H1, H2, H4, H7 ✓.
+
+Refund cap at `LondonGasCalculator.java:30` (`NEW_MAX_REFUND_QUOTIENT = 5`)
++ `PragueGasCalculator.java:68–97` `calculateGasRefund` (item #55).
+H6 ✓. H8 ✓.
+
+### erigon
+
+Bit-for-bit equivalent to geth. Source pointers:
+`execution/protocol/params/protocol.go:52–79, 175–176` (constants);
+`execution/vm/operations_acl.go:36–...` (`makeGasSStoreFunc`);
+`execution/vm/instructions.go:801` (`opSstore`); refund cap at
+`execution/protocol/txn_executor.go:604–629`. H1–H8 ✓.
+
+### revm
+
+Constants at `crates/context/interface/src/cfg/gas.rs:63–108`. H3, H5
+✓.
+
+Handler at `crates/interpreter/src/instructions/host.rs:225–288`
+(`sstore`):
+  * `require_non_staticcall!(context.interpreter)` macro — H2 ✓.
+  * Sentry-first: `if context.interpreter.gas.remaining() <= CALL_STIPEND { … }`.
+  * Dynamic cost computed via `gas_params.sstore_dynamic_gas` and
+    refund via `sstore_refund` at
+    `crates/context/interface/src/cfg/gas_params.rs:216–298, 422–510`.
+
+Refund cap at `crates/interpreter/src/gas.rs:118–119`
+(`set_final_refund` quoted in item #55: `max_refund_quotient = 5`).
+H1, H4, H6, H7 ✓. H8 ✓.
+
+### ethrex
+
+Constants in `crates/vm/levm/src/gas_cost.rs:103–112, 167–171,
+419–454` — match geth. H3, H5 ✓.
+
+Handler at `crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs:254–370`
+(`OpSStoreHandler`).
+
+`crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs:287–307`
+contains the EIP-8037 (Amsterdam) state-gas-reservoir branch:
 
 ```rust
+// crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs:287–307 (excerpted)
 let needs_state_gas = fork >= Fork::Amsterdam
     && value != current_value
     && current_value == original_value
@@ -86,170 +255,103 @@ if needs_state_gas {
 }
 ```
 
-Under Amsterdam, `gas_cost::sstore` returns `SSTORE_STORAGE_MODIFICATION = 2900` instead of `SSTORE_STORAGE_CREATION = 20000` for the 0→nonzero case — the missing 17100 is charged separately via the state-gas reservoir (which can spill into `gas_remaining`). The fork gate at `gas_cost.rs:434` (`if fork >= Fork::Amsterdam`) and the `increase_state_gas` guard at `vm.rs:547-551` (`debug_assert!(fork >= Fork::Amsterdam)`) both ensure the Amsterdam path is dormant at Prague.
+Under Amsterdam, `gas_cost::sstore` returns `SSTORE_STORAGE_MODIFICATION
+= 2900` instead of `SSTORE_STORAGE_CREATION = 20000` for the
+0→nonzero case — the missing 17100 is charged separately via the
+state-gas reservoir. **The fork gate at `gas_cost.rs:434` (`if fork
+>= Fork::Amsterdam`) and the `increase_state_gas` guard at
+`vm.rs:547–551` (`debug_assert!(fork >= Fork::Amsterdam)`) both
+ensure the Amsterdam path is dormant at the Fusaka EL target
+(Osaka).** Under Prague/Osaka the `else` branch returns the canonical
+`SSTORE_STORAGE_CREATION = 20000`, matching all other clients. Same
+fork-gating discipline as item #64's `PER_AUTH_BASE_COST = 7500`.
 
-**Similar structure to item #64's `PER_AUTH_BASE_COST = 7500`.** Reachable only under a hypothetical fork-gate inversion (D-class). The `gas_cost::sstore` Prague branch (`fork < Amsterdam`) returns the canonical `SSTORE_STORAGE_CREATION = 20000`, matching all other clients.
+Refund cap at `crates/vm/levm/src/hooks/default_hook.rs:17, 190, 288`
+(item #55). H1, H2, H4, H6, H7 ✓. H8 ✓.
 
-The other five clients do not implement EIP-8037 (besu carries it behind the Amsterdam gate: `SStoreOperation.java:114-119` calls `stateGasCostCalculator().chargeStorageSetStateGas` which is a no-op before Amsterdam; nethermind has `TEip8037` type-parameter generic, wired off for Prague).
+### nethermind
 
-## Refund-cap ordering
+Constants in `Nethermind.Core/GasCostOf.cs:21–59`,
+`RefundOf.cs:8–15`, `SpecGasCosts.cs:16–143`. H3, H5 ✓.
 
-Refund cap `min(refund, gas_used / 5)` is applied post-execution in `state_transition` / equivalent, not in the SSTORE handler. All six clients agree:
+Handler at
+`src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Storage.cs:442–586`
+(`InstructionSStoreMetered`). Sentry-first: `GetRemainingGas ≤
+CallStipend` → fail; then static check; then `ConsumeStorageAccessGas`
+warms the slot and charges the cold/warm price; then
+EIP-2200 dynamic cost; then `Refund +=` updates the refund counter.
+TEip8037 type-parameter generic threads the EIP-8037 reservoir
+through but is wired off for Prague/Osaka. H1, H2, H4 ✓.
 
-- geth: `core/state_transition.go:620-626` — `gas_used = gasLimit - remaining`; `refund = min(totalRefund, gasUsed / RefundQuotient)`; then `RefundGas(refund)`.
-- erigon: `txn_executor.go:604-629` — same formula; note erigon splits `GetRefund().Total()` vs `GetRefund().Regular` for the EIP-7928 block-access-list path but uses the same cap.
-- revm: `crates/interpreter/src/gas.rs:118-119` — `refunded = min(refunded, spent / 5)` before the refund is returned to sender.
-- besu: `AmsterdamGasCalculator.java:188` / `PragueGasCalculator.java:95` / `FrontierGasCalculator.java:589` — `maxRefundAllowance = totalConsumed / getMaxRefundQuotient()`; `London+` overrides the quotient to 5.
-- nethermind: `RefundHelper.cs:17-19` — `Math.Min(spentGas / MaxRefundQuotientEIP3529, totalRefund)`.
-- ethrex: `hooks/default_hook.rs:190-288` — `refund.min(gas_used / MAX_REFUND_QUOTIENT)`.
+Refund cap at `Nethermind.Evm/RefundHelper.cs:17–19`
+(`Math.Min(spentGas / MaxRefundQuotientEIP3529, totalRefund)` — item
+#55). H6 ✓. H7 ✓ via the JournalSet snapshot/restore. H8 ✓.
 
-## SLOAD dynamic cost
+## Cross-reference table
 
-Minor companion surface: SLOAD at Prague charges `COLD_SLOAD_COST = 2100` on first touch (and adds the slot to the access list) or `WARM_STORAGE_READ_COST = 100` on subsequent access. All six clients agree. SLOAD static cost is 0 across the board (the whole fee is in the dynamic/access-list branch).
+| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1 EIP-1706 sentry (2300) | ✓ first | ✓ 3rd (after warm-up + cost) | ✓ first | ✓ first | ✓ first | ✓ first |
+| H2 static reject (write-protection) | ✓ `ErrWriteProtection` | ✓ `ILLEGAL_STATE_CHANGE` | ✓ `ErrWriteProtection` | ✓ `require_non_staticcall!` | ✓ `OpcodeNotAllowedInStaticContext` | ✓ `StaticCallViolation` |
+| H3 cold 2100 / warm 100 | ✓ `ColdSloadCostEIP2929` | ✓ | ✓ | ✓ `cfg/gas.rs` | ✓ `gas_cost.rs` | ✓ `GasCostOf` |
+| H4 EIP-2200 5-case dynamic cost | ✓ `makeGasSStoreFunc` | ✓ `SStoreOperation` | ✓ | ✓ `sstore_dynamic_gas` | ✓ `gas_cost::sstore` | ✓ `InstructionSStoreMetered` |
+| H5 EIP-3529 refund table (4800/19900/2800) | ✓ | ✓ | ✓ | ✓ `sstore_refund` | ✓ `gas_cost.rs:419–454` | ✓ `RefundOf.cs` |
+| H6 refund cap `gas_used / 5` post-exec | ✓ `state_transition.go:622–626` | ✓ `PragueGasCalculator:68–97` | ✓ `txn_executor.go:604–629` | ✓ `gas.rs:118–119` `set_final_refund` | ✓ `default_hook.rs:288` | ✓ `RefundHelper.cs:17–19` |
+| H7 OOG journal rollback (access-list + refund) | ✓ explicit comment | ✓ via `MessageFrame.rollback()` | ✓ | ✓ via journal `checkpoint_revert` | ✓ via `revert_backup` | ✓ via `JournalSet.Restore` |
+| H8 Osaka schedule unchanged | ✓ | ✓ | ✓ | ✓ | ✓ (Amsterdam EIP-8037 branch dormant) | ✓ |
 
-## Fuzzing vectors
+## Empirical tests
 
-### F1 — sentry boundary: `gas_remaining = 2301` at SSTORE (warm slot, noop)
+19 fuzzing vectors (F1–F19) catalogued in the original audit remain
+in the differential seed set:
 
-**Pre-state.** Address A storage slot K = `1`. Gas remaining at SSTORE start = 2301.
-**Bytecode.** Push 1, push K, SSTORE.
-**Expected.** All six clients pass the sentry (`2301 > 2300`), charge warm noop cost = 100. Remaining = 2201. No storage write.
-**Divergence claim.** None.
+  * **F1 / F2 / F3** — sentry boundary at gas 2299/2300/2301. Verifies
+    `gas ≤ 2300 → OOG` is uniform.
+  * **F4–F9** — five-case EIP-2200 + five-case EIP-3529 cross-product
+    on cold and warm slots; verifies the entire refund table.
+  * **F10** — OOG on cold SSTORE: confirms journal discipline (slot
+    not warm in enclosing frame, no refund).
+  * **F11** — REVERT mid-frame after SSTORE: access-list entry
+    PRESERVED (per EIP-2929), refund rolled back. Re-verifies item
+    #55.
+  * **F12** — SSTORE in STATICCALL: write-protection halt.
+  * **F13 / F14** — refund cap saturation at the `gas_used / 5`
+    boundary.
+  * **F15** — TSTORE/SSTORE interleave: transient ≠ persistent
+    access-list (item #58 cross-check).
+  * **F16** — DELEGATECALL self-SSTORE: storage namespace = outer
+    address (item #63 cross-check).
+  * **F17** — 7702-delegated EOA SSTORE: storage namespace = EOA, not
+    delegate (item #57/#63 cross-check).
+  * **F18** — SLOAD cold/warm baseline.
+  * **F19** — EIP-2930 access-list pre-warm interaction with SSTORE
+    pricing (item #53 cross-check).
 
-### F2 — sentry boundary: `gas_remaining = 2300` exact
+EELS state-test fixtures cover the canonical paths under
+`berlin/eip2929_*`, `london/eip3529_*`, `cancun/eip1153_*` (transient
+isolation), and `prague/eip7702_set_code_tx/test_storage_*`. All six
+clients pass on every CI run (item #25 cross-client EF suite).
 
-**Pre-state.** Same as F1.
-**Expected.** All six halt with OOG (`gas ≤ 2300` → sentry). No storage write, no access-list add in geth/erigon (the sentry is the very first check).
-**Divergence claim.** None — pure sentry boundary test.
+## Conclusion
 
-### F3 — cold access with tight gas: `gas_remaining = 2299`
+No consensus divergence on the SSTORE/SLOAD gas schedule at
+Prague/Osaka. All six clients implement the EIP-2200 × EIP-2929 ×
+EIP-3529 cross-product with identical constants and the same observable
+gas + refund + storage state for every (original, current, new) ×
+{cold, warm} combination. Differences in micro-ordering inside the
+SSTORE handler (geth/erigon warm-then-check; besu warm-then-cost-
+then-sentry; revm/nethermind/ethrex sentry-first) are unobservable
+because the journal rollback on OOG discards both the access-list
+write and the refund increment.
 
-**Pre-state.** Slot K cold, storage empty. Gas = 2299.
-**Expected.** All six OOG on sentry (`2299 ≤ 2300`). Slot K is NOT added to access list.
-**Divergence claim.** None.
+ethrex's EIP-8037 state-gas-reservoir branch
+(`stack_memory_storage_flow.rs:287–307`) is correctly fork-gated to
+`fork >= Fork::Amsterdam` and dormant under Fusaka EL (Osaka). The
+Prague/Osaka path returns the canonical `SSTORE_STORAGE_CREATION =
+20000` for the 0→nonzero case, matching all other clients.
 
-### F4 — cold SSTORE 0 → 0 (noop create)
-
-**Pre-state.** Slot K cold, value = 0.
-**Bytecode.** Push 0, push K, SSTORE.
-**Expected.** Cold access cost 2100 + warm noop 100 = 2200. No refund. Slot is warmed. No storage write (new == current == 0).
-**Divergence claim.** None.
-
-### F5 — cold SSTORE 0 → 1 (create)
-
-**Pre-state.** Slot K cold, value = 0. Gas = 30000.
-**Expected.** Cold 2100 + create 20000 = 22100. No refund. Slot K is now warm. Storage K = 1.
-**Divergence claim.** None.
-
-### F6 — cold SSTORE 1 → 0 (clean clear, refund=4800)
-
-**Pre-state.** Slot K cold, value = 1 (committed). Gas = 30000.
-**Expected.** Cold 2100 + clean-reset (5000-2100) = 2100 + 2900 = 5000. Refund +4800. Storage K = 0.
-**Divergence claim.** None.
-
-### F7 — warm SSTORE 1 → 0 → 1 (recreate, refund -4800 + 2800 revert-to-nonzero)
-
-**Pre-state.** Slot K cold (original=1). Sequence: SSTORE(K,0); SSTORE(K,1).
-**Expected.**
-- First SSTORE: cold-access 2100 + reset 2900 = 5000; refund += 4800.
-- Second SSTORE: warm, dirty update (original=1, current=0, value=1); cost 100; refund adjustments:
-  - original ≠ 0, current == 0, original ≠ current: refund -= 4800.
-  - original == value, original ≠ 0: refund += 2800 (revert-to-nonzero).
-- Net refund = 4800 - 4800 + 2800 = 2800.
-**Divergence claim.** None — tests the three-way refund rollback and reversal refund in one transaction.
-
-### F8 — warm SSTORE 0 → 1 → 0 (create then clear, refund = 19900 revert-to-zero)
-
-**Pre-state.** Slot K cold (original=0). Sequence: SSTORE(K,1); SSTORE(K,0).
-**Expected.**
-- First SSTORE: cold 2100 + create 20000 = 22100; no refund.
-- Second SSTORE: warm, dirty update (original=0, current=1, value=0); cost 100; refund += 19900 (revert to original=0, SSTORE_SET - SLOAD).
-- Net refund = 19900.
-**Divergence claim.** None — exercises revert-to-zero refund.
-
-### F9 — warm SSTORE 0 → 1 → 2 → 0 (dirty clear, refund +4800)
-
-**Pre-state.** Slot K cold (original=0). Sequence: SSTORE(K,1); SSTORE(K,2); SSTORE(K,0).
-**Expected.**
-- First: cold 2100 + create 20000 = 22100. No refund.
-- Second: warm dirty 100. Refund changes: original=0 → not in the `localOriginalValue != 0` branch; revert-to-original check: original=0, new=2, original ≠ new → no revert refund. Net refund delta = 0.
-- Third: warm dirty 100. Refund changes: original=0 → no +/-4800. Revert-to-original: new=0=original → `refund += 19900`. Net refund delta = +19900.
-**Divergence claim.** None — tests three-step dirty transition that ends at original.
-
-### F10 — OOG on cold SSTORE (journal rollback of access list)
-
-**Pre-state.** Slot K cold, value = 0. Gas = 22099 (one less than needed for 22100 cold create).
-**Expected.** All six halt with OOG. Frame journal is rolled back: slot K is NOT warm in the enclosing frame's access list. No refund. No storage write.
-**Divergence claim.** None — but tests journal discipline. If one client forgot to roll back the access-list entry, subsequent SSTORE/SLOAD to the same slot in the enclosing frame would incorrectly pay warm cost. This is the ordering concern from item #63 restated for storage.
-
-### F11 — REVERT mid-frame after SSTORE (access list preserved, refund rolled back)
-
-**Pre-state.** Slot K cold, value = 1. Outer call, inner call does SSTORE(K,0) then REVERT.
-**Expected.**
-- Inner frame: cold 2100 + reset 2900 = 5000; refund += 4800.
-- REVERT: storage write rolled back; refund += 4800 also rolled back; **access-list entry PRESERVED** (per EIP-2929).
-- Outer frame: subsequent SSTORE(K, *) pays WARM cost.
-**Divergence claim.** None — but re-verifies access-list-on-REVERT policy from item #55 for storage slots.
-
-### F12 — SSTORE in STATICCALL frame
-
-**Pre-state.** STATICCALL into a contract that SSTOREs.
-**Expected.** All six halt the static frame with `ErrWriteProtection` / `OpcodeNotAllowedInStaticContext` / `ILLEGAL_STATE_CHANGE` / `StaticCallViolation`. Outer call receives status=0.
-**Divergence claim.** None.
-
-### F13 — refund cap saturation (many clears in small gas)
-
-**Pre-state.** Tx with gas_limit = 40000. Transfer txs 21000 base + ~12000 execution that triggers 100000 refund.
-**Expected.** refund capped at `gas_used / 5 = ~6600`; residual 93400 refund discarded.
-**Divergence claim.** None — tests the cap formula and that all six apply the 1/5 quotient (not 1/2).
-
-### F14 — refund cap at EIP-3529 boundary exact
-
-**Pre-state.** gas_used = 100000, raw refund = 20000.
-**Expected.** All six: capped refund = min(20000, 100000/5) = min(20000, 20000) = 20000. Full refund granted.
-**Divergence claim.** None — tests integer truncation direction of the cap.
-
-### F15 — warm SSTORE during a TSTORE/SSTORE interleave
-
-**Pre-state.** Sequence: TSTORE(K,1); SSTORE(K,1). TSTORE must not warm persistent slot K.
-**Expected.**
-- TSTORE: transient storage unaffected by access list (item #58).
-- SSTORE: cold 2100 + create 20000 = 22100; slot K was NOT warm.
-**Divergence claim.** None — re-verifies item #58's assertion that transient ≠ persistent for access-list purposes.
-
-### F16 — self-SSTORE via DELEGATECALL (storage belongs to outer, not delegate)
-
-**Pre-state.** Outer contract A with slot K = 0. A DELEGATECALLs into B; B executes SSTORE(K, 1).
-**Expected.** Storage write goes to A (the delegatecall's `recipientAddress`). Access-list entry is `(A, K)`. All six clients uniform.
-**Divergence claim.** None — re-verifies DELEGATECALL storage-target semantics from item #63.
-
-### F17 — SSTORE on 7702-delegated account's storage slot
-
-**Pre-state.** EOA E has `0xef0100||D` delegation. Someone CALLs E; E's frame SSTOREs slot K.
-**Expected.** Storage write goes to E, not D (the code runs under E's storage namespace via 7702 semantics). Access list entry `(E, K)`.
-**Divergence claim.** None — exercise of item #10/item #63 cross-check.
-
-### F18 — SLOAD cold/warm pricing
-
-**Pre-state.** Slot K cold, value = 0.
-**Bytecode.** SLOAD(K) twice.
-**Expected.** First SLOAD: 2100 (cold). Second: 100 (warm). All six uniform.
-**Divergence claim.** None — companion baseline for #15/#16.
-
-### F19 — SSTORE with access-list pre-warm via tx access list (EIP-2930)
-
-**Pre-state.** Tx is 0x01 with access-list `[(A, [K])]`. A has slot K = 1. Bytecode: SSTORE(K, 0).
-**Expected.** Slot K is warm at SSTORE time. Cost = 2900 (clean reset, no cold adder). Refund +4800.
-**Divergence claim.** None — tests intrinsic access-list interaction with SSTORE pricing.
-
-## No D-class finding this item
-
-All six clients converge on identical SSTORE gas + refund semantics at Prague for every case in the EIP-2200 state machine × EIP-2929 cold/warm cross-product. The only per-client implementation variability is the micro-ordering of sentry-check / warm-up / cost-deduct / refund-update within the handler, all of which end with identical observable state due to journal rollback on OOG.
-
-ethrex's dormant EIP-8037 state-gas reservoir is the only noteworthy finding, but it is fork-gated identically to item #64's dormant `PER_AUTH_BASE_COST = 7500` and has the same D-class reachability (requires a fork-gate bug to activate at Prague).
-
-**Re-confirms:**
-- Item #55 (access-list journaling on REVERT vs exceptional halt) extended to storage slots.
-- Item #58 (transient storage does not warm persistent storage access list).
-- Item #63 (DELEGATECALL / 7702 storage namespace).
-- Item #64 (dormant Amsterdam constants in ethrex).
+Refund cap (`min(refund, gas_used / 5)`) applied post-execution per
+item #55. Access-list and refund rollback on OOG / REVERT per items
+#55, #56, #58. Osaka inherits the Prague schedule unchanged. Status
+remains `source-code-reviewed` pending the F1–F19 fuzzing harness;
+no current divergence and no further audit action.
