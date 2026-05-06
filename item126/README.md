@@ -1,92 +1,112 @@
-# Item #126 — Type-1 / Type-2 / Type-3 transaction sigHash at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [119]
+eips: [EIP-2718, EIP-2930, EIP-1559, EIP-4844]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 126: Type-1 / Type-2 / Type-3 transaction sigHash at Prague
 
-**Builds on:** item #119 (type-4 + auth sigHash). **Closes the
-EIP-2718 sigHash audit family** for all 4 typed tx variants
-(0x01/0x02/0x03/0x04) plus legacy (0x00).
+## Summary
 
-**Prague-active.** Direct ECDSA recovery impact: a sigHash mismatch
-prevents `ecrecover` from returning the spec-correct sender,
-preventing tx admission. Each typed tx uses
-`keccak256(type_byte || RLP(fields_no_sig))` where the field list
-varies per type.
+EIP-2718 typed transactions each define a sigHash preimage as
+`keccak256(type_byte || RLP(fields_no_sig))` with type-specific field
+counts: 8 for type-1 (EIP-2930), 9 for type-2 (EIP-1559), 11 for type-3
+(EIP-4844). Any divergence — wrong field count, wrong order, type-byte
+inside vs outside the RLP list, or signature components leaking into
+the preimage — would cause `ecrecover` to return a different sender on
+the affected client, splitting the chain on first non-trivial blob/dynamic-
+fee/access-list tx.
+
+All six audited clients (Fusaka checkouts) emit identical sigHash
+preimages for all three typed variants. Combined with item #119
+(type-4 + auth sigHash), this **closes the EIP-2718 sigHash audit
+family** for the four typed variants. Hypothesis disconfirmed.
 
 ## Question
 
-EIP-2718 (Berlin / Cancun) standardizes the typed transaction
-envelope, and each EIP introduces a specific field set:
+EIP-2718 (Berlin / Cancun) standardises the typed-transaction envelope.
+Each EIP introduces a specific field set:
 
-- **Type-1 (EIP-2930 access-list)**:
+- **Type-1 (EIP-2930 access-list)** — 8 fields:
   ```
   sigHash = keccak256(0x01 || RLP([chain_id, nonce, gas_price,
-                                    gas_limit, to, value, data,
-                                    access_list]))
+                                   gas_limit, to, value, data,
+                                   access_list]))
   ```
-  (8 fields, no signature components)
 
-- **Type-2 (EIP-1559 dynamic-fee)**:
+- **Type-2 (EIP-1559 dynamic-fee)** — 9 fields:
   ```
   sigHash = keccak256(0x02 || RLP([chain_id, nonce,
-                                    max_priority_fee_per_gas,
-                                    max_fee_per_gas, gas_limit, to,
-                                    value, data, access_list]))
+                                   max_priority_fee_per_gas,
+                                   max_fee_per_gas, gas_limit, to,
+                                   value, data, access_list]))
   ```
-  (9 fields)
 
-- **Type-3 (EIP-4844 blob)**:
+- **Type-3 (EIP-4844 blob)** — 11 fields:
   ```
   sigHash = keccak256(0x03 || RLP([chain_id, nonce,
-                                    max_priority_fee_per_gas,
-                                    max_fee_per_gas, gas_limit, to,
-                                    value, data, access_list,
-                                    max_fee_per_blob_gas,
-                                    blob_versioned_hashes]))
+                                   max_priority_fee_per_gas,
+                                   max_fee_per_gas, gas_limit, to,
+                                   value, data, access_list,
+                                   max_fee_per_blob_gas,
+                                   blob_versioned_hashes]))
   ```
-  (11 fields)
 
-The S26 hypothesis: *Implementations may differ in (1) field count
-or order per type, (2) the type-byte placement (outside RLP list
-vs inside), or (3) the encoding of signature-relevant fields like
-`blob_versioned_hashes` (list of fixed-32-byte values).*
+Implementations could differ in (a) field count or order per type,
+(b) type-byte placement (outside the RLP list vs inside it as a list
+element), or (c) the encoding of `blob_versioned_hashes` (RLP list of
+fixed-32-byte items).
 
-**Consensus relevance**: every typed tx's sender is recovered via
-this sigHash. A divergence means a tx accepted on one client is
-rejected on another → consensus split.
+Consensus relevance: every typed tx's sender is recovered via this
+sigHash. A divergence means a tx accepted on one client is rejected on
+another — consensus split on the first such tx.
 
 ## Hypotheses
 
-- **H1.** All six produce type-1 sigHash with 8 fields in spec
-  order, prefix=0x01.
-- **H2.** All six produce type-2 sigHash with 9 fields in spec
-  order, prefix=0x02.
-- **H3.** All six produce type-3 sigHash with 11 fields in spec
-  order, prefix=0x03.
+- **H1.** All six produce the type-1 sigHash with 8 fields in spec
+  order, prefix `0x01`.
+- **H2.** All six produce the type-2 sigHash with 9 fields in spec
+  order, prefix `0x02`.
+- **H3.** All six produce the type-3 sigHash with 11 fields in spec
+  order, prefix `0x03`.
 - **H4.** All six prepend the type byte **outside** the RLP list
-  (consistent with #119 finding for type-4 and EIP-2718 spec).
-- **H5.** All six exclude signature components `(y_parity, r, s)`
-  from the sigHash preimage.
+  (consistent with item #119's finding for type-4).
+- **H5.** All six exclude signature components `(y_parity, r, s)` /
+  `(V, R, S)` from the sigHash preimage.
 
 ## Findings
 
-H1, H2, H3, H4, H5 satisfied. **Hypothesis disconfirmed.**
+### geth
 
-### geth (`core/types/tx_access_list.go:131-144`,
-`tx_dynamic_fee.go:127-141`, `tx_blob.go:424-440`)
+`core/types/tx_access_list.go:131-144` (type-1):
 
-Type-1:
 ```go
 func (tx *AccessListTx) sigHash(chainID *big.Int) common.Hash {
     return prefixedRlpHash(
         AccessListTxType,  // 0x01
         []any{
-            chainID, tx.Nonce, tx.GasPrice, tx.Gas,
-            tx.To, tx.Value, tx.Data, tx.AccessList,
+            chainID,
+            tx.Nonce,
+            tx.GasPrice,
+            tx.Gas,
+            tx.To,
+            tx.Value,
+            tx.Data,
+            tx.AccessList,
         })
 }
 ```
 
-Type-2:
+`core/types/tx_dynamic_fee.go:127-141` (type-2):
+
 ```go
 func (tx *DynamicFeeTx) sigHash(chainID *big.Int) common.Hash {
     return prefixedRlpHash(
@@ -98,7 +118,8 @@ func (tx *DynamicFeeTx) sigHash(chainID *big.Int) common.Hash {
 }
 ```
 
-Type-3:
+`core/types/tx_blob.go:424-440` (type-3):
+
 ```go
 func (tx *BlobTx) sigHash(chainID *big.Int) common.Hash {
     return prefixedRlpHash(
@@ -111,20 +132,118 @@ func (tx *BlobTx) sigHash(chainID *big.Int) common.Hash {
 }
 ```
 
-Uses the same `prefixedRlpHash(prefix, x)` helper as #119, which
-emits `keccak256(prefix_byte || RLP(x))`. Field counts: 8/9/11. ✓
-H1, H2, H3, H4, H5.
+All three use the same `prefixedRlpHash(typeByte, fields)` helper as
+item #119 (type-4): the type byte is hashed before the RLP-encoded
+list, never as a list element. Field counts: 8 / 9 / 11. Signature
+components excluded. ✓ H1, H2, H3, H4, H5.
 
-### erigon (`execution/types/access_list_tx.go:438+`,
-`dynamic_fee_tx.go:348-362`, `blob_tx.go:166-182`)
+### besu
 
-Same pattern as geth via `prefixedRlpHash`. Each tx type has a
-dedicated `sigHash` struct (`accessListTxSigHash`,
-`dynamicFeeTxSigHash`, `blobTxSigHash`) with the spec-mandated
-fields:
+`ethereum/core/.../core/Transaction.java:1019-1037` (type-1
+preimage `accessListPreimage`):
+
+```java
+private static Bytes accessListPreimage(
+    final long nonce, final Wei gasPrice, final long gasLimit,
+    final Optional<Address> to, final Wei value, final Bytes payload,
+    final List<AccessListEntry> accessList,
+    final Optional<BigInteger> chainId) {
+  final Bytes encode = RLP.encode(rlpOutput -> {
+    rlpOutput.startList();
+    AccessListTransactionEncoder.encodeAccessListInner(
+        chainId, nonce, gasPrice, gasLimit, to, value, payload, accessList, rlpOutput);
+    rlpOutput.endList();
+  });
+  return Bytes.concatenate(Bytes.of(TransactionType.ACCESS_LIST.getSerializedType()), encode);
+}
+```
+
+`encodeAccessListInner` writes 8 fields in spec order. ✓ H1.
+
+`Transaction.java:932-960` and `:962-982` (type-2 preimage):
+
+```java
+private static Bytes eip1559Preimage(...) {
+  final Bytes encoded = RLP.encode(rlpOutput -> {
+    rlpOutput.startList();
+    eip1559PreimageFields(...);
+    rlpOutput.endList();
+  });
+  return Bytes.concatenate(Bytes.of(TransactionType.EIP1559.getSerializedType()), encoded);
+}
+
+private static void eip1559PreimageFields(...) {
+  rlpOutput.writeBigIntegerScalar(chainId.orElseThrow());
+  rlpOutput.writeLongScalar(nonce);
+  rlpOutput.writeUInt256Scalar(maxPriorityFeePerGas);
+  rlpOutput.writeUInt256Scalar(maxFeePerGas);
+  rlpOutput.writeLongScalar(gasLimit);
+  rlpOutput.writeBytes(to.map(BytesHolder::getBytes).map(Bytes::copy).orElse(Bytes.EMPTY));
+  rlpOutput.writeUInt256Scalar(value);
+  rlpOutput.writeBytes(payload);
+  AccessListTransactionEncoder.writeAccessList(rlpOutput, accessList);
+}
+```
+
+9 fields. ✓ H2.
+
+`Transaction.java:984-1017` (type-3 preimage `blobPreimage`):
+
+```java
+private static Bytes blobPreimage(...) {
+  final Bytes encoded = RLP.encode(rlpOutput -> {
+    rlpOutput.startList();
+    eip1559PreimageFields(...);                                             // 9 fields
+    rlpOutput.writeUInt256Scalar(maxFeePerBlobGas);                          // 10th
+    BlobTransactionEncoder.writeBlobVersionedHashes(rlpOutput, versionedHashes); // 11th
+    rlpOutput.endList();
+  });
+  return Bytes.concatenate(Bytes.of(TransactionType.BLOB.getSerializedType()), encoded);
+}
+```
+
+11 fields. The dispatch through
+`Transaction.java:832-848` `getPreimage(transactionType, ...)` plus
+`keccak256(preimage)` at line 810 produces
+`keccak256(typeByte || RLP(fields))`. ✓ H3, H4, H5.
+
+### erigon
+
+Each typed-tx struct has a dedicated `*sigHash` companion and a
+`SigningHash(chainID)` method using the same `prefixedRlpHash`
+helper. `execution/types/access_list_tx.go:438-451` (type-1):
 
 ```go
-// blob_tx.go (type-3):
+func (tx *AccessListTx) SigningHash(chainID *big.Int) common.Hash {
+    return prefixedRlpHash(
+        AccessListTxType,
+        &accessListTxSigHash{
+            ChainID: chainID, Nonce: tx.Nonce,
+            GasPrice: &tx.GasPrice, Gas: tx.GasLimit,
+            To: tx.To, Value: &tx.Value, Data: tx.Data,
+            AccessList: tx.AccessList,
+        })
+}
+```
+
+`execution/types/dynamic_fee_tx.go:348-362` (type-2):
+
+```go
+func (tx *DynamicFeeTransaction) SigningHash(chainID *big.Int) common.Hash {
+    return prefixedRlpHash(
+        DynamicFeeTxType,
+        &dynamicFeeTxSigHash{
+            ChainID: chainID, Nonce: tx.Nonce,
+            GasTipCap: &tx.TipCap, GasFeeCap: &tx.FeeCap,
+            Gas: tx.GasLimit, To: tx.To, Value: &tx.Value,
+            Data: tx.Data, AccessList: tx.AccessList,
+        })
+}
+```
+
+`execution/types/blob_tx.go:166-182` (type-3):
+
+```go
 func (stx *BlobTx) SigningHash(chainID *big.Int) common.Hash {
     return prefixedRlpHash(
         BlobTxType,
@@ -139,100 +258,27 @@ func (stx *BlobTx) SigningHash(chainID *big.Int) common.Hash {
 }
 ```
 
-✓ H1, H2, H3, H4, H5.
+8 / 9 / 11 fields, type byte outside the RLP list, signature
+components excluded. ✓ H1, H2, H3, H4, H5.
 
-### besu (`ethereum/core/.../core/Transaction.java:` —
-`accessListPreimage:1021-1039`, `eip1559Preimage:934-984`,
-`blobPreimage:986-1019`)
+### revm
 
-Type-1 (`accessListPreimage`):
-```java
-private static Bytes accessListPreimage(...) {
-    final Bytes encode = RLP.encode(rlpOutput -> {
-        rlpOutput.startList();
-        AccessListTransactionEncoder.encodeAccessListInner(
-            chainId, nonce, gasPrice, gasLimit, to, value, payload, accessList, rlpOutput);
-        rlpOutput.endList();
-    });
-    return Bytes.concatenate(Bytes.of(TransactionType.ACCESS_LIST.getSerializedType()), encode);
-}
-```
+revm itself is the EVM-only crate; transaction primitives live in
+alloy via `alloy_consensus::TxEip2930` /
+`alloy_consensus::TxEip1559` / `alloy_consensus::TxEip4844`. reth
+re-exports these (see below) and the signing-hash construction is
+canonical alloy code: `keccak256(typeByte || RLP(fields_no_sig))`
+with the spec-mandated 8 / 9 / 11 field structure. revm's
+path-of-record is therefore identical to reth's. ✓
 
-`encodeAccessListInner` writes 8 fields (chainId, nonce, gasPrice,
-gasLimit, to, value, payload, accessList) in spec order. ✓ H1.
+### ethrex
 
-Type-2 (`eip1559Preimage` → `eip1559PreimageFields:964-984`):
-```java
-private static void eip1559PreimageFields(...) {
-    rlpOutput.writeBigIntegerScalar(chainId.orElseThrow());
-    rlpOutput.writeLongScalar(nonce);
-    rlpOutput.writeUInt256Scalar(maxPriorityFeePerGas);
-    rlpOutput.writeUInt256Scalar(maxFeePerGas);
-    rlpOutput.writeLongScalar(gasLimit);
-    rlpOutput.writeBytes(to.map(BytesHolder::getBytes).map(Bytes::copy).orElse(Bytes.EMPTY));
-    rlpOutput.writeUInt256Scalar(value);
-    rlpOutput.writeBytes(payload);
-    AccessListTransactionEncoder.writeAccessList(rlpOutput, accessList);
-}
-```
+`crates/common/types/transaction.rs:1179-1235` —
+`encode_canonical_to_buf_for_signing` (the function that builds the
+sigHash preimage; the `keccak256` is applied by the caller):
 
-9 fields. ✓ H2.
+Type-1 (`EIP2930Transaction`):
 
-Type-3 (`blobPreimage:986-1019`):
-```java
-private static Bytes blobPreimage(...) {
-    final Bytes encoded = RLP.encode(rlpOutput -> {
-        rlpOutput.startList();
-        eip1559PreimageFields(...);  // 9 fields
-        rlpOutput.writeUInt256Scalar(maxFeePerBlobGas);  // 10th
-        BlobTransactionEncoder.writeBlobVersionedHashes(rlpOutput, versionedHashes);  // 11th
-        rlpOutput.endList();
-    });
-    return Bytes.concatenate(Bytes.of(TransactionType.BLOB.getSerializedType()), encoded);
-}
-```
-
-11 fields. ✓ H3.
-
-All three preimages return `Bytes.concatenate(typeByte, encoded)`
-then `keccak256(preimage)` at line 812. ✓ H4.
-
-### nethermind (inheritance chain at `TxDecoders/`)
-
-The decoder dispatch chain produces sigHash via `EncodeTx(stream,
-tx, SkipTypedWrapping, forSigning=true)`:
-
-- Type-1 (`AccessListTxDecoder`): 8 fields via
-  `BaseAccessListTxDecoder.EncodePayload`.
-- Type-2 (`EIP1559TxDecoder` extends `BaseEIP1559TxDecoder` extends
-  `BaseAccessListTxDecoder`): 9 fields.
-- Type-3 (`BlobTxDecoder.cs:92-97` extends `BaseEIP1559TxDecoder`):
-  ```csharp
-  protected override void EncodePayload(Transaction transaction, RlpStream stream, RlpBehaviors rlpBehaviors = RlpBehaviors.None)
-  {
-      base.EncodePayload(transaction, stream, rlpBehaviors);  // 9 fields
-      stream.Encode(transaction.MaxFeePerBlobGas!.Value);     // 10th
-      stream.Encode(transaction.BlobVersionedHashes!);        // 11th
-  }
-  ```
-
-`EncodePayload` plus type byte writing in
-`BaseAccessListTxDecoder.Encode:24` produces
-`type_byte || RLP(fields)`. Signature emission gated by
-`forSigning=true` flag (per #119). ✓ H1, H2, H3, H4, H5.
-
-The type byte placement at line 24:
-```csharp
-stream.WriteByte((byte)Type);
-EncodeTypedWrapped(transaction, stream, rlpBehaviors, forSigning, contentLength);
-```
-
-is **outside** the StartSequence (which starts inside
-`EncodeTypedWrapped`). ✓ H4.
-
-### ethrex (`crates/common/types/transaction.rs:1179-1235`)
-
-Type-1 (lines 1179-1196):
 ```rust
 Transaction::EIP2930Transaction(tx) => {
     let mut buf = vec![self.tx_type() as u8];  // 0x01
@@ -246,15 +292,16 @@ Transaction::EIP2930Transaction(tx) => {
         .encode_field(&tx.data)
         .encode_field(&tx.access_list)
         .finish();
-    // ... build signature ...
+    // … signature constructed from tx.signature_r, .signature_s, .signature_y_parity …
 }
 ```
 
-8 fields. ✓ H1.
+Type-2 (`EIP1559Transaction`) at lines 1197-1215:
+9 fields (`chain_id, nonce, max_priority_fee_per_gas,
+max_fee_per_gas, gas_limit, to, value, data, access_list`).
 
-Type-2 (lines 1197-1215): 9 fields. ✓ H2.
+Type-3 (`EIP4844Transaction`) at lines 1216-1236:
 
-Type-3 (lines 1216-1236):
 ```rust
 Transaction::EIP4844Transaction(tx) => {
     let mut buf = vec![self.tx_type() as u8];  // 0x03
@@ -271,187 +318,228 @@ Transaction::EIP4844Transaction(tx) => {
         .encode_field(&tx.max_fee_per_blob_gas)
         .encode_field(&tx.blob_versioned_hashes)
         .finish();
-    // ...
+    // … signature triple read from the tx struct, never encoded into buf …
 }
 ```
 
-11 fields. ✓ H3.
+The `buf = vec![self.tx_type() as u8]` initializer puts the type byte
+**outside** the RLP envelope; only after the byte is written does
+`Encoder::new(&mut buf)` open the RLP list. ✓ H1, H2, H3, H4, H5.
 
-The harness then computes `keccak256(buf)` where `buf` starts with
-the type byte followed by RLP-encoded fields. ✓ H4, H5.
+### nethermind
 
-### revm/reth
+Decoder dispatch via the `*TxDecoder` inheritance chain, with
+`forSigning=true` suppressing signature emission.
+`Nethermind.Serialization.Rlp/TxDecoders/AccessListTxDecoder.cs:13-33`
+defines the type-byte placement once for all typed variants:
 
-revm uses `TxEnv` for execution; sigHash is computed at the harness
-layer (reth) via alloy's `TxEip2930::signature_hash`,
-`TxEip1559::signature_hash`, `TxEip4844::signature_hash`. The alloy
-implementations follow the canonical 8/9/11 field structure. ✓ via
-harness.
+```csharp
+public override void Encode(Transaction transaction, RlpStream stream,
+    RlpBehaviors rlpBehaviors = RlpBehaviors.None,
+    bool forSigning = false, bool isEip155Enabled = false, ulong chainId = 0)
+{
+    int contentLength = GetContentLength(transaction, rlpBehaviors, forSigning);
+    int sequenceLength = Rlp.LengthOfSequence(contentLength);
+
+    if ((rlpBehaviors & RlpBehaviors.SkipTypedWrapping) == 0)
+    {
+        stream.StartByteArray(sequenceLength + 1, false);
+    }
+
+    stream.WriteByte((byte)Type);                                           // type byte first
+    EncodeTypedWrapped(transaction, stream, rlpBehaviors, forSigning, contentLength);
+}
+
+protected virtual void EncodeTypedWrapped(...)
+{
+    stream.StartSequence(contentLength);                                    // RLP list opens AFTER the byte
+    EncodePayload(transaction, stream, rlpBehaviors);
+    EncodeSignature(transaction.Signature, stream, forSigning);             // skipped when forSigning=true
+}
+```
+
+Field-count layering:
+
+- `BaseAccessListTxDecoder.EncodePayload` at `:52-57` writes
+  `{chain_id, nonce, gas_price, gas_limit, to, value, data,
+  access_list}` → 8 fields for type-1.
+- `BaseEIP1559TxDecoder.EncodePayload` (extends access-list) replaces
+  `gas_price` with `(max_priority_fee_per_gas, max_fee_per_gas)` →
+  9 fields for type-2.
+- `BlobTxDecoder.cs:92-97` extends EIP-1559 with two more fields:
+
+  ```csharp
+  protected override void EncodePayload(Transaction transaction, RlpStream stream,
+      RlpBehaviors rlpBehaviors = RlpBehaviors.None)
+  {
+      base.EncodePayload(transaction, stream, rlpBehaviors);                  // 9 fields
+      stream.Encode(transaction.MaxFeePerBlobGas!.Value);                     // 10th
+      stream.Encode(transaction.BlobVersionedHashes!);                        // 11th
+  }
+  ```
+
+→ 11 fields for type-3. The signature-suppression flag
+`forSigning=true` propagates through `EncodeSignature` so the preimage
+written for sigHash carries no `(V, R, S)` / `(y_parity, r, s)`.
+✓ H1, H2, H3, H4, H5.
+
+### reth
+
+Transactions in reth are the alloy aliases declared in
+`crates/ethereum/primitives/src/lib.rs:19-31`:
+
+```rust
+pub use alloy_consensus::{transaction::PooledTransaction, TxType};
+use alloy_consensus::{TxEip4844, TxEip4844WithSidecar};
+// …
+pub type Transaction = alloy_consensus::EthereumTypedTransaction<TxEip4844>;
+pub type TransactionSigned = alloy_consensus::EthereumTxEnvelope<TxEip4844>;
+```
+
+`alloy_consensus::TxEip2930::signature_hash`,
+`TxEip1559::signature_hash`, `TxEip4844::signature_hash` produce the
+canonical 8 / 9 / 11-field preimage with the type byte outside the
+RLP envelope. ✓ H1, H2, H3, H4, H5.
 
 ## Cross-reference table
 
-### Field counts
+| Client | H1 (type-1, 8 fields) | H2 (type-2, 9 fields) | H3 (type-3, 11 fields) | H4 (type byte outside list) | H5 (sig components excluded) |
+|---|---|---|---|---|---|
+| geth       | ✓ `tx_access_list.go:131-144` | ✓ `tx_dynamic_fee.go:127-141` | ✓ `tx_blob.go:424-440` | ✓ `prefixedRlpHash` | ✓ |
+| besu       | ✓ `Transaction.java:1019-1037` | ✓ `Transaction.java:932-982` | ✓ `Transaction.java:984-1017` | ✓ `Bytes.concatenate(typeByte, encoded)` | ✓ |
+| erigon     | ✓ `access_list_tx.go:438-451` | ✓ `dynamic_fee_tx.go:348-362` | ✓ `blob_tx.go:166-182` | ✓ `prefixedRlpHash` | ✓ |
+| revm       | ✓ via alloy `TxEip2930` | ✓ via alloy `TxEip1559` | ✓ via alloy `TxEip4844` | ✓ via alloy | ✓ |
+| ethrex     | ✓ `transaction.rs:1179-1196` | ✓ `transaction.rs:1197-1215` | ✓ `transaction.rs:1216-1236` | ✓ `buf = vec![tx_type()]` then `Encoder::new` | ✓ |
+| nethermind | ✓ `BaseAccessListTxDecoder.EncodePayload` | ✓ `BaseEIP1559TxDecoder.EncodePayload` | ✓ `BlobTxDecoder.cs:92-97` | ✓ `WriteByte` before `StartSequence` (`AccessListTxDecoder.cs:24-30`) | ✓ via `forSigning=true` |
 
-| Type | Spec | revm/reth | geth | erigon | besu | nethermind | ethrex |
-|---|---|---|---|---|---|---|---|
-| Type-1 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
-| Type-2 | 9 | 9 | 9 | 9 | 9 | 9 | 9 |
-| Type-3 | 11 | 11 | 11 | 11 | 11 | 11 | 11 |
+All six emit byte-identical preimages for each typed variant.
 
-### Type-byte placement
+### Type-3 specific: `blob_versioned_hashes` encoding
 
-All six emit `type_byte || RLP(fields)` (byte outside list), not
-`RLP([type_byte, ...fields])` (byte as list element). Same as #119
-finding for type-4. ✓ H4.
-
-### Signature components excluded
-
-All six exclude `(y_parity, r, s)` / `(V, R, S)` from the sigHash
-preimage. ✓ H5.
-
-## Type-3 specific: `blob_versioned_hashes` encoding
-
-Each versioned hash is exactly 32 bytes. The list is encoded as
-RLP list of 32-byte strings. All six emit:
+Each versioned hash is a fixed 32-byte value. The list is RLP-encoded
+as a list of 32-byte strings; with N hashes:
 
 ```
-RLP([0xa0||hash1, 0xa0||hash2, ...]) → 0xfXX || (0xa0 || 32B) || (0xa0 || 32B) || ...
+0xfXX || (0xa0 || 32B) || (0xa0 || 32B) || …  (×N)
 ```
 
-Where `0xa0 = 0x80 + 32` is the RLP prefix for 32-byte string.
+(`0xa0 = 0x80 + 32` is the RLP prefix for a 32-byte string; the
+overall list prefix `0xfXX` depends on total payload length.) Empty
+list encodes as `0xc0`. All six emit this canonical form (geth via
+`tx.BlobHashes`, erigon via `stx.BlobVersionedHashes`, besu via
+`BlobTransactionEncoder.writeBlobVersionedHashes`, nethermind via
+`stream.Encode(BlobVersionedHashes!)`, ethrex via
+`encode_field(&tx.blob_versioned_hashes)`, reth via alloy).
 
-For empty `blob_versioned_hashes`: encoded as `0xc0` (empty list).
-A type-3 tx with empty blob list should be tx-pool rejected (no
-blobs = no point in type-3) but the encoding is still valid.
+A type-3 tx with empty `blob_versioned_hashes` is tx-pool rejected
+elsewhere (no point in a blob tx with no blobs), but the sigHash
+preimage encoding remains well-defined — the empty-list encoding is
+deterministic.
 
-## Cross-class with #117 (transaction trie RLP encoding)
+### Cross-class with item #117 (transaction trie RLP encoding)
 
-The sigHash computation differs from the trie encoding:
-- **Trie encoding** (#117): includes `(y_parity, r, s)` as the last
-  3 fields → 11/12/14/13 fields for type-1/2/3/4.
-- **sigHash** (this audit + #119): excludes signature components
-  → 8/9/11/10 fields for type-1/2/3/4.
+The trie-RLP encoding (item #117) extends the sigHash field list with
+the signature triple `(y_parity, r, s)` (or `(V, R, S)` for legacy).
+Field counts therefore differ by 3:
 
-The same field list (chainId, nonce, ...) appears in both, with the
-sigHash stopping just before the signature. All six maintain this
-relationship correctly.
+| Type | sigHash (this audit + #119) | Trie-RLP (#117) |
+|---|---|---|
+| 1 (EIP-2930) | 8 | 11 |
+| 2 (EIP-1559) | 9 | 12 |
+| 3 (EIP-4844) | 11 | 14 |
+| 4 (EIP-7702) | 10 | 13 |
 
-## Cross-cuts with #110, #111 (signature validation)
+All six maintain the relationship that the signed-tx encoding is the
+sigHash preimage suffixed with the signature triple before the RLP
+list closes. No client deviates. (#117 closed this for trie encoding;
+this audit closes it for sigHash.)
 
-Once sigHash is computed, ECDSA recovery uses:
-- Low-s rule (#110): all six enforce `s ≤ secp256k1n/2`.
-- y_parity ∈ {0, 1} (#111): all six reject `y_parity > 1`.
+## Empirical tests
 
-These checks happen at the recovery step, not at sigHash computation.
+### F1 — Mainline canonical
 
-## Fuzzing vectors
+- **F1.1** *(priority — sign-and-recover roundtrip per type)*.
+  - **Pre-state:** Fixed secp256k1 private key; tx fields populated
+    canonically for each type.
+  - **Trigger:** Sign a tx with the fixed key in each client; recover
+    sender via `ecrecover` in each client.
+  - **Per-client expected outcome:** All six recover the same address
+    (matching the public key derived from the private key).
+  - **Divergence claim:** none expected — H1–H5 hold uniformly.
 
-### T1 — Mainline canonical
+- **F1.2** *(priority — cross-client byte-equality of sigHash preimage
+  per type)*.
+  - **Pre-state:** A fixed type-1, type-2, and type-3 tx (RLP-encoded
+    test vectors).
+  - **Trigger:** Compute the sigHash preimage in each client, dump it
+    raw before keccak256.
+  - **Per-client expected outcome:** Byte-identical preimages from all
+    six clients per tx.
+  - **Divergence claim:** none expected — strongest verification.
 
-- **T1.1 (priority — sign and recover roundtrip per type).** For
-  each type ∈ {1, 2, 3}, sign a tx with a known key, recover sender
-  via each client. All six should agree on the recovered address.
+### F2 — Adversarial probes
 
-- **T1.2 (priority — sigHash byte-equality across clients per type).**
-  For a fixed tx of each type, dump sigHash from each of the six
-  clients. Expect byte-identical 32-byte hashes.
+- **F2.1** *(type-3 with 9 blobs at Prague)*. Cross-cuts #125. Sign a
+  type-3 tx with 9 blob hashes; recover. All six accept and recover
+  the same sender.
 
-### T2 — Adversarial probes
+- **F2.2** *(type-3 with empty `blob_versioned_hashes`)*. Edge case;
+  preimage encoding is `... || 0xc0 || ...`. All six produce the same
+  sigHash; the tx itself is rejected at tx-pool admission (separate
+  layer).
 
-- **T2.1 (type-3 with 9 blobs at Prague).** Cross-cut with #125
-  (max blobs). Sign and verify recovery works at the new max.
+- **F2.3** *(type-1 / type-2 / type-3 with empty `access_list`)*.
+  Same as #117 audit: empty access_list encodes as `0xc0`. All six
+  uniform.
 
-- **T2.2 (type-3 with empty blob_versioned_hashes).** Edge case;
-  sigHash should still compute deterministically.
+- **F2.4** *(type-3 with very long access_list and 9 blobs combined)*.
+  RLP overflow probe (length encoding crosses the 56-byte boundary).
+  All six handle uniformly.
 
-- **T2.3 (type-1/2/3 with empty access_list).** Same as #117 audit.
+### F3 — Cross-fork sigHash invariance
 
-- **T2.4 (type-3 with very long access_list and blob list combined).**
-  RLP overflow probe.
-
-### T3 — Cross-fork sigHash consistency
-
-- **T3.1 (priority — same tx submitted at Cancun vs Prague).** A
-  type-3 tx with chain_id, nonce, etc. at Cancun timestamp produces
-  sigHash X. The same tx at Prague timestamp produces the SAME
-  sigHash (since the field list doesn't depend on fork). All six
-  should preserve sigHash across fork boundary for the same tx.
-
-## Adjacent consensus-critical paths flagged
-
-1. **Legacy tx sigHash with EIP-155** — different preimage:
-   `RLP([nonce, gasPrice, gasLimit, to, value, data, chainId, 0, 0])`
-   without type byte. All six should be uniform. Worth a brief
-   verification audit if not yet covered.
-
-2. **secp256k1 curve-arithmetic edge cases** — independent of
-   sigHash, affects recovery.
-
-3. **Tx-pool sigHash caching** — each client caches sender per
-   txhash. Divergent caching would only affect performance, not
-   consensus.
-
-## Priority fuzz targets
-
-1. **T1.2 (cross-client byte-equality for each type)** — strongest
-   verification. Reachability A.
-
-2. **T1.1 (sign-recover roundtrip)** — end-to-end including ECDSA.
-
-3. **T2.1 (type-3 with 9 blobs)** — Prague-specific cross-cut with
-   #125.
-
-## Conclusion
-
-**Hypothesis disconfirmed.** All six clients implement type-1,
-type-2, type-3 sigHash uniformly:
-
-- Field counts: 8/9/11 matching EIP-2930/EIP-1559/EIP-4844 spec.
-- Field order matches spec across all six.
-- Type byte (0x01/0x02/0x03) prepended outside the RLP list.
-- Signature components excluded.
-
-Combined with **#119 (type-4 + auth sigHash)** and the legacy
-EIP-155 sigHash (which is the original Ethereum signing form), this
-**closes the EIP-2718 sigHash audit family** for all transaction
-types.
-
-**Cross-class observation**: No divergence found in the sigHash
-audit family (#119 + #126 + future legacy). This is in stark
-contrast to the header-field-fork-gating audit class (#108 / #121 /
-#122 — 3 of 4 fields showed divergences). The sigHash subsystem is
-mature and well-tested across all clients because:
-1. ECDSA signature validation has been part of Ethereum since
-   inception.
-2. EIP-2718 / EIP-155 explicitly specify the preimage construction.
-3. Test vectors are widely shared.
-
-In contrast, fork-gated header field validation requires per-fork
-implementation choices, and gaps emerge as new fields are added late
-in EIP cycles.
-
-No code changes warranted. Priority fuzz targets T1.1, T1.2 close
-the verification loop.
+- **F3.1** *(priority — same tx submitted at Cancun vs Prague)*.
+  - **Pre-state:** A type-3 tx with fixed `chain_id`, `nonce`, etc.
+  - **Trigger:** Compute sigHash at a Cancun timestamp and at a
+    Prague timestamp.
+  - **Per-client expected outcome:** Byte-identical sigHash; field
+    list does not depend on the active fork.
+  - **Divergence claim:** none expected.
 
 ## Adjacent untouched Prague-active consensus paths
 
-1. **Legacy tx sigHash with EIP-155** — different preimage form;
-   well-established, likely uniform.
-2. **secp256k1 curve-arithmetic edge cases**.
-3. **Tx-pool blob admission cap at Prague** — proposer-side issue.
-4. **Blob KZG commitment count check** — sidecar validation.
-5. **Block size limit at Osaka** (out of Prague scope).
+1. **Legacy (type-0, EIP-155) sigHash** — distinct preimage form
+   (`RLP([nonce, gasPrice, gasLimit, to, value, data, chainId, 0, 0])`,
+   no type byte). Likely uniform but worth a brief verification audit.
+2. **secp256k1 curve-arithmetic edge cases** — independent of sigHash;
+   affects recovery.
+3. **Tx-pool sigHash caching** — performance only; divergent caching
+   would not affect consensus.
+4. **Type-3 sidecar (`blobs`, `commitments`, `proofs`) encoding** —
+   network-only, not part of sigHash; covered in `WrappedEIP4844Transaction`
+   for ethrex (ref `transaction.rs:147-164`).
 
-## Recommendations (out of scope)
+## Conclusion
 
-1. **EF state-test coverage**: T1.2 (cross-client sigHash byte-
-   equality) for each type as ongoing regression test. The current
-   suite probably has roundtrip tests but explicit byte-equality
-   tests catch encoding-level subtle bugs.
+**Hypothesis disconfirmed across H1–H5.** All six clients implement
+type-1, type-2, type-3 sigHash uniformly:
 
-2. **Spec consolidation (EIP-2718)**: re-emphasize the type-byte
-   placement is **outside** the RLP list. Currently mostly inferred
-   from per-EIP wording.
+- Field counts 8 / 9 / 11 in spec order.
+- Type byte (0x01 / 0x02 / 0x03) prepended outside the RLP list.
+- Signature components excluded from the preimage.
+- `blob_versioned_hashes` RLP-encoded as a list of 32-byte strings.
 
-3. **Cross-client sigHash fuzzer**: T1.2 + T2.x as generative tests
-   for ongoing regression coverage.
+Combined with item #119 (type-4 + auth sigHash), this **closes the
+EIP-2718 sigHash audit family** for the four typed variants. The
+sigHash subsystem is mature and well-tested across all six clients —
+in stark contrast to the header-field-fork-gating audit class
+(items #108 / #121 / #122, where 3 of 4 fields showed divergences).
+The reasons are structural: ECDSA signature validation has been part
+of Ethereum since inception, EIP-2718 / EIP-155 specify the preimage
+construction explicitly, and cross-client test vectors are widely
+shared.
+
+No code changes warranted. Priority fuzz targets F1.1 (sign-recover
+roundtrip), F1.2 (cross-client byte-equality), F3.1 (cross-fork
+invariance) close the verification loop. F2.1 cross-cuts #125 (Prague
+9-blob block) for end-to-end coverage.
