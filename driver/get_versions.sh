@@ -34,8 +34,11 @@ printf "%-18s %s\n" "reth" "$(version_from_describe "$ROOT/vendor/reth")"
 printf "%-18s %s\n" "revm" "$(version_from_describe "$ROOT/vendor/revm")"
 
 # ── erigon (special: build-time version injection, tags not on main) ──────────
+# Filter to versioned-release tags (`v[0-9]*`) to skip devnet/throwaway tags
+# like `glamsterdam-devnet0` that get added between audits and would otherwise
+# become the "latest" by creator-date.
 dir="$ROOT/vendor/erigon"
-latest_tag=$(git -C "$dir" tag --sort=-creatordate 2>/dev/null | head -1)
+latest_tag=$(git -C "$dir" tag --sort=-creatordate --list 'v[0-9]*' 2>/dev/null | head -1)
 if [[ -z "$latest_tag" ]]; then
     printf "%-18s %s\n" "erigon" "$(git -C "$dir" rev-parse --short HEAD)"
 else
