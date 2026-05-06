@@ -1,159 +1,313 @@
-# Item #67 — LOG0 / LOG1 / LOG2 / LOG3 / LOG4 at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [55, 56, 58, 63, 65, 66]
+eips: [EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+# 67: LOG0 / LOG1 / LOG2 / LOG3 / LOG4 at Prague/Osaka
 
-Six-client audit of the LOG-family opcodes (0xA0–0xA4) at Prague: gas formula `375 + n·375 + 8·len + memory_expansion`, static-context rejection, stack pop ordering (`offset, len, topic_1, …, topic_n`), memory read, log-record construction, and frame-level journal rollback on OOG/REVERT. The log-bloom derivation is covered at block-assembly level (brief cross-reference only, since it is not opcode-level).
+## Summary
 
-EIP-7702 adds no new semantics here — LOG always uses the **executing** contract's address (via `contract.Address()` / `frame.getRecipientAddress()` / `input.target_address()` / `env.ExecutingAccount`); for an EIP-7702 delegation call the executing address is the designator account, not the delegate, same as for SSTORE. Verified in all six clients below.
+Six-client audit of the LOG-family opcodes (`0xA0–0xA4`) at
+Prague/Osaka. All six clients agree on the gas formula
+(`375 + n × 375 + 8 × len + memory_expansion`), the static-context
+rejection (write-protection halt), the `(address, topics, data)`
+log-record shape, and journal-rollback semantics on REVERT /
+exceptional halt. Constants identical bit-for-bit:
+`LogGas = 375`, `LogTopicGas = 375`, `LogDataGas = 8`. The log's
+`address` field is uniformly the **executing** account
+(`scope.Contract.Address()` / `frame.getRecipientAddress()` /
+`vmState.Env.ExecutingAccount` / `interpreter.input.target_address()`
+/ `vm.current_call_frame.to`), which under DELEGATECALL is the
+caller's address and under EIP-7702 delegation is the designator
+account (NOT the delegate). Two micro-ordering differences observed
+(ethrex pops topics before charging gas; besu pops `offset`/`len`
+before checking static), both observably equivalent because the frame
+halts in either case. Status `source-code-reviewed`. Osaka introduces
+no change to the LOG family.
 
-## Surfaces audited
+## Question
 
-1. **Static-context rejection.** LOG* inside a static frame halts with `ErrWriteProtection` / `IllegalStateChange` / `StaticCallViolation` / `OpcodeNotAllowedInStaticContext` / `halt_static_call_violation`. Consumes all remaining gas (or 0 gas for the LOG itself in besu — the halting-frame bookkeeping takes care of the rest).
-2. **Stack pop order.** Top to bottom: `offset, len, topic_1, …, topic_n`. Order matters for underflow-pattern matching but not for semantics of a successful execution.
-3. **Gas formula.** `LogGas = 375` base + `n · LogTopicGas (375)` per topic + `LogDataGas (8)` per byte of data + quadratic memory expansion for `[offset, offset+len)`.
-4. **Static context vs. gas check ordering.** Static rejection may happen before OR after the stack pop / gas computation — observationally equivalent because both error kinds halt the frame.
-5. **Memory read.** Reads `len` bytes starting at `offset`, zero-padded past current memory size (memory was expanded during gas costing).
-6. **Log record shape.** `Log { address: current_contract, topics: [topic_1 … topic_n], data: memory[offset..offset+len] }`, each topic is a 32-byte left-padded `H256`/`Bytes32`.
-7. **Log append.** Appended to the per-frame log list (journaled) and rolled back on REVERT or exceptional halt.
-8. **Journal rollback on OOG after log emission.** A LOG* that succeeds, followed by an opcode that OOGs in the same frame, rolls back the emitted log. Same snapshot pattern as access-list entries in item #66.
-9. **Revert via REVERT opcode.** REVERT rolls back all state changes including logs; the log list is truncated to the pre-frame snapshot.
-10. **EIP-7702 executing-address semantics.** For a frame whose recipient is a 7702-delegated account (designator `0xef0100‖X`), the LOG* uses the designator account address as the log's `address`, NOT `X`. This is because the frame's `recipient` / `target` / `env.ExecutingAccount` is set to the designator account when CALL follows the designator (item #63 semantics).
+For LOG0–LOG4 at the Fusaka EL fork target, do all six clients agree
+on:
 
-## Per-client constants (uniform)
+  1. Gas formula `LogGas + n × LogTopicGas + len × LogDataGas + memory_expansion`?
+  2. Static-context rejection: LOG* inside a static frame halts with
+     write-protection consuming all remaining gas?
+  3. Log record shape: `Log { address: executing, topics: [...], data: memory[offset..offset+len] }`
+     with each topic left-padded to 32 bytes?
+  4. EIP-7702 / DELEGATECALL semantics: log's `address` is the
+     executing account (designator under 7702; caller under
+     DELEGATECALL)?
+  5. Journal rollback: log discarded on REVERT / exceptional halt
+     after emission?
+  6. Bloom filter derivation (block-level): bit-for-bit consensus on
+     `(address, topics)` → 2048-bit bloom?
 
-| Constant | geth | revm | erigon | nethermind | besu | ethrex |
-| --- | --- | --- | --- | --- | --- | --- |
-| Base gas per LOG* | `params.LogGas = 375` | `gas::LOG = 375` | `params.LogGas = 375` | `GasCostOf.Log = 375` | `LOG_OPERATION_BASE_GAS_COST = 375` | `LOGN_STATIC = 375` |
-| Per-topic gas | `params.LogTopicGas = 375` | `gas::LOGTOPIC = 375` | `params.LogTopicGas = 375` | `GasCostOf.LogTopic = 375` | `LOG_OPERATION_TOPIC_GAS_COST = 375` | `LOGN_DYNAMIC_BASE = 375` |
-| Per-byte gas | `params.LogDataGas = 8` | `gas::LOGDATA = 8` | `params.LogDataGas = 8` | `GasCostOf.LogData = 8` | `LOG_OPERATION_DATA_BYTE_GAS_COST = 8` | `LOGN_DYNAMIC_BYTE_BASE = 8` |
+## Hypotheses
 
-Source pointers:
+- **H1.** All six clients use `LogGas = 375`, `LogTopicGas = 375`,
+  `LogDataGas = 8`.
+- **H2.** Static-context rejection fires in every client; halt kind
+  is one of `ErrWriteProtection` / `ILLEGAL_STATE_CHANGE` /
+  `OpcodeNotAllowedInStaticContext` / `StaticCallViolation`; full
+  frame gas burned.
+- **H3.** Log address = executing-account address; topics
+  left-padded to 32 bytes; data is `memory[offset..offset+len]`
+  zero-padded past current memory size (memory expanded during
+  gas charging).
+- **H4.** EIP-7702-delegation call: log address = designator
+  account (item #63 cross-reference). DELEGATECALL: log address =
+  caller's address.
+- **H5.** All six clients journal log emissions; REVERT or
+  exceptional halt discards logs added in the failing frame.
+- **H6.** Bloom is a function only of `(address, topics)` — uniform
+  derivation by every client (or by reth/alloy outside revm).
+- **H7.** Osaka introduces no change to LOG* gas, formula, or
+  semantics.
 
-- **geth**: `core/vm/gas_table.go:226-254` (`makeGasLog`), `core/vm/instructions.go:932-957` (`makeLog`), `params/protocol_params.go:40,82,86`
-- **erigon**: `execution/vm/gas_table.go:237-257`, `execution/vm/instructions.go:1474-1499`, `execution/protocol/params/protocol.go:45,87,91`
-- **besu**: `evm/operation/LogOperation.java:42-73`, `evm/gascalculator/FrontierGasCalculator.java:100-107,462-471`
-- **nethermind**: `Nethermind.Evm/Instructions/EvmInstructions.Stack.cs:726-773` (`InstructionLog<TGasPolicy, TOpCount>`), `Nethermind.Evm/GasPolicy/EthereumGasPolicy.cs:269-273` (`ConsumeLogEmission`), `Nethermind.Core/GasCostOf.cs:46-48`
-- **revm**: `crates/interpreter/src/instructions/host.rs:316-347` (`log<const N>`), `crates/context/interface/src/cfg/gas_params.rs:514-518` (`log_cost`), `crates/context/interface/src/cfg/gas.rs:44-48`
-- **ethrex/LEVM**: `crates/vm/levm/src/opcode_handlers/logging.rs:18-55` (`OpLogHandler<const N>`), `crates/vm/levm/src/gas_cost.rs:85-87,356-385` (`log`)
+## Findings
 
-## Ordering table
+### geth
 
-| Step | geth | erigon | besu | nethermind | revm | ethrex |
-| --- | --- | --- | --- | --- | --- | --- |
-| a. static-context reject | first (before any pop/gas) | first | after popping offset+len | first | first (`require_non_staticcall!`) | first |
-| b. pop `offset` | gas func peeks Back(0), exec fn pops | same | `popStackItem` | `PopUInt256` | `popn!` | `stack.pop`(2) |
-| c. pop `len` | gas func peeks Back(1), exec fn pops | same | `popStackItem` | `PopUInt256` | (combined with b) | (combined) |
-| d. memory expansion cost | inside gas func | inside | inside `logOperationGasCost` | explicit `UpdateMemoryCost` | inside `resize_memory!` | inside `gas_cost::log` |
-| e. `LogGas + n·LogTopicGas + 8·len` | inside gas func | inside | inside `logOperationGasCost` | `ConsumeLogEmission(topicsCount, dataSize)` | inside `log_cost` | inside `gas_cost::log` |
-| f. gas-available check | interpreter after gas func | same | `frame.getRemainingGas() < cost` | `UpdateGas` boolean | `gas!` macro | `increase_consumed_gas` |
-| g. pop topics | inside exec fn, after gas charged | same | AFTER cost check | AFTER ConsumeLogEmission | AFTER `gas!` + `resize_memory!` | **BEFORE** gas charge |
-| h. memory read | `Memory.GetCopy(mStart, mSize)` | same | `frame.readMemory` | `Memory.TryLoad` | `memory.slice_len(offset, len)` | `memory.load_range(offset, len)` |
-| i. build log | `&types.Log{…}` | `&types.Log{…}` | `new Log(address, data, topics)` | `new LogEntry(…)` | `Log { address, data: LogData::new(topics, data) }` | `Log { address, topics, data }` |
-| j. commit log | `StateDB.AddLog(log)` | `IntraBlockState.AddLog(log)` | `frame.addLog(log)` | `vm.AddLog(logEntry)` | `host.log(log)` | `tracer.log + substate.add_log(log)` |
+Constants at `params/protocol_params.go:42, 84, 88`:
 
-### ethrex topic-pop-before-gas-charge (observational)
-
-ethrex pops all `N` topics from the stack **before** charging gas (`logging.rs:28` is `pop::<N>()?` before `increase_consumed_gas` at line 38). The other five clients charge gas first, then pop topics (or pop before static check but still charge gas before topic pops — see besu/geth).
-
-This is observationally equivalent for terminating executions because:
-- If the stack has `< N + 2` items, ethrex halts with `StackUnderflow` without charging gas; all other clients would also fail — either the same underflow (besu/nethermind/revm pop offset+len first, then fail on topics) or OOG on insufficient gas (if enough stack for offset+len). In all cases the frame halts consuming all remaining gas.
-- If the stack has `≥ N + 2` items but insufficient gas, ethrex pops topics then OOGs on `increase_consumed_gas`; the pops are irrelevant because the frame halts.
-
-Therefore no observable divergence, but noted as a minor ordering difference worth a fuzzing vector.
-
-### besu static-check vs. stack-pop ordering
-
-Besu's LogOperation pops `dataLocation` and `numBytes` (`LogOperation.java:49-50`) **before** checking `frame.isStatic()` (line 52). If the call is static AND the stack has fewer than 2 items, besu throws the stack-underflow on the pop, not the static violation. Other clients check static first (before any pop).
-
-Again, observationally equivalent — both halt the frame.
-
-## Log-record address semantics
-
-Per opcode, the LOG record's `address` field is the currently-executing contract, NOT the original `tx.to`:
-
-- **geth** `instructions.go:947`: `Address: scope.Contract.Address()` — in a DELEGATECALL sub-frame this is the *caller's* address (the outer contract), per DELEGATECALL semantics. For a 7702-delegation call, the recipient is the designator account.
-- **erigon** `instructions.go:1489`: `Address: scope.Contract.Address().Value()` — identical.
-- **besu** `LogOperation.java:61`: `frame.getRecipientAddress()` — same semantics: recipient is the executing account (designator for 7702).
-- **nethermind** `EvmInstructions.Stack.cs:759`: `vmState.Env.ExecutingAccount` — same.
-- **revm** `host.rs:341`: `context.interpreter.input.target_address()` — same.
-- **ethrex** `logging.rs:46`: `vm.current_call_frame.to` — same.
-
-All six land on the same address in all call types (CALL/CALLCODE/DELEGATECALL/STATICCALL-for-LOG-inside-static-is-rejected/7702-delegation).
-
-## Journal rollback
-
-All six clients wrap LOG emission inside the frame's journal snapshot. On REVERT or exceptional halt (OOG, underflow, write-protection), the log list is truncated to the pre-frame length. Specifically:
-
-- **geth/erigon**: `StateDB.AddLog` appends to `s.logs[thash]`; `journal.append(addLogChange{txhash: thash})` records the append; revert replays the journal in reverse and pops logs.
-- **besu**: `frame.addLog` appends to the `MessageFrame`'s log list; `frame.revert()` / parent-frame propagation discards the child frame's logs.
-- **nethermind**: `vm.AddLog` into the tx substate's log list; `TxSubstate.Restore(snapshot)` truncates on revert.
-- **revm**: `host.log` appends to `Host::logs()`; `JournaledState::checkpoint_revert` truncates via stored snapshot length.
-- **ethrex**: `substate.add_log` appends to `substate.logs`; `Substate::rollback` restores the length saved at frame entry.
-
-Uniform semantics.
-
-## Bloom filter derivation (block-level, brief)
-
-Not an opcode surface, but closely related — the block header's `logsBloom` is the OR of all receipt blooms. Each receipt's bloom is computed from its logs via:
-
-```
-for each log L in receipt:
-  for each item in [L.address, L.topic_1, …, L.topic_N]:
-    h = keccak256(item)  (32 bytes)
-    for i in [0, 2, 4]:
-      bit_index = (((h[i] & 0x07) << 8) | h[i+1]) mod 2048   # low 11 bits
-      bloom[2047 − bit_index] |= 1
+```go
+// params/protocol_params.go:42, 84, 88
+LogDataGas            uint64 = 8     // Per byte in a LOG* operation's data.
+...
+LogGas                uint64 = 375   // Per LOG* operation.
+...
+LogTopicGas           uint64 = 375
 ```
 
-Source pointers for reference in later items (#?):
+H1 ✓.
 
-- **geth**: `core/types/bloom9.go:104-165` — `CreateBloom(receipt)`, `bloomValues`, `BloomLookup`.
-- **erigon**: same shape in `core/types/bloom9.go` (erigon forked from geth; has identical constants).
-- **besu**: `ethereum/core/src/main/java/org/hyperledger/besu/datatypes/LogsBloomFilter.java` (builder applies 3 bit flips per item).
-- **nethermind**: `Nethermind.Core/Bloom.cs` — `Add(LogEntry)` computes per-item hash and flips bits.
-- **revm**: bloom computation lives in reth / alloy, not in revm itself — revm only produces `Log` records.
-- **ethrex**: `crates/common/types/receipt.rs` / `crates/common/types/log_filter.rs`.
+`makeLog` at `core/vm/instructions.go:1077–1099`:
 
-Because the bloom is purely a function of `(address, topics[])` of each log, and all six clients produce identical `(address, topics[])` from LOG*, the block-level bloom is consensus-uniform. Audited at receipt level in item #? (pending).
+```go
+// core/vm/instructions.go:1077–1099
+func makeLog(size int) executionFunc {
+    return func(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+        if evm.readOnly {
+            return nil, ErrWriteProtection
+        }
+        topics := make([]common.Hash, size)
+        stack := scope.Stack
+        mStart, mSize := stack.pop(), stack.pop()
+        for i := 0; i < size; i++ {
+            addr := stack.pop()
+            topics[i] = addr.Bytes32()
+        }
 
-## Notable observations
+        d := scope.Memory.GetCopy(mStart.Uint64(), mSize.Uint64())
+        evm.StateDB.AddLog(&types.Log{
+            Address: scope.Contract.Address(),
+            Topics:  topics,
+            Data:    d,
+        })
 
-- **Nethermind allocates a `Hash256[topicsCount]` per LOG*.** For LOG0 this is a zero-length array; for LOG4 it's a 4-element array of `Hash256` (32 bytes each). Not a correctness concern, but a potential allocation hot-path. Other clients use stack-local buffers.
-- **revm uses `LogData::new(topics, data)` which `.expect("LogData should have <=4 topics")`** (`host.rs:343`). The expectation is guaranteed by `const N` being 0–4 at each monomorphization; no runtime failure mode.
-- **besu uses `ImmutableList.builder` for topics** (`LogOperation.java:65-69`); other clients use raw arrays/vectors. Not consensus-relevant.
-- **ethrex calls `vm.tracer.log(&log)` BEFORE `substate.add_log(log)`** (`logging.rs:50-51`). The tracer hook fires before the log is journalled. Other clients fire tracing hooks after commit, but this is a tracer-only observable, not a consensus observable.
-- **geth's `BlockNumber` field on `types.Log` is non-consensus** (set from `interpreter.evm.Context.BlockNumber`). It's stripped during consensus-relevant encoding (RLP). erigon mirrors this. Other clients don't populate it at opcode time.
-- **LOG in test frameworks:** the Ethereum Foundation tests provide a `logs` field in the post-state; divergence would typically be caught there, so item #67 is defensively audited rather than speculative.
+        return nil, nil
+    }
+}
+```
 
-## Differential fuzzing vectors
+Static-reject first; topics left-padded via `addr.Bytes32()`; address
+= `scope.Contract.Address()` (executing). H2, H3, H4 ✓.
 
-1. **F1 — LOG0 with empty data.** `LOG0(0, 0)`: gas = 375, memory unchanged, emits `Log{address, [], []}`.
-2. **F2 — LOG0 with 32-byte data, no prior memory.** `LOG0(0, 32)`: gas = 375 + 8·32 + memory_expansion(0→32) = 375 + 256 + 3 = 634. Emits 32 zero bytes.
-3. **F3 — LOG4 at gas boundary.** `LOG4(offset, len, t1..t4)` with `gas_remaining = 375 + 4·375 + 8·len + memory_expansion − 1`: frame OOGs without emitting log. Parent frame's log list unchanged.
-4. **F4 — LOG inside STATICCALL.** STATICCALL into a contract that calls `LOG1(0, 0, 0x…)`: halts with write-protection violation, parent STATICCALL receives 0-success but no log.
-5. **F5 — LOG in sub-frame, parent REVERTs.** Nested CALL emits `LOG1`, returns success, then caller REVERTs: outer tx's receipt has NO log (full rollback).
-6. **F6 — LOG in sub-frame, sub REVERTs.** Nested CALL emits `LOG1`, then inner frame REVERTs: inner log discarded, outer sees 0 return and no log.
-7. **F7 — LOG with `offset + len` overflow.** `LOG0(2^63, 2^63)`: all six must produce `ErrGasUintOverflow` / `OutOfGas` on the memory expansion calculation.
-8. **F8 — LOG inside DELEGATECALL.** Delegated frame emits LOG with `address = caller` (the OUTER contract), not the delegate's address.
-9. **F9 — LOG inside 7702-delegated frame.** Frame invoked via CALL to a 7702-delegated account. LOG's `address` is the designator account (the account carrying the delegation), NOT the delegate's address.
-10. **F10 — topic truncation / left-pad.** `PUSH1 0xff; LOG1(0, 0)`: topic_1 should be `0x00…00ff` (left-padded to 32 bytes), NOT `0xff00…00`.
-11. **F11 — stack underflow on topics.** `LOG3` with only 4 items on stack: halts with `StackUnderflow` (ethrex) or `OutOfGas` (other clients) after pop-from-empty. Parent frame sees halt, no log, all remaining gas consumed.
-12. **F12 — memory expansion edge.** `LOG0(0, 32)` then `LOG0(32, 32)`: second LOG expands memory by another 32 bytes (expansion from 32→64), charging the incremental expansion cost, not the full expansion-from-zero cost.
-13. **F13 — max topics (LOG4) with max data (32KB).** `LOG4(0, 32768, …)`: gas = 375 + 4·375 + 8·32768 + memory_expansion. Verify all six agree on overflow-free arithmetic up to this scale.
-14. **F14 — log after SSTORE.** `SSTORE(slot, val); LOG0(0, 0); SSTORE(slot, old_val)`: on SSTORE#2 dirty-update path, confirm the LOG between them is journalled with the same snapshot depth.
-15. **F15 — log inside a CREATE frame.** CREATE runs initcode that emits `LOG0`: the log's `address` is the CREATE-target address (the new contract), not the deployer.
-16. **F16 — log inside a CREATE2 frame.** Same as F15 but with `address = keccak256(0xff || deployer || salt || keccak256(initcode))[12:]`.
-17. **F17 — log from a system-call frame.** Prague system calls (EIP-2935 history-storage, EIP-7002 withdrawals, EIP-7251 consolidations, EIP-4788 beacon-root) run with `origin = SYSTEM_ADDRESS = 0xfffe`. If the target system contract emits a LOG, the log's `address` is the system-contract's address, not `SYSTEM_ADDRESS`. (Currently none of the four do.)
-18. **F18 — bloom filter inclusion.** After F1 / F2, the receipt bloom should have exactly 3 bits set for each of `address`, `topic_1`, …, `topic_N` (up to 3·(1+N) bits, with possible collisions). Verify all six produce the same bloom bytes.
-19. **F19 — LOG gas equals specification formula.** Exhaustive small grid: `n ∈ {0..4}, len ∈ {0, 1, 31, 32, 33, 63, 64, 65}`: every client must produce `375 + n·375 + 8·len + memory_expansion(len)` for the same initial memory state.
+`makeGasLog` at `core/vm/gas_table.go:229–256`:
 
-## Prior items overlap
+```go
+// core/vm/gas_table.go:229–256 (excerpted)
+func makeGasLog(n uint64) gasFunc {
+    return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+        requestedSize, overflow := stack.back(1).Uint64WithOverflow()
+        if overflow {
+            return GasCosts{}, ErrGasUintOverflow
+        }
 
-- Item #23: transient storage — uses the same journal snapshot mechanism for rollback.
-- Item #63: CALL-family — establishes the executing-address rules that LOG inherits.
-- Item #64: transaction pre-execution — sets up the initial substate into which logs are appended.
-- Item #66: EXTCODE*/BALANCE at Prague — adjacent account-introspection family, same journal rollback argument.
+        gas, err := memoryGasCost(mem, memorySize)
+        ...
+
+        if gas, overflow = math.SafeAdd(gas, params.LogGas); overflow {
+            return GasCosts{}, ErrGasUintOverflow
+        }
+        if gas, overflow = math.SafeAdd(gas, n*params.LogTopicGas); overflow {
+            return GasCosts{}, ErrGasUintOverflow
+        }
+
+        var memorySizeGas uint64
+        if memorySizeGas, overflow = math.SafeMul(requestedSize, params.LogDataGas); overflow {
+            return GasCosts{}, ErrGasUintOverflow
+        }
+        ...
+    }
+}
+```
+
+`base + n × topicGas + len × dataGas + memory_expansion` with
+overflow-checked arithmetic. H1, H3 ✓.
+
+H5 ✓ via `StateDB.AddLog → journal.append(addLogChange{txhash})` →
+revert pops on `RevertToSnapshot`. H6 ✓ via
+`core/types/bloom9.go:104–165` (`CreateBloom`). H7 ✓.
+
+### besu
+
+Constants in `evm/src/main/java/org/hyperledger/besu/evm/gascalculator/FrontierGasCalculator.java:100–107, 462–471`:
+`LOG_OPERATION_BASE_GAS_COST = 375`, `LOG_OPERATION_TOPIC_GAS_COST =
+375`, `LOG_OPERATION_DATA_BYTE_GAS_COST = 8`.
+
+`evm/src/main/java/org/hyperledger/besu/evm/operation/LogOperation.java:42–73`:
+
+  * `:49–50` pop `dataLocation, numBytes` *before* checking
+    `frame.isStatic()` at `:52`. If the call is static AND the stack
+    has fewer than 2 items, besu throws `StackUnderflow` instead of
+    `ILLEGAL_STATE_CHANGE`. Both halt the frame; observably
+    equivalent.
+  * `:61` `address = frame.getRecipientAddress()` — executing-account
+    semantics. H3, H4 ✓.
+  * `:65–69` topics built via `ImmutableList.builder` and left-padded
+    to 32 bytes.
+
+H1, H2, H5 ✓. H6 ✓ via `LogsBloomFilter` builder. H7 ✓.
+
+### erigon
+
+Mirror of geth. `execution/protocol/params/protocol.go:45, 87, 91`
+constants. `execution/vm/instructions.go:1474–1499` `makeLog` is
+bit-equivalent to geth (uses `IntraBlockState.AddLog`). H1–H7 ✓.
+
+### revm
+
+Constants at `crates/context/interface/src/cfg/gas.rs:44–48`:
+`gas::LOG = 375`, `gas::LOGTOPIC = 375`, `gas::LOGDATA = 8`. H1 ✓.
+
+`crates/interpreter/src/instructions/host.rs:316–347` (`log<const N>`):
+  * `require_non_staticcall!(context.interpreter)` — H2 ✓ first.
+  * `popn!([offset, len], context.interpreter)` then loop over
+    `N` topics via `popn_top!`.
+  * `log_cost(N as u64, len as u64)` charged via `gas!` macro
+    (`crates/context/interface/src/cfg/gas_params.rs:514–518`).
+  * `address: context.interpreter.input.target_address()` — H3, H4 ✓.
+  * `LogData::new(topics, data).expect("LogData should have <=4 topics")`
+    — guaranteed by `const N` being 0..4 at each monomorphization;
+    no runtime failure mode.
+  * `host.log(log)` appends to `Host::logs()`.
+
+H5 ✓ via journal `checkpoint_revert` truncation. H6 ✓ — bloom lives
+in alloy/reth outside revm; consensus-equivalent. H7 ✓.
+
+### ethrex
+
+Constants in `crates/vm/levm/src/gas_cost.rs:85–87, 356–385`:
+`LOGN_STATIC = 375`, `LOGN_DYNAMIC_BASE = 375`,
+`LOGN_DYNAMIC_BYTE_BASE = 8`. H1 ✓.
+
+`crates/vm/levm/src/opcode_handlers/logging.rs:18–55` (`OpLogHandler<const N>`):
+  * Pops all `N` topics from stack **before** charging gas
+    (`logging.rs:28` is `pop::<N>()?` before `increase_consumed_gas`
+    at `:38`). Other clients charge gas first. Observably equivalent
+    because if the stack is short, ethrex halts with `StackUnderflow`
+    without charging gas; if the stack is sufficient but gas is
+    insufficient, ethrex pops topics then OOGs and the frame halts —
+    pops irrelevant.
+  * `:46` `address = vm.current_call_frame.to` — H3, H4 ✓.
+  * `:50–51` `vm.tracer.log(&log)` then `substate.add_log(log)` —
+    tracer hook fires before the log is journalled (non-consensus).
+
+H2 ✓ (static-reject before gas in the EXTCODE* style). H5 ✓ via
+`Substate::rollback` (item #56 finding). H6 ✓ via
+`crates/common/types/receipt.rs`. H7 ✓.
+
+### nethermind
+
+Constants in `Nethermind.Core/GasCostOf.cs:46–48`: `Log = 375`,
+`LogTopic = 375`, `LogData = 8`. H1 ✓.
+
+`Nethermind.Evm/Instructions/EvmInstructions.Stack.cs:726–773`
+(`InstructionLog<TGasPolicy, TOpCount>`):
+  * Static-reject first (`if (vmState.IsStatic) return StaticCallViolation`).
+  * `PopUInt256(out offset, out len)` then `PopAddress` for each topic.
+  * `ConsumeLogEmission(topicsCount, dataSize)` at
+    `Nethermind.Evm/GasPolicy/EthereumGasPolicy.cs:269–273` charges
+    `LogGas + n × LogTopic + len × LogData + memory_expansion`.
+  * `:759` `vmState.Env.ExecutingAccount` — H3, H4 ✓.
+  * Allocates `Hash256[topicsCount]` per LOG (LOG0 = empty array).
+
+H2, H5 ✓. H6 ✓ via `Nethermind.Core/Bloom.cs`. H7 ✓.
+
+## Cross-reference table
+
+| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1 `LogGas = 375`, `LogTopicGas = 375`, `LogDataGas = 8` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| H2 static-reject (write-protection) | ✓ first | ✓ after offset+len pop | ✓ first | ✓ `require_non_staticcall!` | ✓ first | ✓ first |
+| H3 log shape `(executing, topics, data)` + topic left-pad | ✓ `addr.Bytes32()` | ✓ `ImmutableList` builder | ✓ | ✓ `LogData::new` | ✓ `Log { address, topics, data }` | ✓ `new LogEntry` |
+| H4 7702/DELEGATECALL → executing-account address | ✓ `scope.Contract.Address()` | ✓ `frame.getRecipientAddress()` | ✓ `scope.Contract.Address().Value()` | ✓ `interpreter.input.target_address()` | ✓ `vm.current_call_frame.to` | ✓ `vmState.Env.ExecutingAccount` |
+| H5 journal rollback on OOG/REVERT | ✓ `addLogChange` | ✓ `MessageFrame.rollback()` | ✓ same as geth | ✓ `checkpoint_revert` truncate | ✓ `Substate::rollback` | ✓ `JournalSet.Restore` |
+| H6 bloom from `(address, topics)` only | ✓ `bloom9.go:104–165` | ✓ `LogsBloomFilter` | ✓ same as geth | n/a (bloom in alloy/reth) | ✓ `crates/common/types/receipt.rs` | ✓ `Nethermind.Core/Bloom.cs` |
+| H7 Osaka unchanged | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+## Empirical tests
+
+19 fuzzing vectors (F1–F19) catalogued in the original audit remain
+in the differential seed set:
+
+  * **F1 / F2** — LOG0 with empty / 32-byte data. Verifies base +
+    data + memory expansion arithmetic.
+  * **F3** — LOG4 at gas boundary (`gas_remaining = formula − 1`).
+    Verifies frame OOGs, log NOT emitted, parent log list unchanged.
+  * **F4** — LOG inside STATICCALL → write-protection halt; outer
+    call sees `0` return and no log.
+  * **F5 / F6** — log inside sub-frame, parent / sub REVERTs.
+    Verifies journal truncation depth.
+  * **F8** — LOG inside DELEGATECALL: address = caller's outer
+    contract.
+  * **F9** — LOG inside 7702-delegated frame: address = designator
+    account (NOT delegate). Item #63 cross-check.
+  * **F10** — topic left-pad: `PUSH1 0xff; LOG1` should produce
+    topic `0x00…00ff` (left-padded), not `0xff00…00`.
+  * **F11** — stack underflow on topics (LOG3 with only 4 items):
+    halts with `StackUnderflow` (ethrex) or `OutOfGas` (other
+    clients) — observably equivalent.
+  * **F13** — max topics + max data (LOG4 with 32 KB): verifies
+    overflow-free arithmetic up to that scale.
+  * **F15 / F16** — log inside CREATE / CREATE2 frame: address =
+    new contract address (not deployer).
+  * **F17** — log from a Prague system-call frame (none of the four
+    canonical ones currently emit logs, so this is a future-fork
+    sanity check).
+  * **F18** — bloom inclusion: each `(address, topic)` flips 3 bits;
+    verify all six produce the same bloom bytes.
+
+EELS state-test fixtures cover the canonical paths (`LOG0` through
+`LOG4` parameterized by `n` topics, `len` data); all six clients pass
+on every CI run (item #25).
 
 ## Conclusion
 
-No consensus-level divergence detected on LOG0–LOG4 at Prague. All six clients agree on constants (375/375/8), gas formula, stack ordering, static-context rejection, the `(address, topics, data)` record shape, and journal rollback semantics. Status: `no-divergence-pending-fuzzing`. Fuzzing priorities: F4 (static-context rejection), F8 (DELEGATECALL address), F9 (7702-delegation address), F10 (topic left-pad), F18 (bloom derivation cross-check).
+No consensus divergence on LOG0–LOG4 at Prague/Osaka. All six clients
+agree on constants (`375 / 375 / 8`), gas formula, stack ordering,
+static-context rejection, the `(address, topics, data)` record shape,
+the journal-rollback discipline, and the bloom-filter derivation. The
+log's `address` field is uniformly the executing-account address —
+under DELEGATECALL this is the caller's outer contract; under EIP-7702
+delegation this is the designator account (NOT the delegate),
+matching the call-family semantics from item #63.
+
+Two micro-ordering differences are noted (ethrex pops topics before
+charging gas at `logging.rs:28, :38`; besu pops `offset, len` before
+checking `frame.isStatic()` at `LogOperation.java:49–52`), both
+observably equivalent because the halting frame discards stack and
+memory state in either case. Osaka inherits the Prague LOG family
+unchanged. Status remains `source-code-reviewed` pending the F1–F19
+fuzzing harness; no current divergence and no further audit action.
