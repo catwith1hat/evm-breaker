@@ -1,366 +1,454 @@
-# Item #133 — EIP-7702 PER_AUTH_BASE_COST / PER_EMPTY_ACCOUNT_COST gas constants at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [99, 119]
+eips: [EIP-7702, EIP-8037]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.** **Cross-cut with #99 noted.**
+# 133: EIP-7702 PER_AUTH_BASE_COST / PER_EMPTY_ACCOUNT_COST gas constants at Prague
 
-**Builds on:** items #82, #93, #99, #100, #101, #102, #103, #109,
-#110, #111, #113, #119.
+## Summary
 
-**Prague-active.** Direct gas accounting impact on type-4 transactions.
+EIP-7702 type-4 transactions charge intrinsic gas per authorization
+tuple via two interlocking constants:
+
+- `PER_EMPTY_ACCOUNT_COST = 25000` — billed per tuple at intrinsic
+  computation.
+- `PER_AUTH_BASE_COST = 12500` — used to compute the refund: if the
+  authority already exists in the trie, refund
+  `PER_EMPTY_ACCOUNT_COST − PER_AUTH_BASE_COST = 12500`.
+
+A divergence in either constant or in the fork-gating between
+EIP-7702 (Prague) and EIP-8037 (Amsterdam, which lowers
+`PER_AUTH_BASE_COST` to 7500) would produce different intrinsic gas
+or different refund amounts across clients on the same type-4 tx.
+
+All six audited clients (Fusaka checkouts) implement the EIP-7702
+constants identically at Prague, with consistent refund of 12500 per
+existing authority. ethrex names its constant `PER_AUTH_BASE_COST`
+but holds the EIP-8037 value 7500 in it (used only on the Amsterdam
+branch); Prague refunds use a separately-named
+`REFUND_AUTH_PER_EXISTING_ACCOUNT = 12500` constant — naming-only
+quirk, behaviour is correct. Hypothesis disconfirmed.
 
 ## Question
 
 Per EIP-7702:
-- **PER_EMPTY_ACCOUNT_COST = 25000**: charged at intrinsic gas
-  computation for each authorization tuple in the auth list.
-- **PER_AUTH_BASE_COST = 12500**: the base cost per processed
-  authorization (used to compute the refund).
-- **Refund**: if authority exists in the trie, add
-  `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST = 12500` to the global
-  refund counter.
 
-Net effect:
-- Authority does NOT exist (creating new account): cost = 25000.
-- Authority exists (just delegating): cost = 25000 - 12500 = 12500.
+- `PER_EMPTY_ACCOUNT_COST = 25000` is added to intrinsic gas for
+  every entry in the `authorization_list`.
+- `PER_AUTH_BASE_COST = 12500` is used in the refund formula. After
+  processing each authorization, **if the authority already exists
+  in the state trie**, the global refund counter is increased by
+  `PER_EMPTY_ACCOUNT_COST − PER_AUTH_BASE_COST = 12500`.
 
-EIP-8037 (post-Prague Amsterdam fork) reduces PER_AUTH_BASE_COST
-from 12500 to 7500 and reorganizes regular vs state gas. **At Prague,
-the EIP-7702 values apply, NOT EIP-8037's.**
+Net cost:
 
-The S33 hypothesis: *Implementations may differ in (1) the constant
-values, (2) the fork-gating between EIP-7702 and EIP-8037, or (3) the
-refund condition (which "exists" predicate fires).*
+| Authority status | Intrinsic | Refund | Net |
+|---|---|---|---|
+| Does not exist (creating account) | 25000 | 0     | 25000 |
+| Exists (just delegating)          | 25000 | 12500 | 12500 |
 
-**Consensus relevance**: a divergence in either constant or the gating
-causes type-4 tx gas to differ across clients on the same input.
+EIP-8037 (post-Prague Amsterdam fork) changes
+`PER_AUTH_BASE_COST` to 7500 and reorganizes the auth charge into
+"regular gas" + "state gas" buckets. **At Prague, EIP-7702 values
+apply, not EIP-8037's.**
+
+Implementations could differ on (1) the constant values, (2) the
+fork-gating between EIP-7702 and EIP-8037, or (3) the "authority
+exists" predicate that drives the refund — which inherits any
+divergence from the EIP-161 empty-account audit (item #99).
+
+Consensus relevance: a divergence in either constant or in the
+fork-gate causes type-4 tx gas to differ across clients on the same
+input, splitting the chain on any block containing such a tx.
 
 ## Hypotheses
 
 - **H1.** All six have `PER_EMPTY_ACCOUNT_COST = 25000`.
-- **H2.** All six have `PER_AUTH_BASE_COST = 12500` at Prague (NOT
-  the EIP-8037 value 7500).
-- **H3.** All six refund 12500 per existing-authority.
-- **H4.** All six fork-gate EIP-8037's reduced cost behind Amsterdam
-  activation.
+- **H2.** All six have `PER_AUTH_BASE_COST = 12500` at Prague (the
+  EIP-7702 value, not the EIP-8037 value 7500).
+- **H3.** All six refund 12500 per existing-authority at Prague.
+- **H4.** The EIP-7702 → EIP-8037 transition is fork-gated to
+  Amsterdam in every client that has EIP-8037 plumbing.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence at Prague.** **#99
-cross-cut**: the refund condition uses each client's "authority
-exists" predicate, which itself diverges per #99 (3-vs-3 split on
-EIP-161 empty-account semantics).
+### geth
 
-### geth (`params/protocol_params.go:37, 102` +
-`core/state_transition.go:114, 653`)
+Constants at `params/protocol_params.go:37, 102`:
 
-Constants:
 ```go
-CallNewAccountGas    uint64 = 25000  // line 37 — = PER_EMPTY_ACCOUNT_COST
-TxAuthTupleGas       uint64 = 12500  // line 102 — = PER_AUTH_BASE_COST
+CallNewAccountGas uint64 = 25000  // Paid for CALL when the destination address didn't exist prior.
+TxAuthTupleGas    uint64 = 12500  // Per auth tuple code specified in EIP-7702
 ```
 
-Intrinsic gas (line 113-115):
+Intrinsic gas at `core/state_transition.go:113-115`
+(in `IntrinsicGas`):
+
 ```go
 if authList != nil {
-    gas += uint64(len(authList)) * params.CallNewAccountGas  // 25000 per tuple
+    gas += uint64(len(authList)) * params.CallNewAccountGas   // 25000 per tuple
 }
 ```
 
-Refund on existing authority (line 653):
+Refund on existing authority at `core/state_transition.go:654` (in
+the EIP-7702 processing loop):
+
 ```go
-st.state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)  // 25000 - 12500 = 12500
+st.state.AddRefund(params.CallNewAccountGas - params.TxAuthTupleGas)
+// = 25000 - 12500 = 12500
 ```
 
+geth reuses the legacy `CallNewAccountGas = 25000` constant
+(originally introduced for EIP-2929's "call to new account"
+charge); the value is numerically identical to EIP-7702's
+`PER_EMPTY_ACCOUNT_COST`. No EIP-8037 constants present yet.
 ✓ H1, H2, H3.
 
-Note: geth reuses the `CallNewAccountGas = 25000` constant (originally
-EIP-2929's "call to new account" cost). Numerically identical to
-EIP-7702's PER_EMPTY_ACCOUNT_COST. Different name, same value.
+### besu
 
-### erigon (`execution/protocol/params/protocol.go:203-204, 218`)
-
-```go
-PerEmptyAccountCost = 25000  // line 203 — EIP-7702
-PerAuthBaseCost     = 12500  // line 204 — EIP-7702
-PerAuthBaseCostEIP8037 = 7_500  // line 218 — EIP-8037 (Amsterdam)
-```
-
-Intrinsic gas computation at `mdgas/intrinsic_gas.go:160-189`:
-- `if args.IsEIP8037`: uses `PerAuthBaseCostEIP8037 = 7500` (regular) +
-  state gas separately.
-- `else`: uses `PerEmptyAccountCost = 25000` per tuple.
-
-Refund at `txn_executor.go:785, 794`:
-```go
-// 6. Add PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST gas to the global
-//    refund counter if authority exists in the trie.
-st.state.AddRefund(params.PerEmptyAccountCost - params.PerAuthBaseCost)  // 12500
-```
-
-✓ H1, H2, H3, H4.
-
-erigon explicitly names both EIP-7702 and EIP-8037 constants
-separately. The fork gate is `args.IsEIP8037` (Amsterdam activation).
-At Prague, EIP-7702 values apply.
-
-### besu (`evm/.../gascalculator/PragueGasCalculator.java:55, 60-65` +
-`datatypes/.../CodeDelegation.java:28`)
+`datatypes/.../CodeDelegation.java:28`:
 
 ```java
-// CodeDelegation.java:
 long PER_AUTH_BASE_COST = 12_500L;
+```
 
-// PragueGasCalculator.java:
-this.existingAccountGasRefund = newAccountGasCost() - CodeDelegation.PER_AUTH_BASE_COST;
-// = 25000 - 12500 = 12500
+Wired into `evm/.../gascalculator/PragueGasCalculator.java:51-64`:
+
+```java
+protected PragueGasCalculator(final int maxPrecompile) {
+    super(maxPrecompile);
+    this.existingAccountGasRefund = newAccountGasCost() - CodeDelegation.PER_AUTH_BASE_COST;
+}
 
 @Override
 public long delegateCodeGasCost(final int delegateCodeListLength) {
     return newAccountGasCost() * delegateCodeListLength;
-    // = 25000 * len(authList)
 }
 
 @Override
-public long delegateCodeGasRefund(final int alreadyExistingAccounts) {
+public long calculateDelegateCodeGasRefund(final long alreadyExistingAccounts) {
     return existingAccountGasRefund * alreadyExistingAccounts;
-    // = 12500 * count
 }
 ```
 
-Where `newAccountGasCost()` (inherited from `GasCalculator`) returns
-`25000`. ✓ H1, H2, H3.
+`newAccountGasCost()` (inherited from the base `GasCalculator`)
+returns 25000. Refund = `25000 − 12500 = 12500` per existing
+authority. The dispatch flow is documented in
+`ethereum/core/.../mainnet/CodeDelegationProcessor.java:60` (the
+EIP-7702 spec wording is repeated as a Javadoc bullet). No
+EIP-8037 plumbing yet. ✓ H1, H2, H3.
 
-### nethermind (`Nethermind.Core/GasCostOf.cs:35, 69` +
-`GasPolicy/EthereumGasPolicy.cs:244`)
+### erigon
 
-```csharp
-public const long NewAccount = 25000;  // line 35
-public const long PerAuthBaseCost = 12500;  // line 69 — EIP-7702
+Constants at `execution/protocol/params/protocol.go:207-208, 222`:
+
+```go
+PerEmptyAccountCost     = 25000
+PerAuthBaseCost         = 12500
+// …
+PerAuthBaseCostEIP8037  = 7_500
 ```
 
-Refund (`EthereumGasPolicy.cs:244`):
-```csharp
-codeInsertRefunds > 0 ? 0 : (GasCostOf.NewAccount - GasCostOf.PerAuthBaseCost) * codeInsertRefunds;
-// = (25000 - 12500) * count = 12500 * count
+Intrinsic gas at `execution/protocol/mdgas/intrinsic_gas.go:246-277`:
+
+```go
+// Add the cost of authorizations
+if args.IsEIP8037 {
+    regularCost, overflow := math.SafeMul(args.AuthorizationsLen, params.PerAuthBaseCostEIP8037)
+    // … += regularCost to RegularGas …
+    authCost, overflow := math.SafeMul(params.StateBytesNewAccount+params.StateBytesAuthBase, args.CostPerStateByte)
+    // … *= AuthorizationsLen, += to StateGas …
+} else {
+    authCost, overflow := math.SafeMul(args.AuthorizationsLen, params.PerEmptyAccountCost)
+    // … += authCost to RegularGas …
+}
 ```
 
-✓ H1, H2, H3.
+Refund at `execution/protocol/txn_executor.go:798`:
 
-Per-auth intrinsic cost: nethermind charges `GasCostOf.NewAccount * count
-= 25000 * count` at intrinsic computation. (Verified via
-`TransactionProcessor.ProcessDelegations` flow.)
+```go
+st.state.AddRefund(params.PerEmptyAccountCost - params.PerAuthBaseCost)
+// = 25000 - 12500 = 12500
+```
 
-### ethrex (`crates/vm/levm/src/constants.rs:90-91, 93` +
-`crates/vm/levm/src/utils.rs:515-532, 339-363`)
+erigon explicitly carries both EIP-7702 (`PerAuthBaseCost = 12500`)
+and EIP-8037 (`PerAuthBaseCostEIP8037 = 7500`) constants and
+fork-gates between them on `args.IsEIP8037` (Amsterdam activation).
+At Prague the EIP-7702 path runs and the values match. ✓ H1, H2,
+H3, H4.
+
+### revm
+
+`crates/primitives/src/eip7702.rs:6, 9`:
 
 ```rust
-pub const PER_AUTH_BASE_COST: u64 = 7500;  // ⚠ misleadingly named — this is EIP-8037 value
-pub const PER_EMPTY_ACCOUNT_COST: u64 = 25000;  // EIP-7702
-pub const REFUND_AUTH_PER_EXISTING_ACCOUNT: u64 = 12500;  // EIP-7702 refund
+pub const PER_AUTH_BASE_COST:    u64 = 12500;
+pub const PER_EMPTY_ACCOUNT_COST: u64 = 25000;
 ```
 
-**Naming concern**: ethrex's `PER_AUTH_BASE_COST` constant has the
-spec-mandated EIP-7702 NAME but holds the EIP-8037 VALUE (7500, not
-12500). This is misleading. Functionally, the constant is only used
-in the EIP-8037 (Amsterdam) branch.
+Refund formula in
+`crates/context/interface/src/cfg/gas_params.rs:299-303`:
 
-Intrinsic gas at `utils.rs:515-532`:
+```rust
+// EIP-7702 PER_EMPTY_ACCOUNT_COST gas
+//   eip7702::PER_EMPTY_ACCOUNT_COST - eip7702::PER_AUTH_BASE_COST
+// (25000 - 12500 = 12500)
+eip7702::PER_EMPTY_ACCOUNT_COST - eip7702::PER_AUTH_BASE_COST
+```
+
+Spec-wording comment in
+`crates/handler/src/pre_execution.rs:286`:
+
+```rust
+// 7. Add `PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST` gas to the
+//    global refund counter if `authority` exists in the trie.
+```
+
+revm carries comments at `gas_params.rs:335` referring to the
+EIP-8037 split (`regular: PER_AUTH_BASE_COST_REGULAR (7500)` +
+state gas) but the constants for the EIP-7702 path stand at
+12500 / 25000 — the cleanest naming of all six. ✓ H1, H2, H3.
+
+### ethrex
+
+Constants at `crates/vm/levm/src/constants.rs:90-93`:
+
+```rust
+pub const PER_AUTH_BASE_COST:                u64 = 7500;   // ⚠ EIP-8037 value, EIP-7702 name
+pub const PER_EMPTY_ACCOUNT_COST:            u64 = 25000;  // EIP-7702
+// EIP-7702: refund per existing authority (pre-Amsterdam)
+pub const REFUND_AUTH_PER_EXISTING_ACCOUNT:  u64 = 12500;  // EIP-7702 refund
+```
+
+ethrex's constant `PER_AUTH_BASE_COST` carries the EIP-7702 spec
+**name** but holds the EIP-8037 **value** (7500). The Prague refund
+value (12500) is held in a separately-named constant
+`REFUND_AUTH_PER_EXISTING_ACCOUNT`. This is a naming-only
+maintenance concern; functional behaviour is correct because the
+constant is only used on the EIP-8037 branch.
+
+Intrinsic gas at `crates/vm/levm/src/utils.rs:515-532`:
+
 ```rust
 if fork >= Fork::Amsterdam {
-    // EIP-8037 path: uses PER_AUTH_BASE_COST = 7500
+    // EIP-8037: per-auth regular cost is PER_AUTH_BASE_COST,
+    //   state is 135 * COST_PER_STATE_BYTE
     let regular_auth_cost = PER_AUTH_BASE_COST.checked_mul(amount_of_auth_tuples)?;
-    // ... state gas separately ...
+    regular_gas = regular_gas.checked_add(regular_auth_cost).ok_or(OutOfGas)?;
+    let state_auth_cost = STATE_GAS_AUTH_TOTAL.checked_mul(amount_of_auth_tuples)?;
+    state_gas = state_gas.checked_add(state_auth_cost).ok_or(OutOfGas)?;
 } else {
-    // Pre-Amsterdam (Prague): uses PER_EMPTY_ACCOUNT_COST = 25000
     let authorization_list_cost = PER_EMPTY_ACCOUNT_COST.checked_mul(amount_of_auth_tuples)?;
-    regular_gas = regular_gas.checked_add(authorization_list_cost)?;
+    regular_gas = regular_gas.checked_add(authorization_list_cost).ok_or(OutOfGas)?;
 }
 ```
 
-✓ H4 fork-gating correct: at Prague, uses 25000.
+Pre-Amsterdam (Prague) path uses `PER_EMPTY_ACCOUNT_COST = 25000`
+per tuple as intrinsic ✓ H1.
 
-Refund at `utils.rs:339-363`:
+Refund at `crates/vm/levm/src/utils.rs:339-363`:
+
 ```rust
+// 7. Refund if authority exists in the trie.
+// EIP-8037 (Amsterdam+): return STATE_BYTES_PER_NEW_ACCOUNT * COST_PER_STATE_BYTE
+// to the state gas reservoir (the new-account portion of the auth state charge).
+// Pre-Amsterdam: add REFUND_AUTH_PER_EXISTING_ACCOUNT (12500) to global refund counter.
+// NOTE: Uses `exists` (account_exists in EELS / Exist in geth), NOT `!is_empty()`.
+// An account can exist in the trie but be empty (e.g., has non-empty storage root).
 if authority_exists {
     if self.env.config.fork >= Fork::Amsterdam {
-        // EIP-8037 path: state-gas refund
-        let state_refund = STATE_GAS_NEW_ACCOUNT;
-        // ...
+        // … state-gas reservoir adjustments for Amsterdam …
     } else {
-        // Pre-Amsterdam (Prague): refund 12500 to global counter
-        refunded_gas = refunded_gas.checked_add(REFUND_AUTH_PER_EXISTING_ACCOUNT)?;
+        refunded_gas = refunded_gas
+            .checked_add(REFUND_AUTH_PER_EXISTING_ACCOUNT)
+            .ok_or(InternalError::Overflow)?;
     }
 }
 ```
 
-`REFUND_AUTH_PER_EXISTING_ACCOUNT = 12500` ✓ H3.
+✓ H3 — Prague refunds 12500 to the global counter.
+✓ H4 — Amsterdam dispatch uses the state-gas reservoir, gated on
+`fork >= Fork::Amsterdam`.
 
-### revm (`crates/primitives/src/eip7702.rs:6, 9` +
-`crates/context/interface/src/cfg/gas_params.rs:308-312`)
+### nethermind
 
-```rust
-pub const PER_AUTH_BASE_COST: u64 = 12500;  // EIP-7702
-pub const PER_EMPTY_ACCOUNT_COST: u64 = 25000;  // EIP-7702
+`Nethermind.Core/GasCostOf.cs:35, 69`:
+
+```csharp
+public const long NewAccount      = 25000;
+public const long PerAuthBaseCost = 12500; // eip-7702
 ```
 
-Refund (gas_params.rs:308-312):
-```rust
-// EIP-7702 PER_EMPTY_ACCOUNT_COST gas
-// Calculated as PER_EMPTY_ACCOUNT_COST - PER_AUTH_BASE_COST (25000 - 12500 = 12500).
-eip7702::PER_EMPTY_ACCOUNT_COST - eip7702::PER_AUTH_BASE_COST
+Refund formula appears in
+`Nethermind.Evm/.../EthereumGasPolicy.cs:244` (within the per-tx
+gas accounting):
+
+```csharp
+codeInsertRefunds > 0
+    ? 0
+    : (GasCostOf.NewAccount - GasCostOf.PerAuthBaseCost) * codeInsertRefunds;
+// = (25000 - 12500) * count = 12500 * count
 ```
 
-✓ H1, H2, H3.
-
-Note: revm has the cleanest naming — `PER_AUTH_BASE_COST = 12500`
-matches the EIP-7702 spec exactly (unlike ethrex's misleading 7500).
+Per-auth intrinsic charge of `GasCostOf.NewAccount * count =
+25000 * count` is wired through `TransactionProcessor.ProcessDelegations`.
+No EIP-8037 plumbing yet. ✓ H1, H2, H3.
 
 ## Cross-reference table
 
-| Client | PER_EMPTY_ACCOUNT_COST | PER_AUTH_BASE_COST (EIP-7702) | EIP-8037 value | Refund @ Prague | Fork-gate |
+| Client | `PER_EMPTY_ACCOUNT_COST` | `PER_AUTH_BASE_COST` (EIP-7702) | EIP-8037 value carried | Refund @ Prague | Fork-gate |
 |---|---|---|---|---|---|
-| revm/reth | 25000 | 12500 | n/a (not yet) | 12500 | n/a |
-| geth | 25000 (via CallNewAccountGas) | 12500 (via TxAuthTupleGas) | n/a | 12500 | n/a |
-| erigon | 25000 (PerEmptyAccountCost) | 12500 (PerAuthBaseCost) | 7500 (PerAuthBaseCostEIP8037) | 12500 | `IsEIP8037` |
-| besu | 25000 (newAccountGasCost) | 12500 (PER_AUTH_BASE_COST) | n/a | 12500 | n/a |
-| nethermind | 25000 (NewAccount) | 12500 (PerAuthBaseCost) | n/a | 12500 | n/a |
-| ethrex | 25000 (PER_EMPTY_ACCOUNT_COST) | **7500** (named PER_AUTH_BASE_COST!) | 7500 (same constant) | 12500 (REFUND_AUTH_PER_EXISTING_ACCOUNT) | `fork >= Amsterdam` |
+| geth       | 25000 (`CallNewAccountGas`)              | 12500 (`TxAuthTupleGas`)         | not yet                              | 12500 | n/a |
+| besu       | 25000 (`newAccountGasCost()`)            | 12500 (`CodeDelegation.PER_AUTH_BASE_COST`) | not yet                  | 12500 | n/a |
+| erigon     | 25000 (`PerEmptyAccountCost`)            | 12500 (`PerAuthBaseCost`)        | 7500 (`PerAuthBaseCostEIP8037`)      | 12500 | `args.IsEIP8037` |
+| revm       | 25000 (`PER_EMPTY_ACCOUNT_COST`)         | 12500 (`PER_AUTH_BASE_COST`)     | comments only at gas_params.rs:335   | 12500 | n/a (yet) |
+| ethrex     | 25000 (`PER_EMPTY_ACCOUNT_COST`)         | n/a — Prague refund held in `REFUND_AUTH_PER_EXISTING_ACCOUNT = 12500` | 7500 (held in `PER_AUTH_BASE_COST` — EIP-7702 *name*, EIP-8037 *value*) | 12500 (via `REFUND_AUTH_PER_EXISTING_ACCOUNT`) | `fork >= Fork::Amsterdam` |
+| nethermind | 25000 (`GasCostOf.NewAccount`)           | 12500 (`GasCostOf.PerAuthBaseCost`) | not yet                          | 12500 | n/a |
 
-**Naming divergence** (not consensus divergence):
-- ethrex's constant `PER_AUTH_BASE_COST = 7500` matches the EIP-8037
-  value, not the EIP-7702 value. The Prague refund constant is
-  separately named `REFUND_AUTH_PER_EXISTING_ACCOUNT = 12500`.
-- All other clients have `PER_AUTH_BASE_COST = 12500` matching the
-  EIP-7702 spec name.
-- ethrex's behavior is correct (uses 25000 at Prague, 7500 at
-  Amsterdam), but the constant naming is confusing for readers.
+**Functional convergence**: all six charge 25000 per auth tuple at
+Prague intrinsic and refund 12500 per existing authority. The
+naming quirk in ethrex does **not** produce a consensus divergence
+because the constant is only consulted on the Amsterdam branch.
 
-**Functional convergence**: all six clients charge 25000 per auth
-tuple at Prague intrinsic, refund 12500 per existing authority. ✓
+### Cross-cut with item #99 (EIP-161 empty-account predicate)
 
-## Cross-cut with #99 (EIP-161 codeHash==0 empty-account predicate)
-
-The refund condition fires "if authority exists in the trie". Each
+The refund condition reads "if authority exists in the trie". Each
 client uses its own "exists" predicate:
-- geth: `st.state.Exist(authority)` — EIP-161 strict.
-- erigon: similar.
+
+- geth: `st.state.Exist(authority)`.
 - besu: `worldUpdater.get(authority) != null`.
-- nethermind: `WorldState.AccountExists(authority)`.
-- ethrex: `authority_exists` flag (note utils.rs:343-344 comment:
-  "An account can exist in the trie but be empty").
-- revm: similar.
+- erigon: `state.Exist(authority)` (geth-shaped).
+- revm: `journal.exists(authority)`.
+- ethrex: `authority_exists` flag — comment at
+  `utils.rs:343-344`: *"An account can exist in the trie but be
+  empty (e.g., has non-empty storage root)."*
+- nethermind: `worldState.AccountExists(authority)`.
 
-Per item #99, these "exists" predicates diverge in 3-vs-3 split on
-the edge case of an account with `codeHash = 0` (uninitialized) but
-non-empty in some other dimension.
+Item #99 found a 3-vs-3 split on the EIP-161 empty-account
+predicate for accounts with `codeHash = 0` (uninitialized) but
+non-empty in some other dimension. Because the EIP-7702 refund
+condition piggybacks on each client's "exists" predicate, the
+**3-vs-3 divergence from #99 propagates here** as a divergent
+refund decision: some clients treat the codeHash-0 account as
+"exists → refund 12500", others as "doesn't exist → no refund".
 
-For EIP-7702: this affects the **refund condition** of `+12500` —
-some clients refund (treating account as existing) while others don't
-(treating same account as not-yet-existing). Indirect divergence
-inherited from #99.
+In production this case rarely fires because mainnet accounts have
+canonical `codeHash = keccak256("") = 0xc5d2…` for EOAs and a
+real codeHash for contracts; an account with literally zero
+`codeHash` is not reachable through normal mainnet activity. The
+divergence is therefore inherited at the synthetic-state level
+only. From the perspective of this audit (#133's gas-constant
+verification), no own divergence — the constants and refund value
+are uniform.
 
-In production: this case rarely fires because mainnet accounts have
-canonical codeHash (`keccak256("") = 0xc5d2...`). The dormant
-divergence from #99 propagates to EIP-7702 only on synthetic state
-where an account has `codeHash = 0`.
+### Cross-cut with item #119 (EIP-7702 auth tuple sigHash)
 
-## Fuzzing vectors
+Item #119 closed the auth-tuple sigHash audit: all six clients
+produce identical `keccak256(0x05 || RLP([chain_id, address,
+nonce]))`. This audit (#133) covers the gas-accounting layer that
+fires *after* the auth tuple has been signed and decoded. The two
+audits are independent; both pass with no divergence.
 
-### T1 — Mainline canonical
+## Empirical tests
 
-- **T1.1 (priority — type-4 tx with single auth, fresh authority).**
-  Authority does NOT exist. Cost = 25000. All six should agree on
-  intrinsic gas.
+### F1 — Mainline canonical
 
-- **T1.2 (priority — type-4 tx with single auth, existing authority).**
-  Authority exists (has prior nonce/balance). Cost = 25000, refund
-  12500. Net 12500. All six should agree.
+- **F1.1** *(priority — type-4 tx with single auth, fresh authority)*.
+  - **Pre-state:** Authority address is freshly generated (no prior
+    nonce, balance, or code).
+  - **Trigger:** Send a type-4 tx with one auth tuple naming this
+    authority.
+  - **Per-client expected outcome:** Intrinsic gas charged = 25000;
+    refund = 0; net = 25000.
+  - **Divergence claim:** none expected.
 
-- **T1.3 (type-4 tx with N=10 auths, mix of fresh and existing).**
-  Verify cumulative intrinsic gas + cumulative refund.
+- **F1.2** *(priority — type-4 tx with single auth, existing
+  authority)*.
+  - **Pre-state:** Authority address has a prior nonce/balance
+    (canonical EOA, `codeHash = keccak256("")`).
+  - **Trigger:** Send a type-4 tx with one auth tuple naming this
+    authority.
+  - **Per-client expected outcome:** Intrinsic gas charged = 25000;
+    refund = 12500; net = 12500.
+  - **Divergence claim:** none expected.
 
-### T2 — Adversarial probes
+- **F1.3** *(type-4 tx with N=10 auths, mix of fresh and existing)*.
+  Cumulative intrinsic gas = 250000; cumulative refund = 12500 ×
+  (number of existing). All six should agree.
 
-- **T2.1 (priority — authority with codeHash=0 but non-empty
-  storage).** Crosses with item #99. Some clients treat as existing
-  (refund 12500), others don't (no refund). 3-vs-3 split inherited.
+### F2 — Adversarial probes
 
-- **T2.2 (very large auth list — N=1000).** Cost = 25000 × 1000 =
-  25M gas. Verify no overflow.
+- **F2.1** *(priority — codeHash-0 authority refund)*.
+  - **Pre-state:** Authority address with `codeHash = 0x00…00`
+    (literally zero, not `keccak256("")`) but non-zero storage
+    root (e.g., produced by SELFDESTRUCT then prior storage write
+    on a custom chain). Reachable only via synthetic state.
+  - **Trigger:** Send a type-4 tx with one auth tuple naming this
+    authority.
+  - **Per-client expected outcome:** **3-vs-3 split inherited from
+    item #99**: clients that treat codeHash-0 as "exists" refund
+    12500; clients that treat it as "not yet existing" don't.
+  - **Divergence claim:** indirect — the divergence belongs to
+    #99, not this audit.
 
-### T3 — Cross-fork transition (Prague → Amsterdam)
+- **F2.2** *(very large auth list — N = 1000)*. Intrinsic gas = 25M
+  ≈ block gas limit. All six should accept the call without
+  overflow (geth uses `uint64` arithmetic; ethrex uses
+  `checked_mul`/`checked_add`; erigon uses `math.SafeMul`/`SafeAdd`).
 
-- **T3.1 (last Prague block: type-4 with auth list).** Uses 25000 +
-  12500 refund. All six.
-- **T3.2 (first Amsterdam block: type-4 with auth list, same
-  payload).** Uses EIP-8037 reduced cost. All six should switch
-  uniformly.
+### F3 — Cross-fork transition (Prague → Amsterdam)
 
-## Adjacent consensus-critical paths flagged
-
-1. **EIP-8037 cross-fork transition** (Amsterdam): the regular vs
-   state gas split changes. Worth audit at Amsterdam activation.
-
-2. **Refund condition cross-cut with #99**: the "exists" predicate
-   divergence propagates here. Patching #99 would also fix this.
-
-3. **Refund cap interaction with EIP-3529**: per-tx refund is capped
-   at gasSpent / 5 (per #114). The 7702 refund contributes to the
-   global counter and is also subject to this cap. Verify uniform
-   capping.
-
-## Priority fuzz targets
-
-1. **T1.1 / T1.2 (single-auth fresh vs existing)** — basic gas
-   verification.
-
-2. **T2.1 (codeHash=0 authority refund)** — exercises #99
-   cross-cut. Reachability D.
-
-3. **T3.1 / T3.2 (Prague → Amsterdam transition)** — future
-   verification at Amsterdam activation.
+- **F3.1** *(priority — last Prague block)*. Type-4 tx with auth
+  list at `header.timestamp = amsterdamTime - 12`. Uses the
+  EIP-7702 constants (25000 / 12500). All six produce identical
+  gas accounting.
+- **F3.2** *(first Amsterdam block, same tx payload)*. Same tx at
+  `header.timestamp = amsterdamTime`. Switches to the EIP-8037
+  regular+state-gas split. Currently only erigon and ethrex have
+  EIP-8037 plumbing implemented; the other four clients will need
+  to add it before Amsterdam activation. Worth re-running this
+  audit at that point.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients have correct EIP-7702
-gas constants at Prague:
-- PER_EMPTY_ACCOUNT_COST = 25000 (intrinsic per auth tuple).
-- PER_AUTH_BASE_COST = 12500 (used to compute refund).
-- Refund per existing authority = 12500.
-- EIP-8037 fork-gated correctly to Amsterdam (where applicable —
-  only erigon and ethrex have explicit EIP-8037 support; revm/geth/
-  besu/nethermind don't yet).
+**Hypothesis disconfirmed across H1–H4.** All six clients carry
+the correct EIP-7702 gas constants at Prague:
 
-**Naming concern (not consensus)**: ethrex's `PER_AUTH_BASE_COST = 7500`
-constant is named after the EIP-7702 term but holds the EIP-8037
-value. The Prague refund value (12500) is held in a separately-named
-constant `REFUND_AUTH_PER_EXISTING_ACCOUNT`. Readers may be confused;
-behavior is correct.
+- `PER_EMPTY_ACCOUNT_COST = 25000` per auth tuple at intrinsic.
+- `PER_AUTH_BASE_COST = 12500` driving a refund of 12500 per
+  existing authority.
+- EIP-8037 plumbing is fork-gated to Amsterdam in the two clients
+  (erigon, ethrex) that already carry it.
 
-**#99 cross-cut**: the refund condition "if authority exists" inherits
-the 3-vs-3 EIP-161 empty-account divergence. Patching #99 propagates
-the fix here.
+**Naming quirk (not a consensus issue)**: ethrex's constant
+`PER_AUTH_BASE_COST` holds the EIP-8037 value 7500 — only used on
+the Amsterdam branch. The Prague refund value 12500 lives in a
+separately-named `REFUND_AUTH_PER_EXISTING_ACCOUNT`. Behaviour is
+correct; readers may be confused by the spec-name-vs-spec-value
+mismatch. Recommendation (cosmetic): rename to
+`EIP_8037_PER_AUTH_BASE_COST` or similar.
 
-No code changes warranted for the constant values. ethrex could
-rename `PER_AUTH_BASE_COST` to `PER_AUTH_BASE_COST_EIP8037` for
-clarity, but this is cosmetic.
+**Inherited #99 cross-cut**: the EIP-7702 refund condition reads
+"if authority exists in the trie", so it inherits whichever
+"exists" predicate each client uses. Item #99 found a 3-vs-3 split
+on the codeHash-0-but-non-empty edge case; that divergence
+propagates here as a divergent refund decision on synthetic state
+only. From this audit's standpoint (gas-constant verification), no
+own divergence — patching #99 propagates the fix into this
+surface for free.
 
-## Adjacent untouched Prague-active consensus paths
-
-1. **EIP-2935 history storage layout** (system call output bytes).
-2. **EIP-7251 consolidation request fee escalation** (similar to
-   blob fee but smaller update fraction).
-3. **Tx-pool blob admission cap** (proposer-side).
-4. **secp256k1 curve edge cases**.
-
-## Recommendations (out of scope)
-
-1. **ethrex naming**: rename `PER_AUTH_BASE_COST` to
-   `EIP_8037_PER_AUTH_BASE_COST` or similar; keep
-   `REFUND_AUTH_PER_EXISTING_ACCOUNT` for the Prague refund value.
-   Cosmetic but improves readability.
-
-2. **Cross-cut with #99**: when patching #99's empty-account
-   predicate divergence, verify the EIP-7702 refund condition aligns.
-
-3. **EF state-test coverage**: include T2.1 (codeHash=0 authority)
-   to surface the #99 cross-cut at the EIP-7702 boundary.
+No code changes warranted for the constant values themselves.
+Priority fuzz targets F1.1 / F1.2 (single-auth fresh vs existing)
+give the strongest gas-accounting verification; F2.1 (codeHash-0
+authority) exercises the #99 cross-cut; F3.1 / F3.2 are deferred
+until the four clients without EIP-8037 plumbing add it ahead of
+the Amsterdam activation.
