@@ -1,24 +1,24 @@
 [submodule "go-ethereum"]
-	path = go-ethereum
+	path = vendor/go-ethereum
 	url = https://github.com/ethereum/go-ethereum
 [submodule "erigon"]
-	path = erigon
+	path = vendor/erigon
 	url = https://github.com/erigontech/erigon
 [submodule "besu"]
-	path = besu
+	path = vendor/besu
 	url = https://github.com/besu-eth/besu
 [submodule "nethermind"]
-	path = nethermind
+	path = vendor/nethermind
 	url = https://github.com/NethermindEth/nethermind
 [submodule "ethrex"]
-	path = ethrex
+	path = vendor/ethrex
 	url = https://github.com/lambdaclass/ethrex
 [submodule "revm"]
-	path = revm
+	path = vendor/revm
 	url = https://github.com/bluealloy/revm.git
 [submodule "reth"]
-	path = reth
+	path = vendor/reth
 	url = https://github.com/paradigmxyz/reth
 [submodule "EIPs"]
-	path = EIPs
+	path = vendor/EIPs
 	url = https://github.com/ethereum/EIPs.git

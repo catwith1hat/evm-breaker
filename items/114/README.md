@@ -128,7 +128,7 @@ formula.
 
 ### geth
 
-`go-ethereum/core/state_transition.go:547-565`:
+`vendor/go-ethereum/core/state_transition.go:547-565`:
 
 ```go
 // Record the gas used excluding gas refunds. This value represents the actual

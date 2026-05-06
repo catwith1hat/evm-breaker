@@ -103,7 +103,7 @@ idiomatic implementations.
 
 ### geth
 
-`go-ethereum/crypto/crypto.go:240-251`:
+`vendor/go-ethereum/crypto/crypto.go:240-251`:
 
 ```go
 // ValidateSignatureValues verifies whether the signature values are valid with

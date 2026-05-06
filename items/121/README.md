@@ -128,7 +128,7 @@ confirmed**: the permissive set differs slightly from
 
 ### geth
 
-`go-ethereum/consensus/beacon/consensus.go:246-253`:
+`vendor/go-ethereum/consensus/beacon/consensus.go:246-253`:
 
 ```go
 // Verify existence / non-existence of withdrawalsHash.

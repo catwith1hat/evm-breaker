@@ -125,7 +125,7 @@ fork-gated field where all six are uniformly strict.
 
 ### geth
 
-`go-ethereum/consensus/beacon/consensus.go:254-272`
+`vendor/go-ethereum/consensus/beacon/consensus.go:254-272`
 (pre/post-Cancun fork gate):
 
 ```go

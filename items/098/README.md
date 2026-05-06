@@ -126,7 +126,7 @@ across clients; all six agree on 12000 gas at G1MSM k=1.
 
 ### geth
 
-`go-ethereum/params/protocol_params.go:163,191-192`:
+`vendor/go-ethereum/params/protocol_params.go:163,191-192`:
 
 ```go
 Bls12381G1MulGas          uint64 = 12000 // Price for BLS12-381 elliptic curve G1 point scalar multiplication

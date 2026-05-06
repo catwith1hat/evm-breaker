@@ -6,7 +6,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-besu_libs="$here/../../besu/ethereum/evmtool/build/install/evmtool/lib"
+besu_libs="$here/../../vendor/besu/ethereum/evmtool/build/install/evmtool/lib"
 
 if [[ ! -d "$besu_libs" ]]; then
     echo "$0: besu evmtool lib dir not found: $besu_libs" >&2

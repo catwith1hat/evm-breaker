@@ -87,7 +87,7 @@ no divergence found.
 
 ### geth
 
-`go-ethereum/core/state_transition.go:421-428`:
+`vendor/go-ethereum/core/state_transition.go:421-428`:
 
 ```go
 // Check that EIP-7702 authorization list signatures are well formed.

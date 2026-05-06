@@ -128,7 +128,7 @@ consistent pre-execution flows.
 
 ### geth
 
-`go-ethereum/core/state_transition.go:520-532`:
+`vendor/go-ethereum/core/state_transition.go:520-532`:
 
 ```go
 if contractCreation {

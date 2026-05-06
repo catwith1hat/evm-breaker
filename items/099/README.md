@@ -117,7 +117,7 @@ ethrex). H3, H4, H5 detailed below.
 
 ### geth
 
-`go-ethereum/core/state/state_object.go:91-93`:
+`vendor/go-ethereum/core/state/state_object.go:91-93`:
 
 ```go
 // empty returns whether the account is considered empty.

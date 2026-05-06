@@ -12,6 +12,6 @@ name = "evm_run"
 path = "evm_run.rs"
 
 [dependencies]
-revm = { path = "../../revm/crates/revm", default-features = false, features = ["std"] }
-revm-state = { path = "../../revm/crates/state", default-features = false, features = ["std"] }
-revm-primitives = { path = "../../revm/crates/primitives", default-features = false, features = ["std"] }
+revm = { path = "../../vendor/revm/crates/revm", default-features = false, features = ["std"] }
+revm-state = { path = "../../vendor/revm/crates/state", default-features = false, features = ["std"] }
+revm-primitives = { path = "../../vendor/revm/crates/primitives", default-features = false, features = ["std"] }

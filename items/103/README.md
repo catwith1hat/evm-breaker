@@ -110,7 +110,7 @@ distinct idioms, all mathematically equivalent.
 
 ### geth
 
-`go-ethereum/core/types/bloom9.go:142-158`:
+`vendor/go-ethereum/core/types/bloom9.go:142-158`:
 
 ```go
 // bloomValues returns the bytes (index-value pairs) to set for the given data

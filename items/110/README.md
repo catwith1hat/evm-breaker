@@ -99,7 +99,7 @@ idiomatic implementations.
 
 ### geth
 
-`go-ethereum/core/types/tx_setcode.go:120-141`:
+`vendor/go-ethereum/core/types/tx_setcode.go:120-141`:
 
 ```go
 // Authority recovers the the authorizing account of an authorization.

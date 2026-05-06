@@ -143,7 +143,7 @@ frame-create" composition.
 
 ### geth
 
-`go-ethereum/core/vm/evm.go:383-416`:
+`vendor/go-ethereum/core/vm/evm.go:383-416`:
 
 ```go
 // DelegateCall executes the contract associated with the addr with the given input

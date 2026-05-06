@@ -87,7 +87,7 @@ the observable outcome.
 
 ### geth
 
-`go-ethereum/core/vm/contracts.go:970-995`:
+`vendor/go-ethereum/core/vm/contracts.go:970-995`:
 
 ```go
 func (c *bls12381G1MultiExp) RequiredGas(input []byte) uint64 {

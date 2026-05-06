@@ -135,7 +135,7 @@ mainnet impact.
 
 ### geth
 
-`go-ethereum/core/types/transaction.go:178-220`:
+`vendor/go-ethereum/core/types/transaction.go:178-220`:
 
 ```go
 // UnmarshalBinary decodes the canonical encoding of transactions.

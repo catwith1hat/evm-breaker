@@ -103,7 +103,7 @@ disconfirmed.**
 
 ### geth
 
-`go-ethereum/core/state_transition.go:613-617`:
+`vendor/go-ethereum/core/state_transition.go:613-617`:
 
 ```go
 // validateAuthorization validates an EIP-7702 authorization against the state.

@@ -118,7 +118,7 @@ case** (ethrex's `filter(amount > 0)`).
 
 ### geth
 
-`go-ethereum/consensus/beacon/consensus.go:344-358`:
+`vendor/go-ethereum/consensus/beacon/consensus.go:344-358`:
 
 ```go
 // Finalize implements consensus.Engine and processes withdrawals on top.

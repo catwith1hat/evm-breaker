@@ -148,7 +148,7 @@ geth-vs-strict divergence.
 
 ### geth
 
-`go-ethereum/core/state_processor.go:314-348`:
+`vendor/go-ethereum/core/state_processor.go:314-348`:
 
 ```go
 func processRequestsSystemCall(requests *[][]byte, evm *vm.EVM, requestType byte, addr common.Address) error {

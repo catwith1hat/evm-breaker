@@ -111,7 +111,7 @@ independent per-tx / per-state-object flag-reset mechanisms.
 
 ### geth
 
-`go-ethereum/core/vm/instructions.go:908-949`:
+`vendor/go-ethereum/core/vm/instructions.go:908-949`:
 
 ```go
 func opSelfdestruct6780(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {

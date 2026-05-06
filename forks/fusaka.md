@@ -370,6 +370,6 @@ handling, MODEXP, or block-level invariants at Fusaka activation.
 
 - ethereum.org Fusaka roadmap: https://ethereum.org/roadmap/fusaka/
 - Forkcast Fusaka tracker: https://forkcast.org/upgrade/fusaka
-- Local EIP texts: `EIPs/EIPS/eip-{7594,7642,7823,7825,7883,7892,7910,7917,7918,7934,7935,7939,7951}.md`
+- Local EIP texts: `vendor/EIPs/EIPS/eip-{7594,7642,7823,7825,7883,7892,7910,7917,7918,7934,7935,7939,7951}.md`
 - Consensus-spec Fulu directory: `consensus-specs/specs/fulu/` (when
   cloned for the BeaconBreaker project)

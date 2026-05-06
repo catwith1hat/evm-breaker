@@ -17,7 +17,7 @@ struct TestCase {
 }
 
 const TESTS_DIR: &str =
-    "../../go-ethereum/core/vm/testdata/precompiles";
+    "../../vendor/go-ethereum/core/vm/testdata/precompiles";
 
 // ───────────────────── BLS12-381 field modulus ─────────────────────
 const BLS12_381_P: [u8; 48] = [

@@ -53,7 +53,7 @@ prevent the divergence class:
 
 2. **Five of six clients use the canonical c-kzg-4844 C
    library** for the underlying proof verification:
-   - geth: Go binding (`go-ethereum/.../kzg4844`,
+   - geth: Go binding (`vendor/go-ethereum/.../kzg4844`,
      `kzg4844.VerifyProof`).
    - erigon: Go binding via `libkzg.PointEvaluationPrecompile`
      wrapping `cryptoCtx.VerifyKZGProof`.
@@ -144,7 +144,7 @@ edge cases.
 
 ### geth
 
-`go-ethereum/core/vm/contracts.go:1382-1414`:
+`vendor/go-ethereum/core/vm/contracts.go:1382-1414`:
 
 ```go
 // Run executes the point evaluation precompile.

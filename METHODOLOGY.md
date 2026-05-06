@@ -14,8 +14,8 @@ human-in-the-loop pacing.
 
 Before any prompt fires, the working tree must contain:
 
-- All six client trees as siblings of this file: `revm/`, `go-ethereum/`, `erigon/`,
-  `besu/`, `nethermind/`, `ethrex/` (reth optional — revm covers the EVM core).
+- All six client trees as siblings of this file: `vendor/revm/`, `vendor/go-ethereum/`, `vendor/erigon/`,
+  `vendor/besu/`, `vendor/nethermind/`, `vendor/ethrex/` (reth optional — revm covers the EVM core).
 - `WORKLOG.md` as the single index of items, with a `### Prioritization` section
   listing speculative items as `S<area>.<n>` (e.g. `S5.2`).
 - `AGENTS.md` describing status vocabulary, reachability classes, F-vector format,

@@ -38,7 +38,7 @@ geth was patched (in addition to the four already-strict
 clients erigon/nethermind/ethrex/reth) to reject Prague
 blocks where execution produces requests but the header
 lacks the hash. At
-`go-ethereum/core/block_validator.go:155-162`:
+`vendor/go-ethereum/core/block_validator.go:155-162`:
 
 ```go
 if header.RequestsHash != nil {

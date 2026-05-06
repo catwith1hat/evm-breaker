@@ -37,14 +37,14 @@ current geth repo? Are there new BLS12-381 precompiles in Osaka?
   ethrex's current code path (both success cases and invalid-input rejection
   cases).
 - **H2.** No new BLS12-381 precompiles are added in the Osaka/Fusaka fork.
-- **H3.** The test-vectors harness path (`../../go-ethereum/…`) resolves
+- **H3.** The test-vectors harness path (`../../vendor/go-ethereum/…`) resolves
   correctly relative to the `items/017/test-vectors/` Cargo workspace root.
 
 ## Findings
 
 ### Test vector corpus (go-ethereum)
 
-Current test vector counts in `go-ethereum/core/vm/testdata/precompiles/`:
+Current test vector counts in `vendor/go-ethereum/core/vm/testdata/precompiles/`:
 
 | File | Count | File (failure) | Count |
 |---|---|---|---|
@@ -99,7 +99,7 @@ TESTS_DIR path (`test-vectors/src/main.rs:19`):
 
 ```rust
 const TESTS_DIR: &str =
-    "../../go-ethereum/core/vm/testdata/precompiles";
+    "../../vendor/go-ethereum/core/vm/testdata/precompiles";
 ```
 
 Cargo runs binaries from the crate root (`items/017/test-vectors/`). The path

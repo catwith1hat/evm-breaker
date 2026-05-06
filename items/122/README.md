@@ -145,7 +145,7 @@ satisfied (5/6 strict in practice)**. H4 confirmed.
 
 ### geth
 
-`go-ethereum/consensus/beacon/consensus.go:254-272`:
+`vendor/go-ethereum/consensus/beacon/consensus.go:254-272`:
 
 ```go
 // Verify the existence / non-existence of cancun-specific header fields

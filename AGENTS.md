@@ -4,20 +4,20 @@ Goal: find a **divergence** — a transaction which, when executed from an ident
 
 Clients audited:
 
-* go-ethereum (geth) — `./go-ethereum`
-* erigon — `./erigon`
-* besu — `./besu`
-* nethermind — `./nethermind`
-* ethrex (LEVM) — `./ethrex`
-* reth / revm — `./reth`, `./revm`
+* go-ethereum (geth) — `./vendor/go-ethereum`
+* erigon — `./vendor/erigon`
+* besu — `./vendor/besu`
+* nethermind — `./vendor/nethermind`
+* ethrex (LEVM) — `./vendor/ethrex`
+* reth / revm — `./vendor/reth`, `./vendor/revm`
 
 Reference material checked into the tree:
 
 * `forks/` — per-fork narrative specs scoped to this audit (currently
   `forks/fusaka.md`). Read before auditing anything fork-gated to confirm
   what's actually live under the target fork.
-* `EIPs/` — full clone of the `ethereum/EIPs` repository. The canonical
-  EIP text for any reference (e.g. `EIPs/EIPS/eip-4844.md`) is here, not
+* `vendor/EIPs/` — full clone of the `ethereum/EIPs` repository. The canonical
+  EIP text for any reference (e.g. `vendor/EIPs/EIPS/eip-4844.md`) is here, not
   fetched from the network. Cite this when an item's `eips:` field names
   the EIP — quote the spec's own normative wording rather than blog
   paraphrases.

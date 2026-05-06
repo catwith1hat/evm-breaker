@@ -22,19 +22,19 @@ version_from_describe() {
 }
 
 # ── go-ethereum ───────────────────────────────────────────────────────────────
-printf "%-18s %s\n" "go-ethereum" "$(version_from_describe "$ROOT/go-ethereum")"
+printf "%-18s %s\n" "go-ethereum" "$(version_from_describe "$ROOT/vendor/go-ethereum")"
 
 # ── besu ──────────────────────────────────────────────────────────────────────
-printf "%-18s %s\n" "besu" "$(version_from_describe "$ROOT/besu")"
+printf "%-18s %s\n" "besu" "$(version_from_describe "$ROOT/vendor/besu")"
 
 # ── reth ──────────────────────────────────────────────────────────────────────
-printf "%-18s %s\n" "reth" "$(version_from_describe "$ROOT/reth")"
+printf "%-18s %s\n" "reth" "$(version_from_describe "$ROOT/vendor/reth")"
 
 # ── revm ──────────────────────────────────────────────────────────────────────
-printf "%-18s %s\n" "revm" "$(version_from_describe "$ROOT/revm")"
+printf "%-18s %s\n" "revm" "$(version_from_describe "$ROOT/vendor/revm")"
 
 # ── erigon (special: build-time version injection, tags not on main) ──────────
-dir="$ROOT/erigon"
+dir="$ROOT/vendor/erigon"
 latest_tag=$(git -C "$dir" tag --sort=-creatordate 2>/dev/null | head -1)
 if [[ -z "$latest_tag" ]]; then
     printf "%-18s %s\n" "erigon" "$(git -C "$dir" rev-parse --short HEAD)"
@@ -50,7 +50,7 @@ else
 fi
 
 # ── nethermind (special: version in Directory.Build.props) ───────────────────
-dir="$ROOT/nethermind"
+dir="$ROOT/vendor/nethermind"
 props="$dir/src/Nethermind/Directory.Build.props"
 if [[ -f "$props" ]]; then
     prefix=$(grep -oPm1 '(?<=<VersionPrefix>)[^<]+' "$props" 2>/dev/null || echo "")
@@ -66,7 +66,7 @@ else
 fi
 
 # ── ethrex (special: release tags on hotfix branches, not on main) ────────────
-dir="$ROOT/ethrex"
+dir="$ROOT/vendor/ethrex"
 bump_line=$(git -C "$dir" log --oneline 2>/dev/null | \
     grep -iE "bump version to v?[0-9]+\.[0-9]+\.[0-9]+" | head -1)
 if [[ -z "$bump_line" ]]; then

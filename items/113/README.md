@@ -102,7 +102,7 @@ H1, H2, H3, H4 satisfied across all six clients via uniform
 
 ### geth
 
-`go-ethereum/core/state_transition.go:527-531`:
+`vendor/go-ethereum/core/state_transition.go:527-531`:
 
 ```go
 // Apply EIP-7702 authorizations.

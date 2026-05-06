@@ -106,7 +106,7 @@ equivalent.
 
 ### geth
 
-`go-ethereum/core/vm/eips.go:276-286`:
+`vendor/go-ethereum/core/vm/eips.go:276-286`:
 
 ```go
 // opBlobHash implements the BLOBHASH opcode
