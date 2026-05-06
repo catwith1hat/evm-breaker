@@ -4,6 +4,7 @@ impact: custom-chain
 last_update: 2026-05-06
 builds_on: [86]
 eips: [EIP-2935, EIP-7709]
+splits: [erigon, nethermind]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
@@ -636,6 +637,25 @@ mainnet but using a different 2935 contract) could, leading to
 an immediate split: erigon/nethermind accept the block;
 revme/reth/ethrex reject the block; geth and besu crash the
 block-processor process.
+
+### Splitters from spec
+
+The front-matter `splits: [erigon, nethermind]` records who actually
+extends a chain that, under the spec-natural reading of EIP-2935,
+should have been rejected. EIP-2935 mandates an EVM system call to the
+history-storage contract on every post-Prague block; a call failure
+should invalidate the block under the same reading as item #86.
+erigon and nethermind bypass the EVM call entirely — they never
+observe the failure, so on a chain with REVERT bytecode at the 2935
+contract they keep building. The other four all halt the chain in
+some form (geth panics, besu propagates an exception, reth
+strict-rejects, ethrex's `?` on `report.result` at `mod.rs:2158-2180`
+propagates the revert as an error — confirmed by the live fixture
+run which places ethrex on the rejecting side, contradicting the
+"tolerant" label used in the halt-handling enumeration above; treat
+the fixture run as authoritative). Only erigon and nethermind extend
+the bad-block chain — that is what `splits:` records, per the project
+rule "always respect the spec".
 
 Recommendations for follow-up:
 

@@ -4,6 +4,7 @@ impact: custom-chain
 last_update: 2026-05-06
 builds_on: []
 eips: [EIP-4788, EIP-2935, EIP-7002, EIP-7251]
+splits: [besu, erigon, ethrex, geth, nethermind]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
@@ -665,6 +666,23 @@ reth `v2.2.0-26`, ethrex `v10.0.0-9`) confirms:
 
 Status `fuzzed`, impact `custom-chain`. Osaka introduces no
 change.
+
+### Splitters from spec
+
+The front-matter `splits: [besu, erigon, ethrex, geth, nethermind]` is
+spec-relative, not majority-relative. EIP-4788 is silent on halt/revert
+handling, but the spec-natural reading is that a system-call failure
+must invalidate the block — otherwise consensus can't enforce the
+call's required effect, and the kind of cross-client divergence
+recorded here is exactly what arises. reth alone follows that reading.
+The four tolerant clients (geth, erigon, ethrex, nethermind) accept
+the block despite the failed call; besu diverges by crashing rather
+than rejecting cleanly. All five listed splitters either extend a
+chain that should have been rejected, or fail in a way other than
+clean rejection. Picking the lone strict-rejecter as the reference
+follows the project rule "always respect the spec" — even when the
+spec is silent, default to the reading that preserves consensus
+enforcement.
 
 Recommendations for follow-up:
 - A spec clarification asking which behaviour is "correct"

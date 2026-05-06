@@ -4,6 +4,7 @@ impact: custom-chain
 last_update: 2026-05-06
 builds_on: []
 eips: [EIP-2718, EIP-7702]
+splits: [erigon, ethrex]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
