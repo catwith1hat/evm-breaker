@@ -37,7 +37,6 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#108](item108/) | T2.2 pre-Prague-disallow of `requestsHash` header missing in geth/besu (T2.1 closed; unreachable on post-Pectra) | besu, geth (2-vs-4) | D — synthetic state |
 | [#121](item121/) | `withdrawalsRoot` absent from header: ethrex lacks fork-gating check | ethrex (1-vs-5) | D — synthetic state |
 | [#122](item122/) | `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks | besu (1-vs-5) | D — synthetic state |
-| [#94](item94/) | BLS12-381 MSM/Pairing on empty input (k=0): 5 clients error explicitly; besu's JNI-deferred behavior unverified pending fuzz | — | Unknown |
 
 ## Cross-cutting observations
 

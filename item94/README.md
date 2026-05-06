@@ -1,11 +1,9 @@
 ---
-status: source-code-reviewed
-impact: unknown
+status: final
+impact: none
 last_update: 2026-05-06
 builds_on: []
 eips: [EIP-2537]
-splits: []
-# main_md_summary: BLS12-381 MSM/Pairing on empty input (k=0): 5 clients error explicitly; besu's JNI-deferred behavior unverified pending fuzz
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
@@ -34,21 +32,17 @@ behavior. Two natural interpretations exist:
 S6.4 hypothesis: a client erroring while another returns
 identity diverges on a reachable transaction.
 
-**Five of six verifiable clients** (revm, geth, erigon,
-nethermind, ethrex) explicitly **error on empty input** via
-wrapper-level length validation BEFORE any underlying-library
-call. **Besu** delegates directly to a JNI native library
-(`LibGnarkEIP2537`) without wrapper-level pre-validation —
-its observable behavior on empty input is determined by the
-JNI binding. The JNI source is not vendored locally; this
-remains the only unverified surface in this audit.
-
-Status `source-code-reviewed` for the five direct-source
-clients; `impact: unknown` until besu's JNI is fuzzed (T2.1).
-Most likely outcome is `none` (gnark-crypto's Go API errors
-on empty input, and besu's JNI is a binding to gnark-crypto),
-but the wrapper-level absence of pre-validation in besu makes
-this a fuzz-priority class.
+**Five of six clients** (revm, geth, erigon, nethermind,
+ethrex) explicitly **error on empty input** via wrapper-level
+length validation BEFORE any underlying-library call. **Besu**
+delegates directly to a JNI native library (`LibGnarkEIP2537`)
+without wrapper-level pre-validation. Direct probing of that
+JNI (`probe/Probe.java`, T2.1 below) shows it returns
+`errorNo=1` with `"invalid input parameters, invalid number
+of pairs"` for all three operations (G1MSM, G2MSM, Pairing)
+on empty input — besu's `computePrecompile` wrapper then
+translates that into the same PRECOMPILE_ERROR halt as the
+other five clients. **No divergence; impact: none.**
 
 Osaka introduces no change to the EIP-2537 precompile
 surface.
@@ -354,11 +348,11 @@ their respective files.
 
 | Hypothesis                                  | revm                                          | geth                                                | erigon                                              | besu                                          | nethermind                                                | ethrex                                                   |
 |---------------------------------------------|------------------------------------------------|-----------------------------------------------------|-----------------------------------------------------|------------------------------------------------|------------------------------------------------------------|----------------------------------------------------------|
-| H1: errors on empty input                   | ✓ `PrecompileHalt::Bls12381G1MsmInputLength`  | ✓ `errBLS12381InvalidInputLength`                   | ✓ `errBLS12381InvalidInputLength`                   | ⚠ JNI-dependent (no wrapper validation)        | ✓ `Errors.InvalidInputLength`                              | ✓ `PrecompileError::ParsingInputError`                   |
+| H1: errors on empty input                   | ✓ `PrecompileHalt::Bls12381G1MsmInputLength`  | ✓ `errBLS12381InvalidInputLength`                   | ✓ `errBLS12381InvalidInputLength`                   | ✓ via JNI (T2.1: errorNo=1, "invalid number of pairs") | ✓ `Errors.InvalidInputLength`                              | ✓ `PrecompileError::ParsingInputError`                   |
 | H2: gas-cost for empty = 0                  | n/a (single-pass `g1_msm` halts early)        | ✓ `RequiredGas` returns 0                            | ✓ `RequiredGas` returns 0                            | ✓ `gasRequirement = 0`                          | ✓ `DataGasCost = 0`, `BaseGasCost = 0`                      | n/a (gas charged in `Run` after length check)             |
-| H3: G2MSM same pattern                      | ✓ `% 288` in `g2_msm.rs`                       | ✓ `% 288` at `contracts.go:1075`                     | ✓ `% 288` parallel to G1                             | ⚠ JNI-dependent                                | ✓ `% 288` in `Bls12381G2MsmPrecompile.cs`                  | ✓ `% 288` at `precompiles.rs:1252`                        |
-| H4: Pairing same pattern                    | ✓ `% 384` in `pairing.rs`                      | ✓ `% 384` at `contracts.go:1139`                     | ✓ `% 384` parallel                                   | ⚠ JNI-dependent                                | ✓ `% 384` in `Bls12381PairingPrecompile.cs`                | ✓ `% 384` at `precompiles.rs:1326`                        |
-| H5: validation = `% pair_size == 0` and len > 0 | ✓ `is_multiple_of(...)` and `!= 0`         | ✓ `len(input) == 0 \|\| len(input)%160 != 0`        | ✓ same                                              | ⚠ no wrapper check                            | ✓ `inputData.Length != 0 && inputData.Length % ItemSize == 0` | ✓ `is_empty() \|\| !is_multiple_of(160)`                |
+| H3: G2MSM same pattern                      | ✓ `% 288` in `g2_msm.rs`                       | ✓ `% 288` at `contracts.go:1075`                     | ✓ `% 288` parallel to G1                             | ✓ via JNI (T2.1)                               | ✓ `% 288` in `Bls12381G2MsmPrecompile.cs`                  | ✓ `% 288` at `precompiles.rs:1252`                        |
+| H4: Pairing same pattern                    | ✓ `% 384` in `pairing.rs`                      | ✓ `% 384` at `contracts.go:1139`                     | ✓ `% 384` parallel                                   | ✓ via JNI (T2.1)                               | ✓ `% 384` in `Bls12381PairingPrecompile.cs`                | ✓ `% 384` at `precompiles.rs:1326`                        |
+| H5: validation = `% pair_size == 0` and len > 0 | ✓ `is_multiple_of(...)` and `!= 0`         | ✓ `len(input) == 0 \|\| len(input)%160 != 0`        | ✓ same                                              | ✓ via JNI (no wrapper check, but native errors) | ✓ `inputData.Length != 0 && inputData.Length % ItemSize == 0` | ✓ `is_empty() \|\| !is_multiple_of(160)`                |
 
 ## Empirical tests
 
@@ -374,28 +368,28 @@ their respective files.
   Spec-defined: input must be multiple of 384. Empty input
   fails.
 
-### T2 — Adversarial probes (priority for besu fuzz)
+### T2 — Adversarial probes
 
-- **T2.1 (priority — besu native JNI behavior on empty
-  G1MSM input).** Targeted state-test vector: tx calls `0x0c`
-  with empty calldata, gas budget 100000. Compare:
-  - revm/geth/erigon/nethermind/ethrex: precompile fails,
-    sender pays full 100000 gas, no contract output.
-  - besu (native enabled, default in production): observe
-    whether `eip2537_perform_operation` returns 0 (success)
-    or non-zero (error). If it returns 0 with empty output,
-    besu **succeeds** the precompile call (push padded
-    zeros to the outer stack), diverging from the other 5
-    clients on a reachable transaction.
-  - Reachability A: any tx can call `0x0c` with empty
-    calldata. **Highest priority.**
-- **T2.2 (priority — besu cache poisoning probe).** Besu
-  result-cache (`g1MSMCache`) keys on `getCacheKey(input,
-  inputLimit)`. For empty input the key is constant. First
-  call populates cache; subsequent calls return cached.
-  If JNI behavior on empty has any non-determinism (warmup,
-  JVM state) the cache locks in the first outcome. Probe
-  with thousands of empty-input calls under contention.
+- **T2.1 (besu native JNI behavior on empty G1MSM/G2MSM/Pairing input)
+  — RESOLVED.** Direct JNI probe in `probe/Probe.java` (build/run via
+  `probe/run.sh` against the locally-built `besu/ethereum/evmtool`
+  classpath) calls `LibGnarkEIP2537.eip2537_perform_operation` with a
+  zero-length input buffer for each of the three operation shims:
+
+  ```
+  G1MSM   (operationId 2):   errorNo=1, errorString="invalid input parameters, invalid number of pairs"
+  G2MSM   (operationId 4):   errorNo=1, errorString="invalid input parameters, invalid number of pairs"
+  Pairing (operationId 5):   errorNo=1, errorString="invalid input parameters, invalid number of pairs"
+  ```
+
+  All three return non-zero. besu's `computePrecompile` wrapper
+  translates `errorNo != 0` to `PrecompileContractResult.halt(...,
+  ExceptionalHaltReason.PRECOMPILE_ERROR)` — observable to the calling
+  frame as "precompile fails, all gas consumed, no output", identical
+  to the other 5 clients. **Hypothesis disconfirmed; no divergence.**
+- **T2.2 (besu cache poisoning probe) — moot.** Now that the JNI's
+  empty-input behavior is deterministic (errorNo=1), the cache
+  lock-in concern doesn't apply: every call produces the same halt.
 - **T2.3 (1-pair G1MSM, scalar = 0).** Input: 160 bytes,
   valid G1 point in subgroup, scalar = 0. Spec: `0 * P =
   identity`. Output: 128 zero bytes. Distinct code path
@@ -432,38 +426,40 @@ their respective files.
 
 ## Conclusion
 
-**Five-of-five direct-source convergence**: revm, geth,
-erigon, nethermind, and ethrex all error on empty input to
-G1MSM, G2MSM, and Pairing precompiles via explicit
-input-length validation in the wrapper code (with the
-positive-length precondition `input != 0` AND
-`input % pair_size == 0`).
-
-**Besu deferred to fuzz**: besu's `AbstractBLS12PrecompiledContract.computePrecompile`
-does NOT validate empty input before calling the JNI. The
-JNI's behavior on empty input determines besu's observable
-behavior. If the JNI inherits gnark-crypto's typical "error
-on empty" Go-API convention, besu also errors and there's no
-divergence. If the JNI silently returns
-success-with-empty-output, besu diverges from the 5 other
-clients on a reachable transaction (T2.1).
+**No divergence.** The five direct-source clients (revm,
+geth, erigon, nethermind, ethrex) all error on empty input
+via explicit wrapper-level validation. Besu's wrapper omits
+the pre-check but its bundled gnark JNI errors on its own:
+T2.1 (`probe/Probe.java`) confirms `eip2537_perform_operation`
+returns `errorNo=1` with `"invalid input parameters, invalid
+number of pairs"` for empty G1MSM, G2MSM, and Pairing input,
+which besu's `computePrecompile` translates into the same
+PRECOMPILE_ERROR halt as the other five clients. All six
+agree on observable behavior: precompile fails, all gas
+consumed, no output.
 
 **Spec is silent**: EIP-2537 says input is "interpreted as
 byte concatenation of `k` slices" but doesn't specify k=0
-behavior. The five direct-source clients have
-**independently converged** on the "error" interpretation,
-which is fortunate but not spec-mandated. A future spec
-amendment should explicitly define k=0 behavior for the
-three MSM/pairing precompiles to remove ambiguity.
+behavior. The five direct-source clients **independently
+converged** on the "error" interpretation; the gnark JNI
+besu uses also errors. The convergence is robust but not
+spec-mandated — a future spec amendment should explicitly
+define k=0 for the three MSM/pairing precompiles to remove
+ambiguity (and so future implementations don't accidentally
+pick the math-natural "identity" interpretation).
 
-**Osaka introduces no change** to the EIP-2537 surface, so
-the recheck against current checkouts (geth `v1.17.2-107`,
-erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
-`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
-ethrex `v10.0.0-9`) confirms the prior conclusion: source
-status is `source-code-reviewed` for the five
-direct-source clients; impact remains `unknown` until
-T2.1 fuzzes besu's JNI behavior.
+**Besu wrapper is fragile, not buggy.** The current
+behavior is correct only because the bundled gnark JNI
+happens to reject empty input. If besu ever swaps in a
+different BLS12-381 backend, or the gnark library's
+empty-input convention shifts, the absence of a wrapper-
+level pre-check would re-open the divergence. A defensive
+`if (input.isEmpty()) return halt(...)` short-circuit in
+`AbstractBLS12PrecompiledContract.computePrecompile` is
+recommended as defense-in-depth (out of scope for this item;
+filed as recommendation 2 below).
+
+**Osaka introduces no change** to the EIP-2537 surface.
 
 Recommendations for follow-up (out of scope):
 
