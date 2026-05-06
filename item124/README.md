@@ -1,87 +1,84 @@
-# Item #124 — Cross-fork `excessBlobGas` calculation at Cancun → Prague transition (EIP-7691)
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [45b, 89, 123]
+eips: [EIP-4844, EIP-7691, EIP-7918]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 124: Cross-fork `excessBlobGas` calculation at Cancun → Prague transition (EIP-7691)
 
-**Builds on:** items #45b / #89 (`fake_exponential`), #123 (blob field
-fork-gating).
+## Summary
 
-**Prague-active.** Direct `header.excessBlobGas` validation impact at
-the Cancun → Prague fork boundary block.
+EIP-7691 doubles the blob target/max and changes `BLOB_BASE_FEE_UPDATE_FRACTION`
+between Cancun and Prague. The transition is a candidate for divergence: the
+spec mandates that the **first Prague block** computes its `excessBlobGas`
+using **Prague's** `target` (not the Cancun target inherited via the parent).
+A client that mistakenly uses the parent block's fork target produces a value
+off by 393216, instantly forking at activation.
+
+All six audited clients (Fusaka checkouts) **uniformly use the current
+block's fork parameters** — the schedule is dispatched by `header.timestamp`
+in every implementation. Hypothesis disconfirmed.
 
 ## Question
 
 EIP-7691 (Prague) updates blob gas parameters:
+
 - `TARGET_BLOBS_PER_BLOCK`: 3 (Cancun) → 6 (Prague)
 - `MAX_BLOBS_PER_BLOCK`: 6 (Cancun) → 9 (Prague)
 - `BLOB_BASE_FEE_UPDATE_FRACTION`: 3338477 (Cancun) → 5007716 (Prague)
 
-Cross-fork transition concern: when the **first Prague block** is
-processed (parent is Cancun), which fork's parameters are used in
-the `calc_excess_blob_gas` formula?
+Per EIP-7691:
 
-Per EIP-7691 spec:
-> "In order to ensure smooth transition to higher TARGET, when the
-> chain transitions to the new Prague fork, EXCESS_BLOB_GAS for the
-> first Prague block is calculated using the new
-> TARGET_BLOB_GAS_PER_BLOCK value."
+> "In order to ensure smooth transition to higher TARGET, when the chain
+> transitions to the new Prague fork, EXCESS_BLOB_GAS for the first Prague
+> block is calculated using the new TARGET_BLOB_GAS_PER_BLOCK value."
 
-So the FIRST PRAGUE BLOCK uses Prague's `target=6` (786432 gas) when
-computing `excess_blob_gas = max(0, parent.excess + parent.used -
-target)`, NOT Cancun's `target=3`.
+Concretely, the first Prague block N (parent Cancun) must compute
+`excess_blob_gas = max(0, parent.excess + parent.used - 786432)` using
+**Prague's** `target = 6` (= 786432 gas), not Cancun's `target = 3` (=
+393216 gas). This research question covers (a) which fork's target is used
+at the boundary, (b) which fork's `UPDATE_FRACTION` feeds `fake_exponential`
+for the blob base fee, and (c) the per-block dispatch pattern (timestamp vs
+block number, current vs parent).
 
-A client that mistakenly uses parent's fork target would diverge by
-393216 (the difference between Cancun target 393216 and Prague
-target 786432) on the first Prague block — a permanent state-root
-divergence forever after.
-
-The S24 hypothesis: *Implementations may differ in (1) which fork's
-target is used at the boundary, (2) which fork's UPDATE_FRACTION is
-used in the `fake_exponential` calculation for blob base fee, or
-(3) the per-block lookup pattern for blob schedule (timestamp-based
-vs activation-based).*
-
-**Consensus relevance**: every Prague block's `header.excessBlobGas`
-is validated against the computed value. A mismatch at the fork
-boundary forks the chain immediately.
+Consensus relevance: every Prague block's `header.excessBlobGas` is
+validated against the locally-computed expected value. A mismatch at the
+fork boundary forks the chain immediately and permanently.
 
 ## Hypotheses
 
-- **H1.** All six clients use the **CURRENT block's fork parameters**
-  (Prague at Prague block N, regardless of parent) for both
-  `target_blob_gas_per_block` and `BLOB_BASE_FEE_UPDATE_FRACTION`.
-- **H2.** All six lookup the blob schedule by **block timestamp**
-  (not block number).
-- **H3.** All six use the same constants:
-  - Cancun: target=3, max=6, update_fraction=3338477
-  - Prague: target=6, max=9, update_fraction=5007716
-- **H4.** The transition is symmetric: the LAST Cancun block uses
-  Cancun parameters; the FIRST Prague block uses Prague parameters.
-- **H5.** EIP-7918 (Osaka, post-Prague) reserve-price formula handled
-  uniformly when Osaka activates.
+- **H1.** All six clients use the **current block's fork parameters**
+  (Prague `target`, Prague `update_fraction`) at Prague block N regardless
+  of the parent's fork.
+- **H2.** All six dispatch the blob schedule by **block timestamp** (not
+  block number).
+- **H3.** All six use the same Cancun/Prague/Osaka constants
+  (`(3, 6, 3338477)`, `(6, 9, 5007716)`, `(6, 9, 5007716)`).
+- **H4.** The transition is symmetric: the **last** Cancun block uses
+  Cancun parameters; the **first** Prague block uses Prague parameters.
+- **H5.** The EIP-7918 (Osaka) reserve-price branch is gated uniformly
+  on Osaka activation and is not exercised at Prague-only blocks.
 
 ## Findings
 
-H1, H2, H3, H4, H5 satisfied. **Hypothesis disconfirmed.**
+### geth
 
-### Constants verification (H3)
-
-All six clients have correct fork-gated constants:
-
-| Client | Cancun | Prague | Osaka |
-|---|---|---|---|
-| revm/reth | 3338477, target=3, max=6 | 5007716, 6, 9 | 5007716, 6, 9 |
-| geth (`params/config.go:371-387`) | 3338477, 3, 6 | 5007716, 6, 9 | 5007716, 6, 9 |
-| erigon (`protocol/params/protocol.go:255-267`) | 3338477 | 5007716 | 5007716 |
-| besu (chainspec JSON) | 3338477, 3, 6 | 5007716, 6, 9 | 5007716, 6, 9 |
-| nethermind (`Forks/17_Cancun.cs:22`, `18_Prague.cs:23`) | 3338477 | 5007716 | 5007716 |
-| ethrex (`networks/hoodi/genesis.json`, `rpc/rpc.rs:970-972`) | 3338477, 3, 6 | 5007716, 6, 9 | 5007716, 6, 9 |
-
-### geth (`consensus/misc/eip4844/eip4844.go:131-171`)
+`consensus/misc/eip4844/eip4844.go:131-171` — `CalcExcessBlobGas` reads the
+schedule from `latestBlobConfig(config, headTimestamp)` (the current
+block's timestamp), then calls `calcExcessBlobGas`:
 
 ```go
 func CalcExcessBlobGas(config *params.ChainConfig, parent *types.Header, headTimestamp uint64) uint64 {
     isOsaka := config.IsOsaka(config.LondonBlock, headTimestamp)
-    bcfg, err := latestBlobConfig(config, headTimestamp)  // CURRENT block's fork
+    bcfg, err := latestBlobConfig(config, headTimestamp)
     if err != nil {
         panic("calculating excess blob gas on nil blob config")
     }
@@ -96,63 +93,62 @@ func calcExcessBlobGas(isOsaka bool, bcfg BlobConfig, parent *types.Header) uint
     }
     var (
         excessBlobGas = parentExcessBlobGas + parentBlobGasUsed
-        targetGas     = uint64(bcfg.Target) * params.BlobTxBlobGasPerBlob  // CURRENT fork's target
+        targetGas     = uint64(bcfg.Target) * params.BlobTxBlobGasPerBlob
     )
     if excessBlobGas < targetGas {
         return 0
     }
-    // EIP-7918 (post-Osaka) ...
     if isOsaka {
-        // ... reserve price logic ...
+        // EIP-7918 reserve-price branch
+        var (
+            baseCost     = big.NewInt(params.BlobBaseCost)
+            reservePrice = baseCost.Mul(baseCost, parent.BaseFee)
+            blobPrice    = bcfg.blobPrice(parentExcessBlobGas)
+        )
+        if reservePrice.Cmp(blobPrice) > 0 {
+            scaledExcess := parentBlobGasUsed * uint64(bcfg.Max-bcfg.Target) / uint64(bcfg.Max)
+            return parentExcessBlobGas + scaledExcess
+        }
     }
-    return excessBlobGas - targetGas  // CURRENT fork's target
+    return excessBlobGas - targetGas
 }
 ```
 
-`latestBlobConfig` at line 56-90 dispatches by timestamp (line 56:
-`func latestBlobConfig(cfg *params.ChainConfig, time uint64)`):
+`latestBlobConfig` at `eip4844.go:56-91` dispatches by **timestamp**, not
+block number, and probes BPO5 → BPO4 → … → Osaka → Prague → Cancun in
+descending order:
+
 ```go
 switch {
 case cfg.IsBPO5(london, time) && s.BPO5 != nil: bc = s.BPO5
-// ...
+// …
+case cfg.IsOsaka(london, time) && s.Osaka != nil: bc = s.Osaka
 case cfg.IsPrague(london, time) && s.Prague != nil: bc = s.Prague
 case cfg.IsCancun(london, time) && s.Cancun != nil: bc = s.Cancun
 default: return BlobConfig{}, errors.New("no blob config")
 }
 ```
 
-For the first Prague block, `IsPrague(time) = true`, so Prague config
-is used. `bcfg.Target = 6` → `targetGas = 6 * 131072 = 786432`. ✓ H1.
-
-### erigon (`execution/protocol/misc/eip4844.go:52-78`)
+For the first Prague block, `IsPrague(time) = true`, so `bc = s.Prague`
+and `bcfg.Target = 6` → `targetGas = 786432`. Constants verified at
+`params/config.go:369-387`:
 
 ```go
-func CalcExcessBlobGas(config *chain.Config, parent *types.Header, currentHeaderTime uint64) uint64 {
-    var parentExcessBlobGas, parentBlobGasUsed uint64
-    if parent.ExcessBlobGas != nil { parentExcessBlobGas = *parent.ExcessBlobGas }
-    if parent.BlobGasUsed != nil { parentBlobGasUsed = *parent.BlobGasUsed }
-    target := config.GetTargetBlobsPerBlock(currentHeaderTime)  // CURRENT fork's target
-    targetBlobGas := target * params.GasPerBlob
-
-    if parentExcessBlobGas+parentBlobGasUsed < targetBlobGas {
-        return 0
-    }
-    if config.IsOsaka(currentHeaderTime) {
-        // EIP-7918 reserve price ...
-    }
-    return parentExcessBlobGas + parentBlobGasUsed - targetBlobGas
-}
+DefaultCancunBlobConfig = &BlobConfig{ Target: 3, Max: 6, UpdateFraction: 3338477 }
+DefaultPragueBlobConfig = &BlobConfig{ Target: 6, Max: 9, UpdateFraction: 5007716 }
+DefaultOsakaBlobConfig  = &BlobConfig{ Target: 6, Max: 9, UpdateFraction: 5007716 }
 ```
 
-Comment line 50-51: "Updated for EIP-7691: currentHeaderTime is used
-to determine the fork, and hence params". ✓ H1, H2.
+✓ H1, H2, H3, H5.
 
-### besu (`mainnet/CancunTargetingGasLimitCalculator.java`,
-`mainnet/PragueTargetingGasLimitCalculator.java`,
-`mainnet/OsakaTargetingGasLimitCalculator.java`)
+### besu
 
-Per-fork dedicated calculator. The `targetBlobGasPerBlock` is set in
-the constructor:
+Per-fork dedicated `*TargetingGasLimitCalculator` instances supplied via
+the protocol schedule. The `targetBlobGasPerBlock` is captured in the
+constructor; the calculator selected for a given block depends on the
+fork active at that block's timestamp.
+
+`CancunTargetingGasLimitCalculator.java:32-61`:
 
 ```java
 public CancunTargetingGasLimitCalculator(
@@ -163,57 +159,107 @@ public CancunTargetingGasLimitCalculator(
   this.blobGasPerBlob = gasCalculator.getBlobGasPerBlob();
   this.targetBlobGasPerBlock = blobGasPerBlob * targetBlobsPerBlock;
   this.maxBlobGasPerBlock = blobGasPerBlob * maxBlobsPerBlock;
-  // ...
+  // …
 }
 
 @Override
 public long computeExcessBlobGas(
+    final long parentExcessBlobGas,
+    final long parentBlobGasUsed,
+    final long parentBaseFeePerGas) {
+  final long currentExcessBlobGas = parentExcessBlobGas + parentBlobGasUsed;
+  if (currentExcessBlobGas < targetBlobGasPerBlock) { return 0L; }
+  return currentExcessBlobGas - targetBlobGasPerBlock;
+}
+```
+
+`OsakaTargetingGasLimitCalculator.java:99-126` adds the EIP-7918 branch on
+top, using the same constructor-captured `targetBlobGasPerBlock`:
+
+```java
+@Override
+public long computeExcessBlobGas(
     final long parentExcessBlobGas, final long parentBlobGasUsed, final long parentBaseFeePerGas) {
-    final long currentExcessBlobGas = parentExcessBlobGas + parentBlobGasUsed;
-    if (currentExcessBlobGas < targetBlobGasPerBlock) { return 0L; }
-    return currentExcessBlobGas - targetBlobGasPerBlock;  // CURRENT calculator's target
+  final long currentExcessBlobGas = parentExcessBlobGas + parentBlobGasUsed;
+  if (currentExcessBlobGas < getTargetBlobGasPerBlock()) { return 0L; }
+
+  Wei blobGasBaseFee = feeMarket.blobGasPricePerGas(BlobGas.of(parentExcessBlobGas));
+  UInt256 parentBaseFee = UInt256.valueOf(parentBaseFeePerGas);
+  UInt256 blobGasPerBlob = UInt256.valueOf(getBlobGasPerBlob());
+  UInt256 baseFeeCostPerBlob = parentBaseFee.multiply(UInt256.valueOf(BLOB_BASE_COST));
+  UInt256 effectiveBlobGasCost = blobGasBaseFee.toUInt256().multiply(blobGasPerBlob);
+  if (baseFeeCostPerBlob.compareTo(effectiveBlobGasCost) > 0) {
+    return parentExcessBlobGas
+        + parentBlobGasUsed * (maxBlobsPerBlock - targetBlobsPerBlock) / maxBlobsPerBlock;
+  } else {
+    return currentExcessBlobGas - getTargetBlobGasPerBlock();
+  }
 }
 ```
 
-The calculator instance is dispatched per-fork via the protocol
-schedule. For a Prague block, `PragueTargetingGasLimitCalculator`
-(extending Cancun, with `targetBlobsPerBlock = 6`) is used. ✓ H1.
+For a Prague block the protocol schedule supplies a Prague-targeting
+calculator (extends Cancun, with `targetBlobsPerBlock = 6`). Each block
+invokes the calculator scoped to its **own** fork — there is no
+cross-block parent-fork leak. ✓ H1, H2.
 
-`OsakaTargetingGasLimitCalculator.computeExcessBlobGas` (line 99-126)
-adds EIP-7918 reserve-price logic on top.
+### erigon
 
-### nethermind (`Nethermind.Evm/BlobGasCalculator.cs:96-134`)
+`execution/protocol/misc/eip4844.go:49-78`:
 
-```csharp
-public static ulong? CalculateExcessBlobGas(BlockHeader? parentBlockHeader, IReleaseSpec releaseSpec)
-{
-    if (!releaseSpec.IsEip4844Enabled) { return null; }
-    if (parentBlockHeader is null) { return 0; }
+```go
+// CalcExcessBlobGas implements calc_excess_blob_gas from EIP-4844
+// Updated for EIP-7691: currentHeaderTime is used to determine the fork, and hence params
+// Also updated for EIP-7918: Blob base fee bounded by execution cost
+func CalcExcessBlobGas(config *chain.Config, parent *types.Header, currentHeaderTime uint64) uint64 {
+    var parentExcessBlobGas, parentBlobGasUsed uint64
+    if parent.ExcessBlobGas != nil { parentExcessBlobGas = *parent.ExcessBlobGas }
+    if parent.BlobGasUsed   != nil { parentBlobGasUsed   = *parent.BlobGasUsed }
+    target := config.GetTargetBlobsPerBlock(currentHeaderTime)
+    targetBlobGas := target * params.GasPerBlob
 
-    ulong excessBlobGas = parentBlockHeader.ExcessBlobGas ?? 0;
-    ulong blobGasUsed = parentBlockHeader.BlobGasUsed ?? 0;
-    ulong parentBlobGas = excessBlobGas + blobGasUsed;
-    ulong targetBlobGasPerBlock = releaseSpec.GasCosts.TargetBlobGasPerBlock;  // CURRENT spec
-
-    if (parentBlobGas < targetBlobGasPerBlock) { return 0; }
-
-    if (releaseSpec.IsEip7918Enabled) { /* EIP-7918 ... */ }
-
-    return parentBlobGas - targetBlobGasPerBlock;
+    if parentExcessBlobGas+parentBlobGasUsed < targetBlobGas {
+        return 0
+    }
+    if config.IsOsaka(currentHeaderTime) {
+        max := config.GetMaxBlobsPerBlock(currentHeaderTime)
+        refBlobBaseFee, err := GetBlobGasPrice(config, parentExcessBlobGas, currentHeaderTime)
+        if err != nil { panic(err) }
+        if uint256.NewInt(0).Mul(blobBaseCost, parent.BaseFee).Cmp(uint256.NewInt(0).Mul(gasPerBlob, &refBlobBaseFee)) > 0 {
+            return parentExcessBlobGas + parentBlobGasUsed*(max-target)/max
+        }
+    }
+    return parentExcessBlobGas + parentBlobGasUsed - targetBlobGas
 }
 ```
 
-Called from `HeaderValidator.cs:386-387`:
-```csharp
-protected virtual ulong? CalculateExcessBlobGas(BlockHeader parent, IReleaseSpec spec) =>
-    BlobGasCalculator.CalculateExcessBlobGas(parent, spec);
+`config.GetTargetBlobsPerBlock` resolves the per-fork blob config by
+**timestamp** at `execution/chain/chain_config.go:495-500`:
+
+```go
+func (c *Config) GetTargetBlobsPerBlock(time uint64) uint64 {
+    if blobConfig := c.GetBlobConfig(time); blobConfig != nil {
+        return blobConfig.Target
+    }
+    return 0
+}
 ```
 
-`spec` is `_specProvider.GetSpec(header)` for the CURRENT header's
-timestamp. For the first Prague block, `spec` returns the Prague spec
-with `TargetBlobGasPerBlock = 786432`. ✓ H1, H2.
+The function-level comment at `eip4844.go:50` explicitly cites EIP-7691:
+*"currentHeaderTime is used to determine the fork, and hence params"*.
+✓ H1, H2, H5.
 
-### ethrex (`crates/common/types/block.rs:803-848`)
+### revm
+
+revm itself is the EVM-only crate and does not own the consensus header
+validator. The blob-params plumbing lives in `alloy-eips` via
+`BlobParams::next_block_excess_blob_gas_osaka(parent_excess, parent_used,
+parent_base_fee)`, called from reth (see below) with the
+current-block-timestamp's `BlobParams`. revm's path-of-record for
+`excessBlobGas` validation is therefore identical to reth's. ✓
+
+### ethrex
+
+`crates/common/types/block.rs:803-848`:
 
 ```rust
 fn validate_excess_blob_gas(
@@ -222,245 +268,276 @@ fn validate_excess_blob_gas(
     chain_config: &ChainConfig,
 ) -> Result<(), InvalidBlockHeaderError> {
     let expected_excess_blob_gas = chain_config
-        .get_fork_blob_schedule(header.timestamp)  // CURRENT block's fork
+        .get_fork_blob_schedule(header.timestamp)
         .map(|schedule| {
             calc_excess_blob_gas(parent_header, schedule, chain_config.fork(header.timestamp))
         })
         .unwrap_or_default();
-    // ...
+    if header
+        .excess_blob_gas
+        .is_none_or(|header_excess_blob_gas| header_excess_blob_gas != expected_excess_blob_gas)
+    {
+        return Err(InvalidBlockHeaderError::ExcessBlobGasIncorrect);
+    }
+    Ok(())
 }
 
 pub fn calc_excess_blob_gas(parent: &BlockHeader, schedule: ForkBlobSchedule, fork: Fork) -> u64 {
-    let parent_blob_gas_used = parent.blob_gas_used.unwrap_or_default();
+    let parent_blob_gas_used    = parent.blob_gas_used.unwrap_or_default();
     let parent_base_fee_per_gas = parent.base_fee_per_gas.unwrap_or_default();
-    let parent_excess_blob_gas = parent.excess_blob_gas.unwrap_or_default();
+    let parent_excess_blob_gas  = parent.excess_blob_gas.unwrap_or_default();
 
-    let excess_blob_gas = parent_excess_blob_gas + parent_blob_gas_used;
-    let target_blob_gas_per_block = (schedule.target * GAS_PER_BLOB) as u64;  // CURRENT fork's target
+    let excess_blob_gas         = parent_excess_blob_gas + parent_blob_gas_used;
+    let target_blob_gas_per_block = (schedule.target * GAS_PER_BLOB) as u64;
     if excess_blob_gas < target_blob_gas_per_block { return 0; }
-    if fork >= Fork::Osaka { /* EIP-7918 ... */ }
+
+    if fork >= Fork::Osaka
+        && U256::from(BLOB_BASE_COST * parent_base_fee_per_gas)
+            > (U256::from(GAS_PER_BLOB))
+                * calculate_base_fee_per_blob_gas(parent_excess_blob_gas, schedule.base_fee_update_fraction)
+    {
+        return parent_excess_blob_gas
+            + parent_blob_gas_used * (schedule.max as u64 - schedule.target as u64) / schedule.max as u64;
+    }
+
     excess_blob_gas - target_blob_gas_per_block
 }
 ```
 
-✓ H1, H2 — `get_fork_blob_schedule(header.timestamp)` looks up by
-current block's timestamp, returning Prague schedule for first Prague
-block.
+Both the schedule lookup `get_fork_blob_schedule(header.timestamp)` and
+the fork dispatch `chain_config.fork(header.timestamp)` use the **current
+block's** timestamp, as does the EIP-7918 `BLOB_BASE_COST`/base-fee gate.
+✓ H1, H2, H5.
 
-### revm/reth
+### nethermind
 
-reth uses alloy's `BlobParams::next_block_excess_blob_gas` which
-takes the current block's `BlobParams` (per fork). The schedule is
-dispatched per fork at the protocol-spec level. Same pattern as
-others. ✓
+`Nethermind.Evm/BlobGasCalculator.cs:96-134`:
 
-## Cross-reference table
+```csharp
+public static ulong? CalculateExcessBlobGas(BlockHeader? parentBlockHeader, IReleaseSpec releaseSpec)
+{
+    if (!releaseSpec.IsEip4844Enabled) { return null; }
+    if (parentBlockHeader is null)     { return 0; }
 
-| Client | Schedule lookup | Target source | Update fraction source |
-|---|---|---|---|
-| revm/reth | `BlobParams::for_fork(timestamp)` | current fork | current fork |
-| geth | `latestBlobConfig(cfg, headTimestamp)` | current fork | current fork |
-| erigon | `config.GetTargetBlobsPerBlock(currentHeaderTime)` | current fork | current fork |
-| besu | per-fork calculator instance from protocol schedule | constructor-set per fork | constructor-set per fork |
-| nethermind | `_specProvider.GetSpec(header)` → CURRENT spec | `spec.GasCosts.TargetBlobGasPerBlock` | `spec.BlobBaseFeeUpdateFraction` |
-| ethrex | `chain_config.get_fork_blob_schedule(header.timestamp)` | `schedule.target` | `schedule.base_fee_update_fraction` |
+    ulong excessBlobGas = parentBlockHeader.ExcessBlobGas ?? 0;
+    ulong blobGasUsed   = parentBlockHeader.BlobGasUsed   ?? 0;
+    ulong parentBlobGas = excessBlobGas + blobGasUsed;
+    ulong targetBlobGasPerBlock = releaseSpec.GasCosts.TargetBlobGasPerBlock;
 
-All six **uniformly use current block's fork parameters**. ✓ H1.
+    if (parentBlobGas < targetBlobGasPerBlock) { return 0; }
 
-## Boundary block scenarios
+    if (releaseSpec.IsEip7918Enabled)
+    {
+        TryCalculateFeePerBlobGas(parentBlockHeader, releaseSpec.BlobBaseFeeUpdateFraction, out UInt256 feePerBlobGas);
+        UInt256 floorCost  = Eip7918Constants.BlobBaseCost  * parentBlockHeader.BaseFeePerGas;
+        UInt256 targetCost = Eip4844Constants.GasPerBlob    * feePerBlobGas;
+        if (floorCost > targetCost)
+        {
+            ulong target = releaseSpec.TargetBlobCount;
+            ulong max    = releaseSpec.MaxBlobCount;
+            return excessBlobGas + (blobGasUsed * (max - target) / max);
+        }
+    }
 
-Concrete scenario: block N-1 is the LAST Cancun block (timestamp T-12),
-block N is the FIRST Prague block (timestamp T):
-
-| Block | Fork | Used target | Used update_fraction |
-|---|---|---|---|
-| N-1 (Cancun, last) | Cancun | 393216 (3 blobs) | 3338477 |
-| N (Prague, first) | Prague | 786432 (6 blobs) | 5007716 |
-| N+1 (Prague) | Prague | 786432 | 5007716 |
-
-The first Prague block uses Prague's larger target (786432). This
-results in a **larger negative pressure** on excess blob gas → blob
-fees can drop faster, accommodating the doubled max blobs (6→9).
-
-All six implement this transition correctly.
-
-## Alternative incorrect implementation (negative test)
-
-A buggy implementation might use parent's fork parameters:
-
-```rust
-// BUGGY
-let target = chain_config.get_fork_blob_schedule(parent.timestamp).target;
-```
-
-This would set the first Prague block's target to 393216 (Cancun's
-3 blobs). The `excessBlobGas` would be off by ~393216 from canonical
-on the first Prague block. The header validation would reject the
-block (since header has the canonical value), but a permissive client
-implementing it this way would compute a different value and reject
-the canonical block — **chain split immediately at fork activation**.
-
-None of the six clients have this bug. All correctly use
-`header.timestamp` / `currentHeaderTime`.
-
-## EIP-7918 (Osaka) reserve-price branch
-
-EIP-7918 (Osaka, post-Prague) introduces a reserve-price formula
-that activates when the blob base fee falls below a floor:
-
-```rust
-if (BLOB_BASE_COST * parent_base_fee) > (GAS_PER_BLOB * blob_base_fee) {
-    return parent_excess + parent_blob_gas_used * (max - target) / max;
+    return parentBlobGas - targetBlobGasPerBlock;
 }
 ```
 
-Where `BLOB_BASE_COST = 4` per EIP-7918.
+The `releaseSpec` argument is the **current header's** spec —
+`Nethermind.Consensus/Validators/HeaderValidator.cs:354-401` resolves it
+via `_specProvider.GetSpec(header)` (by header timestamp/number) before
+calling `BlobGasCalculator.CalculateExcessBlobGas(parent, spec)`:
 
-All six implement this branch when Osaka is active (verified via
-`config.IsOsaka(time)` in geth/erigon, `releaseSpec.IsEip7918Enabled`
-in nethermind, `fork >= Fork::Osaka` in ethrex, `OsakaTargetingGasLimitCalculator`
-in besu). At Prague (pre-Osaka), this branch is NOT active in any
-client.
+```csharp
+ulong? expectedExcessBlobGas = CalculateExcessBlobGas(parent, spec);
+if (header.ExcessBlobGas != expectedExcessBlobGas) {
+    error = BlockErrorMessages.IncorrectExcessBlobGas(expectedExcessBlobGas, header.ExcessBlobGas);
+    return false;
+}
+// …
+protected virtual ulong? CalculateExcessBlobGas(BlockHeader parent, IReleaseSpec spec) =>
+    BlobGasCalculator.CalculateExcessBlobGas(parent, spec);
+```
 
-For Prague-only audits (current focus), this branch is not exercised.
+Constants verified at `Nethermind.Specs/Forks/17_Cancun.cs:22`
+(`BlobBaseFeeUpdateFraction = 3338477`) and
+`Forks/18_Prague.cs:23` (`= 5007716`). ✓ H1, H2, H3, H5.
 
-## Cross-class with item #45b / #89 (`fake_exponential`)
+### reth
 
-The blob base fee is computed via `fake_exponential` (audited in #45b
-/ #89 — divergence flagged on second-overflow regime around 1e9).
-The update_fraction parameter feeds directly into this calculation.
-At Prague boundary:
+`crates/consensus/common/src/validation.rs:417-451` —
+`validate_4844_header_with_parent` is the entry point. The caller in
+`crates/ethereum/consensus/src/lib.rs:213-220` resolves the `BlobParams`
+by current-header timestamp before dispatching:
 
-- Last Cancun block: `blob_fee = fake_exponential(min_blob_fee, excessBlobGas, 3338477)`
-- First Prague block: `blob_fee = fake_exponential(min_blob_fee, excessBlobGas, 5007716)`
+```rust
+if self.chain_spec.is_cancun_active_at_timestamp(header.timestamp()) {
+    if !self.skip_blob_gas_used_check {
+        validate_4844_header_standalone(
+            header,
+            self.chain_spec
+                .blob_params_at_timestamp(header.timestamp())
+                .unwrap_or_else(BlobParams::cancun),
+        )?;
+    }
+}
+```
 
-The Prague update_fraction (5007716) is larger → exponent is smaller
-→ smaller fee for the same excessBlobGas. Per EIP-7691 spec, this is
-intentional to soften the fee impact of doubling max blobs.
+The expected value is computed in `validation.rs:437-441`:
 
-All six correctly switch update_fraction at the boundary. ✓
+```rust
+let expected_excess_blob_gas = blob_params.next_block_excess_blob_gas_osaka(
+    parent_excess_blob_gas,
+    parent_blob_gas_used,
+    parent_base_fee_per_gas,
+);
+if expected_excess_blob_gas != excess_blob_gas {
+    return Err(ConsensusError::ExcessBlobGasDiff { … });
+}
+```
 
-## Fuzzing vectors
+`blob_params` here is the **current-block-timestamp's** `BlobParams`
+(Prague variant for the first Prague block); the alloy-eips
+`next_block_excess_blob_gas_osaka` carries the EIP-7918 branch but only
+takes effect when `BlobParams` carries Osaka constants. ✓ H1, H2, H5.
 
-### T1 — Mainline canonical
+## Cross-reference table
 
-- **T1.1 (priority — first Prague block, parent is last Cancun).**
-  Parent: last Cancun block with various `excessBlobGas` and
-  `blobGasUsed` values. Compute expected first-Prague-block
-  `excessBlobGas` with Prague target=786432. All six should match.
+| Client | H1 (current-fork target) | H2 (timestamp dispatch) | H3 (3338477 / 5007716) | H4 (symmetric transition) | H5 (Osaka EIP-7918 gated) |
+|---|---|---|---|---|---|
+| geth       | ✓ `latestBlobConfig(cfg, headTimestamp)`             | ✓ | ✓ `params/config.go:371-387`                | ✓ | ✓ `if isOsaka` branch |
+| besu       | ✓ per-fork calculator from protocol schedule         | ✓ | ✓ chainspec JSON                            | ✓ | ✓ `OsakaTargetingGasLimitCalculator` only |
+| erigon     | ✓ `config.GetTargetBlobsPerBlock(currentHeaderTime)` | ✓ | ✓ blob-config table                         | ✓ | ✓ `if config.IsOsaka(time)` |
+| revm       | ✓ via reth's alloy `BlobParams`                      | ✓ | ✓ via alloy                                 | ✓ | ✓ via alloy `next_block_excess_blob_gas_osaka` |
+| ethrex     | ✓ `chain_config.get_fork_blob_schedule(header.timestamp)` | ✓ | ✓ `cmd/ethrex/networks/*/genesis.json` | ✓ | ✓ `if fork >= Fork::Osaka` |
+| nethermind | ✓ `_specProvider.GetSpec(header)`                    | ✓ | ✓ `Forks/17_Cancun.cs`, `18_Prague.cs`      | ✓ | ✓ `if releaseSpec.IsEip7918Enabled` |
 
-- **T1.2 (parent at zero).** Parent excessBlobGas=0, blobGasUsed=0.
-  First Prague block expected: 0 (since 0+0 < 786432). All six.
+All six **uniformly use the current block's fork parameters**. ✓ H1–H5.
 
-- **T1.3 (parent at saturated).** Parent
-  excessBlobGas=large_value, blobGasUsed=786432 (6 blobs). First
-  Prague block expected: parent_excess + 786432 - 786432 =
-  parent_excess. All six.
+### Boundary block scenario
 
-### T2 — Adversarial probes
+| Block | Fork | `target_blob_gas_per_block` | `update_fraction` |
+|---|---|---|---|
+| N-1 (last Cancun) | Cancun | 393216 (3 blobs × 131072) | 3338477 |
+| N (first Prague)  | Prague | 786432 (6 blobs × 131072) | 5007716 |
+| N+1 (Prague)      | Prague | 786432                    | 5007716 |
 
-- **T2.1 (priority — boundary at exact second of activation).**
-  Block timestamp = pragueTimestamp exactly (the activation moment).
-  All six should treat this as Prague. Verify boundary inclusiveness
-  is uniform.
+The first Prague block uses Prague's larger target (786432) → larger
+negative pressure on `excessBlobGas` → blob fees can drop faster,
+accommodating the doubled max blobs (6 → 9). All six implement this. The
+buggy alternative (`get_fork_blob_schedule(parent.timestamp)`) is absent
+from every codebase checked.
 
-- **T2.2 (boundary at pragueTimestamp - 1).** Last Cancun block.
-  All six should treat as Cancun.
+### Cross-class with item #45b / #89 (`fake_exponential`)
 
-- **T2.3 (priority — different block.timestamps near activation).**
-  Test sequence: pragueTime-12, pragueTime, pragueTime+12. Each block
-  uses its own fork's parameters. Verify all six dispatch correctly.
+Blob base fee is `fake_exponential(min_blob_fee, excessBlobGas,
+update_fraction)`. At the Prague boundary the same `excessBlobGas`
+value is fed into `fake_exponential` with the larger Prague
+`update_fraction` (5007716), giving a smaller fee — intentional per
+EIP-7691. All six correctly switch `update_fraction` at the boundary
+(verified by the same schedule-lookup paths above). The
+second-overflow regime around 1e9 flagged in #45b/#89 still applies
+but is not reached by canonical boundary-block excess values.
 
-- **T2.4 (large excessBlobGas at boundary).** Parent has
-  excessBlobGas at upper bound (e.g., 2^60). Verify no overflow in
-  any client when computing first Prague block's excessBlobGas.
+## Empirical tests
 
-### T3 — Cross-cutting with #123
+### F1 — Mainline canonical
 
-- **T3.1 (priority — first Prague block with header.excessBlobGas
-  set to old-target-formula value).** Build first Prague block with
-  excessBlobGas = parent.excess + parent.used - 393216 (Cancun
-  target). All six should reject with "invalid excessBlobGas: have
-  X, want Y" since canonical Y uses Prague target = 786432.
+- **F1.1** *(priority — first Prague block, parent is last Cancun)*.
+  - **Pre-state:** Parent is the last Cancun block at timestamp
+    `pragueTime - 12` with `(parent.excessBlobGas, parent.blobGasUsed)`
+    covering {(0, 0), (786432, 393216), (10·786432, 786432)}.
+  - **Trigger:** Build the first Prague block at `header.timestamp =
+    pragueTime`.
+  - **Per-client expected outcome:** `expected_excess = max(0,
+    parent.excess + parent.used - 786432)` (Prague target). All six
+    accept canonical and reject any other value.
+  - **Divergence claim:** none expected — H1 holds uniformly.
 
-- **T3.2 (priority — first Prague block with header.excessBlobGas
-  set to new-target-formula value).** Canonical case: header has the
-  correct Prague-target-formula value. All six accept.
+- **F1.2** *(parent at zero)*. Parent excess=0, used=0 → first Prague
+  expected 0 (since `0 + 0 < 786432`). All six.
 
-## Adjacent consensus-critical paths flagged
+- **F1.3** *(parent saturated)*. Parent excess=large, used=786432
+  (6 blobs) → first Prague expected `parent.excess + 786432 - 786432 =
+  parent.excess`. All six.
 
-1. **Cancun → Osaka transition** — EIP-7918 activates. Same audit
-   class with reserve-price formula. Worth a future audit at Osaka
-   activation.
+### F2 — Adversarial probes
 
-2. **`MAX_BLOBS_PER_BLOCK` enforcement at Prague** — first block
-   should accept up to 9 blobs (Prague's max). Verify all six
-   correctly use Prague's max=9 (not Cancun's max=6) at the boundary.
+- **F2.1** *(priority — boundary inclusiveness)*.
+  - **Pre-state:** Cancun chain head at `pragueTime - 12`.
+  - **Trigger:** Build a block at `header.timestamp = pragueTime` exactly.
+  - **Per-client expected outcome:** All six treat this as a Prague
+    block (`IsPrague(time)` / `is_prague_active_at_timestamp` returns
+    true at `time == pragueTime`).
+  - **Divergence claim:** none expected.
 
-3. **Blob base fee calculation at boundary** — blob fee uses
-   `fake_exponential(min, excess, update_fraction)` with the current
-   fork's update_fraction. Cross-cuts #45b. The doubled
-   `update_fraction` at Prague (3338477 → 5007716) directly affects
-   blob fee for the same `excessBlobGas`.
+- **F2.2** *(boundary at `pragueTime - 1`)*. Last Cancun block; all six
+  treat as Cancun. Symmetric H4 check.
 
-4. **Blob target/max in tx-pool admission** — tx-pool blob count
-   limits should also respect the current fork. Different code path
-   from header validation but same divergence class.
+- **F2.3** *(priority — sequence of three blocks across activation)*.
+  Timestamps `pragueTime - 12`, `pragueTime`, `pragueTime + 12`. Each
+  block uses its own fork's parameters. Verifies no cross-block fork
+  leak.
 
-## Priority fuzz targets
+- **F2.4** *(large excessBlobGas at boundary)*. Parent
+  `excessBlobGas = 2^60`. Verify no overflow in any client when
+  computing the first Prague block's excessBlobGas. Cross-cuts #45b's
+  overflow regime.
 
-1. **T1.1 (canonical first-Prague-block)** — basic verification.
-   Reachability A.
+### F3 — Cross-cutting with #123
 
-2. **T3.1 (incorrect excessBlobGas using Cancun target)** —
-   strongest negative test. All six should reject.
+- **F3.1** *(priority — first Prague block with header value computed
+  using Cancun target)*.
+  - **Pre-state:** Last Cancun block as parent.
+  - **Trigger:** Build first Prague block with `header.excessBlobGas =
+    parent.excess + parent.used - 393216` (the buggy "Cancun-target"
+    formula).
+  - **Per-client expected outcome:** All six **reject** with
+    `invalid excessBlobGas: have X, want Y` (canonical Y uses Prague
+    target = 786432).
+  - **Divergence claim:** none expected — all six recompute locally and
+    must reject.
 
-3. **T2.1 (boundary inclusiveness)** — verifies uniform handling of
-   the activation timestamp itself.
-
-4. **T2.4 (overflow at large excessBlobGas)** — cross-cuts #45b's
-   second-overflow-regime finding. Worth running with values at the
-   identified ~1e9 overflow regime to verify boundary behavior.
-
-## Conclusion
-
-**Hypothesis disconfirmed.** All six clients correctly handle the
-Cancun → Prague transition for `excessBlobGas` calculation:
-
-- Use **current block's fork parameters** (Prague target=6, max=9,
-  update_fraction=5007716) for the first Prague block.
-- Lookup blob schedule by **block timestamp** (not number).
-- Constants verified correct across all clients.
-- EIP-7918 reserve-price branch (Osaka) handled uniformly when
-  active; not active at Prague.
-
-The cross-fork transition is one of the most divergence-prone areas
-in spec, but all six implementations correctly handle it. This is
-likely because EIP-7691 explicitly specifies the transition behavior
-and is well-tested in EF state tests.
-
-No code changes warranted. Priority fuzz targets T1.1, T3.1, T2.1,
-T2.4 close the verification loop on the cross-fork transition.
+- **F3.2** *(canonical mirror of F3.1)*. First Prague block with
+  `header.excessBlobGas = parent.excess + parent.used - 786432`
+  (Prague-target formula). All six accept.
 
 ## Adjacent untouched Prague-active consensus paths
 
-1. **Block size limit at Prague** — total RLP block byte cap (Osaka
-   adds `MAX_RLP_BLOCK_SIZE`).
-2. **MAX_BLOBS_PER_BLOCK enforcement at Prague** — verify max=9
-   uniformly enforced.
-3. **Blob base fee calculation at boundary** — cross-cuts #45b.
-4. **Tx-pool blob admission at Prague**.
-5. **Type-1/2/3 tx sigHash** (cross-fork pattern).
+1. **`MAX_BLOBS_PER_BLOCK` enforcement at Prague** — first Prague block
+   should accept up to 9 blobs (Prague's max). Verify all six use
+   Prague's max=9, not Cancun's max=6, at the boundary. Same dispatch
+   pattern; presumed correct but worth a separate fuzz pass.
+2. **Tx-pool blob-count admission at fork boundary** — different code
+   path from header validation; same divergence class.
+3. **Block-builder `blockBuilderBlobGasLimit`** — capped per-fork (besu
+   has explicit `userMaxBlobsPerBlock` clamp; others may differ).
+4. **Cancun → Osaka transition** — EIP-7918 reserve-price formula
+   activates. Worth a future audit at Osaka activation.
+5. **BPO1–BPO5 Blob Parameter Only forks (geth)** — geth ships the BPO
+   override slots in `latestBlobConfig`. Worth verifying other clients
+   adopt the same numbering or explicitly reject mainnet config they
+   don't recognize.
 
-## Recommendations (out of scope)
+## Conclusion
 
-1. **EF state-test coverage**: include T3.1 (incorrect
-   excessBlobGas at fork boundary) as a regression test. The
-   canonical Cancun → Prague transition is well-tested but the
-   negative case is worth explicit coverage.
+**Hypothesis disconfirmed across H1–H5.** All six clients correctly use
+the current block's fork parameters at the Cancun → Prague boundary:
 
-2. **Spec clarification (EIP-7691)**: the spec is already explicit on
-   the transition behavior. No clarification needed.
+- Schedule lookup is by `header.timestamp` in every implementation.
+- Constants (3, 6, 9; 3338477, 5007716) match across all six.
+- The EIP-7918 reserve-price branch is uniformly Osaka-gated.
+- No client uses parent-fork target / parent-fork update_fraction at the
+  boundary.
 
-3. **Cross-client fuzzer**: deploy T1.1 / T3.1 as ongoing regression
-   tests for any future fork transitions (Prague → Osaka, etc.).
+This is the second uniformly-strict result in the EIP-4844 family
+(alongside #123's `excessBlobGas`/`blobGasUsed` fork-gating),
+reinforcing the pattern: blob-related validation infrastructure shipped
+mature and well-tested. The cross-fork `excessBlobGas` calculation is
+one of the most divergence-prone areas in spec, but EIP-7691's explicit
+transition language and EF state-test coverage have driven uniform
+implementation.
+
+No code changes warranted. Priority fuzz targets F1.1, F3.1, F2.1, F2.4
+remain useful as ongoing regression coverage for any future blob
+parameter fork (Osaka, BPO1–BPO5).
