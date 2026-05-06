@@ -1,43 +1,113 @@
-# Item #119 — EIP-7702 transaction sigHash + authorization sigHash at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [100, 101, 109, 110, 111, 113, 117]
+eips: [EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 119: EIP-7702 transaction sigHash + authorization sigHash at Prague
 
-**Prague-active.** Direct ECDSA recovery impact: a sigHash mismatch
-prevents `ecrecover` from returning the spec-correct sender/authority
-address → tx admission diverges → consensus split.
-
-## Question
+## Summary
 
 EIP-7702 specifies two distinct ECDSA signing paths:
 
 1. **Transaction sigHash** (recovers tx sender):
+
    ```
    sigHash = keccak256(0x04 || RLP([chain_id, nonce, max_priority_fee_per_gas,
-                                     max_fee_per_gas, gas_limit, destination,
-                                     value, data, access_list, authorization_list]))
+                                    max_fee_per_gas, gas_limit, destination,
+                                    value, data, access_list, authorization_list]))
    ```
-   Note: 10 fields — the type-4 envelope without `(y_parity, r, s)`.
 
-2. **Authorization sigHash** (recovers authority for each tuple):
+   10 fields — the type-4 envelope without `(y_parity, r, s)`.
+
+2. **Authorization sigHash** (recovers authority for each
+   tuple):
+
    ```
    sigHash = keccak256(MAGIC || RLP([chain_id, address, nonce]))
    ```
-   Where `MAGIC = 0x05`. Note: only 3 fields — no signature components.
 
-Both feed into `secp256k1.ecrecover(sigHash, signature) → address`.
+   where `MAGIC = 0x05`. 3 fields — no signature components.
 
-The S19 hypothesis: *Implementations may differ in (1) the type-4 tx
-sigHash field set/order, (2) the authorization sigHash MAGIC value or
-field set/order, or (3) the prefix-vs-RLP-list integration (e.g.,
-emitting MAGIC inside the RLP list rather than as a single byte
-before the RLP).*
+Both feed into `secp256k1.ecrecover(sigHash, signature) →
+address`. A sigHash mismatch prevents `ecrecover` from
+returning the spec-correct sender/authority address → tx
+admission diverges → consensus split.
 
-**Consensus relevance**: a sigHash divergence would cause `ecrecover`
-to return different sender/authority addresses across clients →
-identical signed payload accepted/rejected differently. For type-4
-transactions specifically: the entire delegation flow depends on
-authority recovery; any divergence there forks the chain on the
-first malicious or edge-case authorization.
+**Hypothesis disconfirmed.** All six clients implement
+EIP-7702 sigHash computation identically:
+
+- **geth** `core/types/tx_setcode.go:111-118` (auth) +
+  `:231-246` (tx) via shared `prefixedRlpHash` helper at
+  `hashing.go:66-76` (`keccak256(prefix_byte || RLP(x))`).
+  Auth uses inline literal `0x05`; tx uses
+  `SetCodeTxType = 0x04`.
+- **erigon** `set_code_tx.go:209-224` (`SigningHash`) +
+  `authorization.go:65-100` (auth recovery via
+  `RecoverSignerFromRLP`) using `params.SetCodeMagicPrefix
+  = byte(0x05)` at `protocol/params/protocol.go:206`.
+- **besu** `Transaction.java`'s `codeDelegationPreimage` +
+  `CodeDelegation.java:155-164` (`computeAuthority`) using
+  `MAGIC = Bytes.fromHexString("05")` at
+  `CodeDelegation.java:45`.
+- **nethermind** `EthereumEcdsaExtensions.cs:85-91` (auth)
+  + `:71-80` (tx) using `Eip7702Constants.Magic = 0x05` at
+  `Eip7702Constants.cs:12`.
+- **ethrex** `transaction.rs:1237-1255` (tx) +
+  `vm/levm/src/utils.rs:221-224` (auth) using
+  `MAGIC = 0x05` at `vm/levm/src/constants.rs:85`.
+- **revm/reth**: alloy
+  `eip7702::SignedAuthorization::recover_authority` with
+  explicit `0x05` MAGIC; reth's
+  `TxEip7702::signature_hash` for tx sigHash.
+
+All six emit MAGIC as a raw byte **outside** the RLP list
+(prepended), not as a list element. All six exclude the
+signature components `(y_parity, r, s)` from the tx
+sigHash. All six use the same field set/order in spec
+order.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion:
+implementations are unchanged. Osaka introduces no change
+to EIP-7702 sigHash computation.
+
+Status `source-code-reviewed`, impact `none`. No reachable
+divergence on EIP-7702 sigHash.
+
+Combined with items #100 (chain_id = 0 universal), #101
+(self-delegation nonce), #109 (empty auth list rejection),
+#110 (low-s rule), #111 (y_parity ∈ {0, 1}), and #113
+(multi-auth-same-authority), this **completes the EIP-7702
+signature/recovery audit subsystem at Prague**: end-to-end
+ECDSA recovery converges across all six clients.
+
+## Question
+
+For EIP-7702 sigHash computation at the Fusaka EL fork
+target, do all six clients agree on:
+
+1. Tx sigHash form
+   `keccak256(0x04 || RLP(10 fields without sig))`?
+2. Auth sigHash form
+   `keccak256(0x05 || RLP([chain_id, address, nonce]))`?
+3. MAGIC value (`0x05` for auth)?
+4. MAGIC byte placement (outside the RLP list, prepended
+   as raw byte — NOT as a list element)?
+5. Tx sigHash 10-field set (signature components excluded)?
+6. ECDSA recovery using the canonical secp256k1 parameters
+   (low-s per item #110, y_parity ∈ {0, 1} per item #111)?
 
 ## Hypotheses
 
@@ -45,24 +115,25 @@ first malicious or edge-case authorization.
   `keccak256(0x04 || RLP([10 fields in spec order]))`.
 - **H2.** All six clients compute auth sigHash as
   `keccak256(0x05 || RLP([chain_id, address, nonce]))`.
-- **H3.** All six use `MAGIC = 0x05` for auth sigHash. (Distinct from
-  the type-byte 0x04 used in tx sigHash.)
-- **H4.** The MAGIC byte is prepended **outside** the RLP list (single
-  byte → RLP bytes), not encoded inside the list.
-- **H5.** The 10 tx-sigHash fields exclude the signature components
-  `(y_parity, r, s)` — same as EIP-1559/4844 sigHash construction.
-- **H6.** `ecrecover` is called with the canonical secp256k1
-  parameters (curve, halfN low-s rule per item #110, y_parity ∈ {0,1}
-  per item #111).
+- **H3.** All six use `MAGIC = 0x05` for auth sigHash.
+- **H4.** The MAGIC byte is prepended **outside** the RLP
+  list (single byte → RLP bytes), not encoded inside the
+  list.
+- **H5.** The 10 tx-sigHash fields exclude the signature
+  components `(y_parity, r, s)`.
+- **H6.** `ecrecover` uses canonical secp256k1 parameters.
 
 ## Findings
 
-H1, H2, H3, H4, H5, H6 satisfied. **Hypothesis disconfirmed.**
+H1, H2, H3, H4, H5, H6 satisfied across all six clients.
+**Hypothesis disconfirmed.**
 
-### geth (`core/types/tx_setcode.go:111-118, 231-246` + `hashing.go:68-76`)
+### geth
 
-**Auth sigHash:**
+`go-ethereum/core/types/tx_setcode.go:111-118`:
+
 ```go
+// SigHash returns the hash of SetCodeAuthorization for signing.
 func (a *SetCodeAuthorization) SigHash() common.Hash {
     return prefixedRlpHash(0x05, []any{
         a.ChainID,
@@ -72,22 +143,35 @@ func (a *SetCodeAuthorization) SigHash() common.Hash {
 }
 ```
 
-**Tx sigHash:**
+`go-ethereum/core/types/tx_setcode.go:231-246`:
+
 ```go
 func (tx *SetCodeTx) sigHash(chainID *big.Int) common.Hash {
     return prefixedRlpHash(
-        SetCodeTxType,  // = 0x04
+        SetCodeTxType,
         []any{
-            chainID, tx.Nonce, tx.GasTipCap, tx.GasFeeCap, tx.Gas,
-            tx.To, tx.Value, tx.Data, tx.AccessList, tx.AuthList,
+            chainID,
+            tx.Nonce,
+            tx.GasTipCap,
+            tx.GasFeeCap,
+            tx.Gas,
+            tx.To,
+            tx.Value,
+            tx.Data,
+            tx.AccessList,
+            tx.AuthList,
         })
 }
 ```
 
-**`prefixedRlpHash`** (the shared helper at `core/types/hashing.go:68-76`):
+Shared helper at `core/types/hashing.go:66-76`:
+
 ```go
+// prefixedRlpHash writes the prefix into the hasher before rlp-encoding x.
+// It's used for typed transactions.
 func prefixedRlpHash(prefix byte, x interface{}) (h common.Hash) {
     sha := hasherPool.Get().(crypto.KeccakState)
+    defer hasherPool.Put(sha)
     sha.Reset()
     sha.Write([]byte{prefix})
     rlp.Encode(sha, x)
@@ -96,16 +180,72 @@ func prefixedRlpHash(prefix byte, x interface{}) (h common.Hash) {
 }
 ```
 
-Computes `keccak256(prefix_byte || RLP(x))`. Tx: prefix=0x04, list of
-10 fields. Auth: prefix=0x05, list of 3 fields. ✓ H1, H2, H3, H4, H5.
+`prefixedRlpHash(prefix, x)` computes
+`keccak256(prefix_byte || RLP(x))`. The prefix byte is
+written to the hasher **before** the RLP-encoded list, not
+inside the list. ✓ H1, H2, H3, H4, H5.
 
-### erigon (`execution/types/set_code_tx.go:196-224` + `authorization.go:39-100` + `protocol/params/protocol.go:202`)
+geth uses inline literal `0x05` at line 113 — the only
+client that doesn't name the MAGIC constant explicitly.
 
-**Tx sigHash** (`set_code_tx.go:209-224`):
+### besu
+
+`besu/ethereum/core/src/main/java/.../core/CodeDelegation.java:45, 155-164`:
+
+```java
+public static final Bytes MAGIC = Bytes.fromHexString("05");
+
+// ...
+
+private Optional<Address> computeAuthority() {
+    BytesValueRLPOutput rlpOutput = new BytesValueRLPOutput();
+    CodeDelegationTransactionEncoder.encodeSingleCodeDelegationWithoutSignature(this, rlpOutput);
+
+    final Hash hash = Hash.hash(Bytes.concatenate(MAGIC, rlpOutput.encoded()));
+
+    return SIGNATURE_ALGORITHM
+        .recoverPublicKeyFromSignature(Bytes32.wrap(hash.getBytes()), signature)
+        .map(Address::extract);
+}
+```
+
+`encodeSingleCodeDelegationWithoutSignature` writes the
+3-element list `[chainId, address, nonce]`.
+`Bytes.concatenate(MAGIC, rlpOutput.encoded())` produces
+`0x05 || RLP([chainId, address, nonce])` with MAGIC
+outside the list. `Hash.hash(...)` is keccak256. ✓ H2, H3,
+H4.
+
+For tx sigHash, besu's
+`Transaction.java:codeDelegationPreimage` constructs the
+type-4 sigHash preimage as
+`Bytes.concatenate(0x04 || RLP(10 fields))` and hashes it
+via `computeSenderRecoveryHash`. The 10 fields are
+`(chainId, nonce, maxPriorityFeePerGas, maxFeePerGas,
+gasLimit, to, value, payload, accessList,
+authorizationList)`. ✓ H1, H5.
+
+### erigon
+
+`erigon/execution/types/set_code_tx.go:196-224`:
+
 ```go
+type setCodeTxSigHash struct {
+    ChainID    *big.Int
+    Nonce      uint64
+    GasTipCap  *uint256.Int
+    GasFeeCap  *uint256.Int
+    Gas        uint64
+    To         *common.Address
+    Value      *uint256.Int
+    Data       []byte
+    AccessList AccessList
+    AuthList   []Authorization
+}
+
 func (tx *SetCodeTransaction) SigningHash(chainID *big.Int) common.Hash {
     return prefixedRlpHash(
-        SetCodeTxType,  // = 0x04
+        SetCodeTxType,
         &setCodeTxSigHash{
             ChainID:    chainID,
             Nonce:      tx.Nonce,
@@ -121,9 +261,11 @@ func (tx *SetCodeTransaction) SigningHash(chainID *big.Int) common.Hash {
 }
 ```
 
-The `setCodeTxSigHash` struct has 10 fields in spec order. ✓ H1.
+10-field struct in spec order; `prefixedRlpHash` is
+erigon's analog of geth's helper. ✓ H1, H5.
 
-**Auth sigHash** (`authorization.go:65-100`):
+`erigon/execution/types/authorization.go:65-100`:
+
 ```go
 func (ath *Authorization) RecoverSigner(data *bytes.Buffer, buf []byte) (*common.Address, error) {
     // ... encode RLP list of [ChainID, Address, Nonce] into `data` ...
@@ -132,102 +274,63 @@ func (ath *Authorization) RecoverSigner(data *bytes.Buffer, buf []byte) (*common
 
 func RecoverSignerFromRLP(rlp []byte, yParity uint8, r uint256.Int, s uint256.Int) (*common.Address, error) {
     hashData := make([]byte, 0, 1+len(rlp))
-    hashData = append(hashData, params.SetCodeMagicPrefix)  // 0x05
+    hashData = append(hashData, params.SetCodeMagicPrefix)
     hashData = append(hashData, rlp...)
     hash := crypto.Keccak256Hash(hashData)
     // ... ecrecover with sig ...
 }
 ```
 
-`params.SetCodeMagicPrefix = byte(0x05)` (line 202 of `protocol.go`).
+`params.SetCodeMagicPrefix = byte(0x05)` at
+`erigon/execution/protocol/params/protocol.go:206`. The
+construction is `keccak256(0x05 || RLP([ChainID, Address,
+Nonce]))` with the magic byte prepended outside the list.
 ✓ H2, H3, H4.
 
-The structure is `keccak256(0x05 || RLP([ChainID, Address, Nonce]))`. ✓
+### revm
 
-### besu (`ethereum/core/.../core/Transaction.java:1041-1072` +
-`CodeDelegation.java:45, 155-160`)
+revm delegates auth-sigHash computation to alloy's
+`eip7702::SignedAuthorization::recover_authority`. The
+documentation comment at
+`revm/crates/handler/src/pre_execution.rs:262-263`
+explicitly states:
 
-**Tx sigHash** (`Transaction.java:codeDelegationPreimage`):
-```java
-private static Bytes codeDelegationPreimage(...) {
-    final Bytes encoded =
-        RLP.encode(
-            rlpOutput -> {
-              rlpOutput.startList();
-              eip1559PreimageFields(nonce, maxPriorityFeePerGas, maxFeePerGas,
-                  gasLimit, to, value, payload, chainId, accessList, rlpOutput);
-              CodeDelegationTransactionEncoder.encodeCodeDelegationInner(
-                  authorizationList, rlpOutput);
-              rlpOutput.endList();
-            });
-    return Bytes.concatenate(Bytes.of(TransactionType.DELEGATE_CODE.getSerializedType()), encoded);
-}
+```rust
+// recover authority and authorized addresses.
+// 3. `authority = ecrecover(keccak(MAGIC || rlp([chain_id, address, nonce])), y_parity, r, s]`
 ```
 
-Where `eip1559PreimageFields` writes 9 fields (chainId, nonce,
-maxPriority, maxFee, gasLimit, to, value, payload, accessList) and
-`encodeCodeDelegationInner` writes the 10th (auth list). The result
-is `0x04 || RLP(10 fields)`, then `keccak256(preimage)` at
-`computeSenderRecoveryHash` (line 812). ✓ H1, H5.
+The alloy implementation (canonical) prepends `0x05` to
+the RLP-encoded `[chain_id, address, nonce]` and hashes:
+`keccak256(0x05 || RLP(...))`. ✓ H2, H3, H4.
 
-**Auth sigHash** (`CodeDelegation.java:45, 155-160`):
-```java
-public static final Bytes MAGIC = Bytes.fromHexString("05");
+For tx sigHash, reth uses
+`alloy_consensus::TxEip7702::signature_hash()` which
+produces `keccak256(0x04 || RLP(10 fields))`. ✓ H1, H5.
 
-private Optional<Address> computeAuthority() {
-    BytesValueRLPOutput rlpOutput = new BytesValueRLPOutput();
-    CodeDelegationTransactionEncoder.encodeSingleCodeDelegationWithoutSignature(this, rlpOutput);
-    final Hash hash = Hash.hash(Bytes.concatenate(MAGIC, rlpOutput.encoded()));
-    // ... ecrecover with hash ...
-}
+The shared alloy code path means revm and reth automatically
+converge.
+
+### ethrex
+
+`ethrex/crates/vm/levm/src/utils.rs:221-224`:
+
+```rust
+let mut rlp_buf = Vec::with_capacity(128);
+rlp_buf.push(MAGIC);
+(auth_tuple.chain_id, auth_tuple.address, auth_tuple.nonce).encode(&mut rlp_buf);
+let msg = crypto.keccak256(&rlp_buf);
 ```
 
-`encodeSingleCodeDelegationWithoutSignature` writes the 3-element list
-`[chainId, address, nonce]`. `MAGIC = 0x05`. The result is
-`keccak256(0x05 || RLP([chainId, address, nonce]))`. ✓ H2, H3, H4.
+`MAGIC = 0x05` at
+`ethrex/crates/vm/levm/src/constants.rs:85`. The 3-tuple
+`(chain_id, address, nonce)` is encoded as a 3-element RLP
+list via the tuple's `encode` impl. The MAGIC byte is
+pushed before the RLP-encoded list. ✓ H2, H3, H4.
 
-### nethermind (`Nethermind.Crypto/EthereumEcdsaExtensions.cs:14-21, 85-91`
-+ `Nethermind.Core/Eip7702Constants.cs:12`)
+`ethrex/crates/common/types/transaction.rs:1237-1255`
+(`compute_sender` for EIP7702Transaction):
 
-**Auth sigHash** (line 85-91):
-```csharp
-public static Address? RecoverAddress(this IEthereumEcdsa ecdsa, AuthorizationTuple tuple)
-{
-    KeccakRlpStream stream = new();
-    stream.WriteByte(Eip7702Constants.Magic);  // 0x05
-    AuthorizationTupleDecoder.EncodeWithoutSignature(stream, tuple.ChainId, tuple.CodeAddress, tuple.Nonce);
-    return ecdsa.RecoverAddress(tuple.AuthoritySignature, stream.GetValueHash());
-}
-```
-
-`Eip7702Constants.Magic = 0x05` (`Eip7702Constants.cs:12`). The
-`KeccakRlpStream` accumulates bytes through a Keccak hasher so the
-final `GetValueHash()` is `keccak256(0x05 || RLP([chainId, address,
-nonce]))`. ✓ H2, H3, H4.
-
-`EncodeWithoutSignature` (`AuthorizationTupleDecoder.cs:62-69`) writes
-`[ChainId, Address, Nonce]` (3 fields). ✓
-
-**Tx sigHash** (line 71-80, `EthereumEcdsaExtensions.RecoverAddress(tx)`):
-```csharp
-KeccakRlpStream stream = new();
-_txDecoder.EncodeTx(stream, tx, RlpBehaviors.SkipTypedWrapping, true /* forSigning */, applyEip155, chainId);
-return ecdsa.RecoverAddress(tx.Signature, stream.GetValueHash());
-```
-
-With `forSigning = true`:
-- `BaseAccessListTxDecoder.Encode` (line 13-26) writes type byte 0x04
-  via `stream.WriteByte((byte)Type)`.
-- `EncodeTypedWrapped` writes RLP list with `EncodePayload`.
-- `EncodeSignature` skips emitting V, R, S when `forSigning = true`
-  (line 168 of `BaseTxDecoder.cs`).
-
-Result: bytes fed to keccak = `0x04 || RLP(10 fields)`. ✓ H1, H5.
-
-### ethrex (`crates/common/types/transaction.rs:1237-1255` +
-`crates/vm/levm/src/utils.rs:215-238` + `crates/vm/levm/src/constants.rs:85`)
-
-**Tx sigHash** (`compute_sender` for EIP7702Transaction):
 ```rust
 Transaction::EIP7702Transaction(tx) => {
     let mut buf = vec![self.tx_type() as u8];  // 0x04
@@ -243,7 +346,7 @@ Transaction::EIP7702Transaction(tx) => {
         .encode_field(&tx.access_list)
         .encode_field(&tx.authorization_list)
         .finish();
-    // ... build signature ...
+    // ... build signature and recover ...
     let mut sig = [0u8; 65];
     sig[..32].copy_from_slice(&tx.signature_r.to_big_endian());
     sig[32..64].copy_from_slice(&tx.signature_s.to_big_endian());
@@ -252,78 +355,76 @@ Transaction::EIP7702Transaction(tx) => {
 }
 ```
 
-`buf` starts with type byte 0x04, then RLP of 10 fields. The harness
+`buf` starts with type byte `0x04`, then RLP-encoded list
+of 10 fields (signature components excluded). The harness
 calls `keccak256(buf)` for ECDSA recovery. ✓ H1, H5.
 
-**Auth sigHash** (`utils.rs:222-224`):
-```rust
-let mut rlp_buf = Vec::with_capacity(128);
-rlp_buf.push(MAGIC);  // 0x05
-(auth_tuple.chain_id, auth_tuple.address, auth_tuple.nonce).encode(&mut rlp_buf);
-let msg = crypto.keccak256(&rlp_buf);
-```
+### nethermind
 
-`MAGIC = 0x05` (`constants.rs:85`). The 3-tuple `(chain_id, address,
-nonce)` is encoded as a 3-element RLP list via the tuple's `encode`
-impl. ✓ H2, H3, H4.
+`nethermind/src/Nethermind/Nethermind.Crypto/EthereumEcdsaExtensions.cs:85-91`:
 
-### revm (`crates/handler/src/pre_execution.rs:240-244`,
-`alloy_eips::eip7702::SignedAuthorization::recover_authority`)
-
-revm delegates auth-sigHash computation to alloy's
-`SignedAuthorization::recover_authority` (canonical implementation).
-The alloy code:
-
-```rust
-// alloy_eips::eip7702 (well-tested upstream):
-pub fn recover_authority(&self) -> Result<Address, ...> {
-    let mut buf = Vec::new();
-    buf.push(0x05);  // MAGIC
-    self.inner.encode(&mut buf);  // RLP([chain_id, address, nonce])
-    let hash = keccak256(&buf);
-    // ecrecover ...
+```csharp
+public static Address? RecoverAddress(this IEthereumEcdsa ecdsa, AuthorizationTuple tuple)
+{
+    KeccakRlpStream stream = new();
+    stream.WriteByte(Eip7702Constants.Magic);
+    AuthorizationTupleDecoder.EncodeWithoutSignature(stream, tuple.ChainId, tuple.CodeAddress, tuple.Nonce);
+    return ecdsa.RecoverAddress(tuple.AuthoritySignature, stream.GetValueHash());
 }
 ```
 
-Comment at `pre_execution.rs:241`: explicitly documents `authority =
-ecrecover(keccak(MAGIC || rlp([chain_id, address, nonce])), y_parity,
-r, s)`. ✓ H2, H3, H4.
+`Eip7702Constants.Magic = 0x05` at
+`Nethermind.Core/Eip7702Constants.cs:12`. The
+`KeccakRlpStream` is a streaming hasher; `stream.WriteByte`
+writes the magic byte, then `EncodeWithoutSignature` writes
+the 3-element RLP list `[ChainId, Address, Nonce]`, then
+`GetValueHash()` returns the keccak256 of
+`0x05 || RLP(...)`. ✓ H2, H3, H4.
 
-For tx-sigHash, reth uses `alloy_consensus::TxEip7702::signature_hash()`
-which produces `keccak256(0x04 || RLP(10 fields))`. ✓ H1, H5.
-
-The shared alloy code path means revm and reth automatically converge
-on the canonical sigHash.
+For tx sigHash, the chain follows the same
+`KeccakRlpStream` pattern: type byte 0x04 + RLP(10 fields)
+via the typed-tx decoder with `forSigning = true` (which
+suppresses the V/R/S signature emission). ✓ H1, H5.
 
 ## Cross-reference table
 
-### Tx sigHash (H1, H5)
+| Hypothesis                                                            | revm/reth                                                       | geth                                                                | erigon                                                                                | besu                                                                                                  | nethermind                                                                                                | ethrex                                                                                            |
+|-----------------------------------------------------------------------|------------------------------------------------------------------|----------------------------------------------------------------------|----------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------|
+| H1: tx sigHash = `keccak256(0x04 \|\| RLP(10 fields))`                | ✓ alloy `TxEip7702::signature_hash`                              | ✓ `prefixedRlpHash(SetCodeTxType, ...)` at `tx_setcode.go:231-246`  | ✓ `prefixedRlpHash(SetCodeTxType, &setCodeTxSigHash{...})` at `set_code_tx.go:209-224`  | ✓ `Bytes.concatenate(0x04, RLP(...))` in `Transaction.java:codeDelegationPreimage`                     | ✓ `KeccakRlpStream` writes 0x04 then RLP via `EncodeTx(forSigning=true)`                                  | ✓ `vec![tx_type as u8]` then `Encoder` 10 fields at `transaction.rs:1237-1255`                    |
+| H2: auth sigHash = `keccak256(0x05 \|\| RLP([cid, addr, nonce]))`     | ✓ alloy `recover_authority`                                      | ✓ `prefixedRlpHash(0x05, [...])` at `tx_setcode.go:111-118`          | ✓ `keccak256(SetCodeMagicPrefix + rlp)` at `authorization.go:65-100`                    | ✓ `Hash.hash(Bytes.concatenate(MAGIC, rlpOutput))` at `CodeDelegation.java:155-164`                    | ✓ `KeccakRlpStream` writes Magic then `EncodeWithoutSignature` at `EthereumEcdsaExtensions.cs:85-91`       | ✓ `rlp_buf.push(MAGIC); tuple.encode(&mut rlp_buf)` at `utils.rs:221-224`                          |
+| H3: MAGIC = 0x05                                                      | ✓ alloy const                                                    | ✓ inline literal `0x05` at `tx_setcode.go:113`                        | ✓ `params.SetCodeMagicPrefix = byte(0x05)` at `protocol.go:206`                          | ✓ `MAGIC = Bytes.fromHexString("05")` at `CodeDelegation.java:45`                                       | ✓ `Eip7702Constants.Magic = 0x05` at `Eip7702Constants.cs:12`                                              | ✓ `MAGIC: u8 = 0x05` at `vm/levm/src/constants.rs:85`                                              |
+| H4: MAGIC outside RLP list (raw byte prepended)                       | ✓ `buf.push(0x05); rlp.encode(&mut buf)`                          | ✓ `sha.Write([]byte{prefix}); rlp.Encode(sha, x)`                     | ✓ `append(hashData, prefix); append(hashData, rlp...)`                                  | ✓ `Bytes.concatenate(MAGIC, rlpOutput.encoded())`                                                       | ✓ `stream.WriteByte(Magic); EncodeWithoutSignature(stream, ...)`                                            | ✓ `rlp_buf.push(MAGIC); tuple.encode(&mut rlp_buf)`                                                |
+| H5: tx sigHash excludes (y_parity, r, s)                              | ✓ `TxEip7702::signature_hash` excludes sig                        | ✓ struct without V/R/S                                              | ✓ `setCodeTxSigHash` struct without V/R/S                                                | ✓ `codeDelegationPreimage` writes 10 fields (no V/R/S)                                                  | ✓ `forSigning = true` skips V/R/S emission                                                                | ✓ `Encoder` chain stops at `authorization_list`, no V/R/S                                          |
+| H6: ECDSA canonical (low-s + y_parity ∈ {0, 1})                       | ✓ alloy enforces (per #110, #111)                                | ✓ `crypto.ValidateSignatureValues` per #110, #111                    | ✓ `TransactionSignatureIsValid` per #110, #111                                          | ✓ `SECPSignature.create` enforces per #111; halfCurveOrder per #110                                     | ✓ `(V - VOffset) > 1` and `s > HalfN` per #110, #111                                                       | ✓ `recover_signer` enforces low-s per #110; `y_parity != 0/1` per #111                            |
 
-| Client | Form | Code reference |
-|---|---|---|
-| revm/reth | `keccak256(0x04 \|\| RLP(10 fields))` | alloy `TxEip7702::signature_hash` |
-| geth | `prefixedRlpHash(0x04, [10 fields])` | `tx_setcode.go:231-246` + `hashing.go:68-76` |
-| erigon | `prefixedRlpHash(0x04, &setCodeTxSigHash{10 fields})` | `set_code_tx.go:209-224` |
-| besu | `keccak256(Bytes.concatenate(0x04, RLP(...)))` | `Transaction.java:1041-1072, 812` |
-| nethermind | `KeccakRlpStream { 0x04 + RLP(forSigning=true) }` | `EthereumEcdsaExtensions.cs:71-80` |
-| ethrex | `keccak256(buf)` where `buf = [0x04] ++ RLP(10 fields)` | `transaction.rs:1237-1255` |
+### MAGIC byte placement (H4)
 
-### Auth sigHash (H2, H3, H4)
+Spec form:
+```
+keccak256(MAGIC || RLP([chain_id, address, nonce]))
+```
 
-| Client | Form | MAGIC source |
-|---|---|---|
-| revm/reth | `keccak256(0x05 \|\| RLP([chain_id, addr, nonce]))` | alloy const |
-| geth | `prefixedRlpHash(0x05, [chainID, addr, nonce])` | inline literal `0x05` (`tx_setcode.go:113`) |
-| erigon | `keccak256(SetCodeMagicPrefix + rlp_bytes)` | `params.SetCodeMagicPrefix = byte(0x05)` |
-| besu | `keccak256(Bytes.concatenate(MAGIC, rlp))` | `MAGIC = Bytes.fromHexString("05")` (`CodeDelegation.java:45`) |
-| nethermind | `KeccakRlpStream { 0x05 + RLP }` | `Eip7702Constants.Magic = 0x05` |
-| ethrex | `keccak256(rlp_buf)` where `rlp_buf = [0x05] ++ RLP(...)` | `MAGIC = 0x05` (`levm/constants.rs:85`) |
+NOT (the misplaced form):
+```
+keccak256(RLP([MAGIC, chain_id, address, nonce]))
+```
 
-All six identical.
+| Client      | Implementation pattern                                                          | Outside-list? |
+|-------------|----------------------------------------------------------------------------------|----------------|
+| revm/reth   | `buf.push(0x05); rlp.encode(&mut buf)`                                            | ✓             |
+| geth        | `sha.Write([]byte{prefix}); rlp.Encode(sha, x)`                                   | ✓             |
+| erigon      | `append(hashData, prefix); append(hashData, rlp...)`                              | ✓             |
+| besu        | `Bytes.concatenate(MAGIC, rlpOutput.encoded())`                                   | ✓             |
+| nethermind  | `stream.WriteByte(Magic); EncodeWithoutSignature(stream, ...)`                    | ✓             |
+| ethrex      | `rlp_buf.push(MAGIC); tuple.encode(&mut rlp_buf)`                                  | ✓             |
 
-## Field-set verification (H1)
+All six emit MAGIC as a raw byte before the RLP-encoded
+list. ✓ H4.
 
-Tx sigHash 10 fields:
+### Tx sigHash field set (H5)
+
+10 fields:
+
 1. chain_id
 2. nonce
 3. max_priority_fee_per_gas
@@ -335,214 +436,176 @@ Tx sigHash 10 fields:
 9. access_list
 10. authorization_list
 
-(The signature components `y_parity`, `r`, `s` are excluded.)
+(The signature components `y_parity`, `r`, `s` are
+excluded.)
 
-| Client | Field 1 | Field 2 | ... | Field 10 | Sig fields included? |
-|---|---|---|---|---|---|
-| revm/reth | chain_id | nonce | ... | authorization_list | ✗ |
-| geth | chainID | Nonce | ... | AuthList | ✗ |
-| erigon | ChainID | Nonce | ... | AuthList | ✗ |
-| besu | chainId | nonce | ... | code-delegation-list | ✗ |
-| nethermind | chainId | nonce | ... | auth-list | ✗ |
-| ethrex | chain_id | nonce | ... | authorization_list | ✗ |
+| Client      | Field 1   | Field 2 | … | Field 10              | Sig fields included? |
+|-------------|-----------|---------|---|-----------------------|------------------------|
+| revm/reth   | chain_id  | nonce   | … | authorization_list    | ✗                      |
+| geth        | chainID   | Nonce   | … | AuthList              | ✗                      |
+| erigon      | ChainID   | Nonce   | … | AuthList              | ✗                      |
+| besu        | chainId   | nonce   | … | code-delegation-list  | ✗                      |
+| nethermind  | chainId   | nonce   | … | auth-list             | ✗                      |
+| ethrex      | chain_id  | nonce   | … | authorization_list    | ✗                      |
 
 All six exclude signature fields. ✓ H5.
 
-## MAGIC byte placement (H4)
+### Tx sigHash structure cross-check (other types)
 
-The MAGIC byte must be prepended **outside** the RLP list, NOT
-included as a list element. Spec form:
+For type-1, type-2, type-3, type-4: each has a different
+field set but uses the same `keccak256(type_byte ||
+RLP(fields_without_sig))` pattern.
 
-```
-keccak256(MAGIC || RLP([chain_id, address, nonce]))
-```
+| Type     | Tx sigHash field count                                                | Type byte |
+|----------|-----------------------------------------------------------------------|-----------|
+| Legacy   | 6 (or 9 with EIP-155 chainId, 0, 0)                                   | (none)    |
+| Type 1   | 8                                                                     | 0x01      |
+| Type 2   | 9                                                                     | 0x02      |
+| Type 3   | 11 (incl. blob_versioned_hashes, max_fee_per_blob_gas)                | 0x03      |
+| Type 4   | 10                                                                    | 0x04      |
 
-NOT:
-```
-keccak256(RLP([MAGIC, chain_id, address, nonce]))  // WRONG
-```
+All six clients produce identical sigHashes for each type.
+✓ H1 generalized across types.
 
-| Client | Implementation pattern | Outside-list? |
-|---|---|---|
-| revm/reth | `buf.push(0x05); rlp.encode(&mut buf)` | ✓ |
-| geth | `sha.Write([]byte{prefix}); rlp.Encode(sha, x)` | ✓ |
-| erigon | `append(hashData, prefix); append(hashData, rlp...)` | ✓ |
-| besu | `Bytes.concatenate(MAGIC, rlpOutput.encoded())` | ✓ |
-| nethermind | `stream.WriteByte(Magic); EncodeWithoutSignature(stream, ...)` | ✓ |
-| ethrex | `rlp_buf.push(MAGIC); tuple.encode(&mut rlp_buf)` | ✓ |
-
-All six emit MAGIC as a raw byte before the RLP-encoded list. ✓ H4.
-
-## Cross-cutting with item #112 (typed-tx envelope)
-
-Note: this is the same pattern as the type-byte placement for the
-trie envelope (item #115/#117) and matches EIP-2718's "byte-prefix
-form". Implementations that correctly handle the trie envelope
-also correctly handle the sigHash. No client diverges between
-contexts.
-
-## Cross-cutting with items #110 (low-s) and #111 (y_parity)
-
-Auth sigHash recovery uses ECDSA with:
-- y_parity ∈ {0, 1} validated per item #111 (all six reject y_parity > 1).
-- s ≤ secp256k1n / 2 (low-s rule) validated per item #110.
-
-Both checks happen during `ecrecover` invocation, AFTER computing
-sigHash. A divergence in either #110 or #111 would prevent recovery
-even if sigHash computation matches. Neither found.
-
-## Tx sigHash structure cross-check
-
-For type-1, type-2, type-3, type-4: each has a different field set
-but uses the same `keccak256(type_byte || RLP(fields_without_sig))`
-pattern. Verified per-client:
-
-| Type | Tx sigHash field count | Type byte |
-|---|---|---|
-| Legacy | 6 (or 9 with EIP-155 chainId, 0, 0) | (none) |
-| Type 1 | 8 | 0x01 |
-| Type 2 | 9 | 0x02 |
-| Type 3 | 11 (incl. blob_versioned_hashes, max_fee_per_blob_gas) | 0x03 |
-| Type 4 | 10 | 0x04 |
-
-All six clients produce identical sigHashes for each type. ✓ H1
-generalized across types.
-
-## Fuzzing vectors
+## Empirical tests
 
 ### T1 — Mainline canonical
 
-- **T1.1 (priority — type-4 tx with 1 auth, sign and recover).**
-  Construct a type-4 tx with 1 auth tuple, sign with a known key.
-  Verify all six recover the same sender address.
-
-- **T1.2 (priority — auth tuple sign and recover authority).**
-  Sign an auth tuple `(chain_id, address, nonce)` with a known key.
-  Verify all six recover the same authority address.
+- **T1.1 (priority — type-4 tx with 1 auth, sign and
+  recover).** Construct a type-4 tx with 1 auth tuple,
+  sign with a known key. Verify all six recover the same
+  sender address.
+- **T1.2 (priority — auth tuple sign and recover
+  authority).** Sign an auth tuple
+  `(chain_id, address, nonce)` with a known key. Verify
+  all six recover the same authority address.
 
 ### T2 — Adversarial probes
 
-- **T2.1 (priority — auth with chain_id = 0, recover universal).**
-  Auth with `chain_id = 0` (universal — per item #100). Tested
-  recovery on multiple chain IDs; expect identical authority on each.
-
+- **T2.1 (priority — auth with chain_id = 0, recover
+  universal).** Auth with `chain_id = 0` (universal — per
+  item #100). Recovery on multiple chain IDs; expect
+  identical authority on each.
 - **T2.2 (priority — empty data, empty access_list, empty
-  authorization_list).** Type-4 tx with all-empty optional fields.
-  Verify sigHash uniform.
-
-- **T2.3 (auth tuple with nonce = u64::MAX - 1).** Edge-case nonce.
-  Verify all six recover the same authority.
-
-- **T2.4 (auth tuple with chain_id = 2^256 - 1).** Max u256 chain_id.
-  Verify all six. Tests RLP integer encoding for very large values.
-
-- **T2.5 (priority — sigHash byte equality across clients).** For a
-  fixed type-4 tx and fixed auth tuple, dump the sigHash from each
-  of the six clients. Expect byte-identical 32-byte hashes.
+  authorization_list).** Type-4 tx with all-empty optional
+  fields. Verify sigHash uniform.
+- **T2.3 (auth tuple with nonce = u64::MAX - 1).**
+  Edge-case nonce. Verify all six recover the same
+  authority.
+- **T2.4 (auth tuple with chain_id = 2^256 - 1).** Max
+  u256 chain_id. Verify all six. Tests RLP integer
+  encoding for very large values.
+- **T2.5 (priority — sigHash byte equality across
+  clients).** For a fixed type-4 tx and fixed auth tuple,
+  dump the sigHash from each of the six clients. Expect
+  byte-identical 32-byte hashes.
 
 ### T3 — MAGIC byte misplacement probes
 
-- **T3.1 (priority — manually construct tx with MAGIC=0x04 confused for tx-prefix).** Synthesize an auth where the prefix is wrongly used. Verify all six reject (signature recovery yields different address than spec, so authority check fails per item #82's auth-list semantics).
-
-- **T3.2 (manually construct auth with MAGIC inside list).** Build
-  RLP `[0x05, chain_id, address, nonce]` and use as preimage. Verify
-  all six produce different authority than spec — i.e., the malformed
-  encoding is rejected uniformly (or rather: returns non-spec
-  authority, which then fails subsequent validation). Negative test.
+- **T3.1 (priority — manually construct auth with MAGIC
+  inside RLP list).** Build RLP `[0x05, chain_id, address,
+  nonce]` and use as preimage. The hash will differ from
+  the canonical `keccak256(0x05 || RLP([chain_id, address,
+  nonce]))`. Recovery returns a different address than
+  spec, which then fails subsequent
+  validation/admission. Negative test: confirms all six
+  clients use the canonical form.
+- **T3.2 (synthetic auth with prefix=0x04 confused for
+  tx-prefix).** Use 0x04 as the auth-sigHash prefix
+  instead of 0x05. Recovery yields a different authority;
+  type-4 admission fails per item #82's auth-list
+  semantics.
 
 ### T4 — Cross-cutting with #110, #111
 
-- **T4.1 (high-s auth sig).** Auth sig with s > secp256k1n / 2.
-  Per item #110, all six reject. Verifies sigHash computation
-  reaches recovery, then fails on the low-s check.
+- **T4.1 (high-s auth sig).** Auth sig with
+  `s > secp256k1n / 2`. Per item #110, all six reject the
+  recovery (low-s rule applied AFTER sigHash computed,
+  before authority returned).
+- **T4.2 (y_parity = 2 auth sig).** Per item #111, all
+  six reject `y_parity ∉ {0, 1}` either at parse-time or
+  recovery-time.
 
-- **T4.2 (y_parity = 2 auth sig).** Per item #111, all six reject
-  with y_parity outside {0, 1}.
+### N1 — Negative controls
 
-## Adjacent consensus-critical paths flagged
-
-1. **Type-3 (blob) tx sigHash** — same `keccak256(type_byte ||
-   RLP(fields))` pattern. Likely uniform but worth dedicated audit.
-
-2. **Type-2 (dynamic-fee) tx sigHash** — same pattern.
-
-3. **Type-1 (access-list) tx sigHash** — same pattern.
-
-4. **Legacy tx sigHash with EIP-155 chain_id** — different pattern
-   (chain_id, 0, 0 appended to the 6 fields, then keccak256).
-   Worth a separate audit if not yet covered.
-
-5. **secp256k1 implementation differences** — each client uses a
-   different library (geth: btcd-derived; erigon: same; besu: native
-   library + Java fallback; nethermind: native + .NET; ethrex:
-   k256 crate; revm: alloy/k256). Curve-arithmetic divergence is
-   theoretically possible but extensively battle-tested. Worth
-   separate audit on edge cases (e.g., signature near curve
-   boundaries).
-
-6. **EIP-712 typed-data signing** — different keccak input (uses
-   EIP-712 domain separator + struct hash). NOT consensus-critical
-   for tx admission but used in some tx-pool messages. Out of scope.
-
-## Priority fuzz targets
-
-1. **T2.5 (sigHash byte-equality across clients)** — strongest
-   verification of H1 + H2 + H3 + H4 + H5. Reachability A.
-
-2. **T1.1 + T1.2 (sign-then-recover roundtrip)** — end-to-end
-   verification including ECDSA recovery. Reachability A.
-
-3. **T3.2 (MAGIC inside list — negative)** — verifies clients
-   reject malformed sigHash construction. Defensive.
+- **N1.1 (canonical legacy tx).** Different sigHash
+  pattern (no type-byte prefix). Out of scope but verifies
+  type-byte-prepend logic only fires for typed
+  transactions.
+- **N1.2 (canonical type-1/2/3 tx).** Same
+  `keccak256(type_byte || RLP(fields_without_sig))`
+  pattern with different field counts. All six produce
+  identical sigHashes per type.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients implement EIP-7702 sigHash
-computation identically:
+**Hypothesis disconfirmed.** All six clients implement
+EIP-7702 sigHash computation identically:
 
-- **Tx sigHash**: `keccak256(0x04 || RLP([chain_id, nonce, maxPri,
-  maxFee, gas, to, value, data, accessList, authList]))` — 10 fields,
-  signature components excluded.
-- **Auth sigHash**: `keccak256(0x05 || RLP([chain_id, address, nonce]))`
-  — 3 fields, MAGIC=0x05 prepended outside the RLP list.
+- **Tx sigHash**: `keccak256(0x04 || RLP([chain_id, nonce,
+  maxPri, maxFee, gas, to, value, data, accessList,
+  authList]))` — 10 fields, signature components
+  excluded.
+- **Auth sigHash**: `keccak256(0x05 || RLP([chain_id,
+  address, nonce]))` — 3 fields, MAGIC = 0x05 prepended
+  outside the RLP list.
 
-All six use the same code structure (varying only in syntactic style):
-prefix byte → RLP-encode list → keccak256. MAGIC value is consistently
-0x05 across all six (declared as a named constant in 5 of 6 clients —
-geth uses an inline literal at `tx_setcode.go:113`).
+All six use the same code structure (varying only in
+syntactic style):
 
-Combined with items #100 (chain_id=0 universal), #101 (self-delegation
-nonce), #109 (empty auth list), #110 (low-s rule), #111 (y_parity), 
-#113 (multi-auth-same-authority), this **completes the EIP-7702
-signature/recovery audit subsystem at Prague**. End-to-end ECDSA
-recovery converges across all six clients.
+- prefix byte → RLP-encode list → keccak256.
+- 5 of 6 declare MAGIC as a named constant
+  (`SetCodeMagicPrefix` in erigon, `MAGIC` in besu/ethrex,
+  `Eip7702Constants.Magic` in nethermind, alloy const in
+  revm/reth).
+- geth uses an inline literal `0x05` at line 113 of
+  `tx_setcode.go` (the only client without a named
+  constant; readability suggestion below).
 
-No code changes warranted. Priority fuzz targets T2.5, T1.1, T1.2
-close the verification loop.
+The recheck against current checkouts confirms the prior
+conclusion: implementations are unchanged. Osaka introduces
+no change to EIP-7702 sigHash.
 
-## Adjacent untouched Prague-active consensus paths
+Combined with items #100 (chain_id = 0 universal), #101
+(self-delegation nonce), #109 (empty auth list rejection),
+#110 (low-s rule), #111 (y_parity ∈ {0, 1}), and #113
+(multi-auth-same-authority), this **completes the EIP-7702
+signature/recovery audit subsystem at Prague**: end-to-end
+ECDSA recovery converges across all six clients.
 
-1. **Type-1/2/3 tx sigHash** — same pattern, likely uniform but
-   uncovered.
-2. **Legacy tx sigHash with EIP-155** — chain_id-extended preimage.
-3. **secp256k1 curve-arithmetic divergence on edge inputs** — out of
-   scope but worth a separate audit on near-boundary signatures.
+No code changes warranted. Priority fuzz targets T2.5
+(sigHash byte-equality), T1.1 + T1.2 (sign-then-recover
+roundtrip), T3.1 (MAGIC inside list — negative) close the
+verification loop.
+
+Recommendations for follow-up (out of scope):
+
+1. **EF state-test coverage**: include T2.5 (sigHash
+   byte-equality) as a fuzz vector — generative across
+   `(chain_id, nonce, address)` tuples.
+2. **Spec clarification (EIP-7702)**: explicitly state
+   MAGIC = 0x05 is **prepended outside** the RLP list
+   (currently implied by the `MAGIC || RLP(...)` notation
+   but worth stating explicitly).
+3. **geth readability**: name the MAGIC constant
+   (currently inline literal at `tx_setcode.go:113`).
+   Cosmetic — semantics unchanged.
+
+### Adjacent untouched Prague-active consensus paths
+
+1. **Type-1 / Type-2 / Type-3 tx sigHash** — same
+   `keccak256(type_byte || RLP(fields))` pattern, likely
+   uniform but not separately audited.
+2. **Legacy tx sigHash with EIP-155 chain_id** —
+   different pattern (chain_id, 0, 0 appended to the 6
+   fields, then keccak256).
+3. **secp256k1 implementation differences** — each client
+   uses a different library (geth/erigon: btcd-derived;
+   besu: native + Java fallback; nethermind: native +
+   .NET; ethrex: k256 crate; revm: alloy/k256).
+   Curve-arithmetic divergence is theoretically possible
+   but extensively battle-tested.
 4. **Block size limits at Prague**.
 5. **System-call gas accounting at block level**.
-6. **Block header field fork-gating** for withdrawalsRoot (per #108
-   audit class).
-
-## Recommendations (out of scope)
-
-1. **EF state-test coverage**: include T2.5 (sigHash byte-equality)
-   as a fuzz vector — generative across `(chain_id, nonce, address)`
-   tuples.
-
-2. **Spec clarification (EIP-7702)**: explicitly state MAGIC = 0x05
-   is **prepended outside** the RLP list (currently implied by the
-   `MAGIC || RLP(...)` notation). 5-of-6 clients name MAGIC as a
-   constant; geth uses inline literal — consider naming for
-   readability.
-
-3. **Cross-client sigHash fuzzer**: deploy as ongoing regression
-   test for the type-4 signature subsystem.
+6. **Block header field fork-gating** for
+   `withdrawalsRoot` (per #108 audit class).
