@@ -35,9 +35,11 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#90](item90/) | EIP-2935 syscall-revert: erigon/nethermind bypass EVM; geth panics; besu crashes | EVM-bypass vs EVM-call | erigon, nethermind | D — non-canonical bytecode | [blockchain test](item90/fixture/test_2935_revert.json) |
 | [#106](item106/) | EIP-6110 deposit log ABI offset validation: geth blind-extracts, others validate | 1-vs-3+ | geth | D — custom chain | [code-level](item106/fixture/) |
 
-### Cross-cutting observations
+---
 
-**Header-field fork-gating class** ([#121](item121/), [#122](item122/)): every new-at-fork header field has at least one permissive client, but the permissive set differs per field — no shared abstraction forces consistency. Only **erigon** and **reth** are strict on all three audited fields. (Note: [#108](item108/) — `requestsHash` — was also part of this class but is closed: T2.1 patched in geth, T2.2 impossible on post-Pectra chains.)
+## Cross-cutting observations
+
+**Header-field fork-gating class** ([#121](item121/), [#122](item122/)): every new-at-fork header field has at least one permissive client, but the permissive set differs per field — no shared abstraction forces consistency. Only **erigon** and **reth** are strict on all three audited fields. (Note: [#108](item108/) — `requestsHash` — was also part of this class but is closed: T2.1 patched in geth, T2.2 impossible on post-Pectra chains.) For why the divergence doesn't propagate through the engine API on mainnet, see each item's own *Engine-API non-exploitability* section.
 
 | Field | Fork | Permissive |
 |---|---|---|
@@ -45,21 +47,9 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | `parentBeaconBlockRoot` | Cancun | **besu** |
 | `requestsHash` | Prague | ~~geth, besu~~ — closed, see [#108](item108/) |
 
-**Note on #121/#122 exploitability**: the permissive clients lack the H2 fork-gating check in their *protocol-level header validators*, and the divergence is confirmed by EF blockchain tests (which use the RLP block-import path). However, it cannot be exploited on a live network through the standard consensus mechanism. `engine_newPayloadV3` takes `parentBeaconBlockRoot` as a **separate third parameter**; the EL includes it in the block header before computing the `blockHash`. A modified EL that omits the field from the header would produce a `blockHash` inconsistent with what receiving ELs compute (they include the third-param value), and all clients — strict and permissive alike — would reject the payload on the hash check before the fork-gating check is ever reached. The divergence lives in the code and is verified at the RLP-import level; it does not propagate through the engine API.
-
 **ethrex EIP-161 class** ([#52](item52/), [#96](item96/)): two independent code paths (`!was_empty` guard and `filter(amount>0)` in withdrawals) share the same root cause — EIP-161 never fires on accounts ethrex doesn't touch.
 
 **geth system-call asymmetry** ([#86](item86/), [#90](item90/)): `ProcessBeaconBlockRoot` silently discards errors; `ProcessParentBlockHash` panics. Opposite error semantics in the same file.
-
-### Selected non-findings
-
-| # | Claim | Verdict |
-|---|---|---|
-| [#131](item131/) | ethrex `FP2_ZERO_MAPPED_TO_G2` constant possibly wrong | Correct — byte-for-byte match with geth |
-| [#112](item112/) | erigon AA type 0x05 active on mainnet | Non-finding — gated by `AllowAA=false` |
-| [#115](item115/)–[#128](item128/) | Encoding divergence across typed tx sigHash/RLP | No divergence — all six byte-identical |
-| [#144](item144/) | CREATE2 collision bypasses EIP-7702 designator overwrite | Blocked — EIP-684 fires uniformly |
-| [#108](item108/) | `requestsHash` fork-gating gap in geth/besu | Closed — T2.1 patched in geth; T2.2 impossible on post-Pectra (no pre-Prague slots remain) |
 
 ---
 
