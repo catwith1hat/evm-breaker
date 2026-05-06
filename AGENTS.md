@@ -11,6 +11,17 @@ Clients audited:
 * ethrex (LEVM) — `./ethrex`
 * reth / revm — `./reth`, `./revm`
 
+Reference material checked into the tree:
+
+* `forks/` — per-fork narrative specs scoped to this audit (currently
+  `forks/fusaka.md`). Read before auditing anything fork-gated to confirm
+  what's actually live under the target fork.
+* `EIPs/` — full clone of the `ethereum/EIPs` repository. The canonical
+  EIP text for any reference (e.g. `EIPs/EIPS/eip-4844.md`) is here, not
+  fetched from the network. Cite this when an item's `eips:` field names
+  the EIP — quote the spec's own normative wording rather than blog
+  paraphrases.
+
 ---
 
 ## Workflow
@@ -25,39 +36,78 @@ For each surface, read the corresponding code in **all six** clients and compare
 
 ### 2. Output artifacts
 
-- `itemN/README.md` — detailed audit: surface-by-surface comparison tables, file:line refs, findings, reachability argument, fuzzing vectors.
+- `itemN/README.md` — detailed audit conforming to the structure prescribed
+  by `driver/recheck_and_reformat.item-prompt` and enforced by
+  `driver/item_presubmit.sh` (run as a pre-commit hook on any staged item
+  README). Layout, in order:
+  1. **Front matter** as Jekyll-style YAML at the top of the file (between
+     two `---` fences, before the H1) so GitHub renders it as a metadata
+     table. Required keys: `status`, `impact`, `last_update` (ISO 8601),
+     `builds_on` (list of item numbers), `eips` (list of `EIP-<n>`),
+     `go_ethereum_version`, `ethrex_version`, `besu_version`, `reth_version`,
+     `erigon_version`, `nethermind_version`. Versions are sourced verbatim
+     from `driver/get_versions.sh`, which encodes per-client quirks
+     (erigon's build-time injection, ethrex's hotfix-branch tags,
+     nethermind's `Directory.Build.props`) that `git describe` mishandles.
+  2. **H1**: `# <designation>: <description>`.
+  3. **H2 ladder, in order**: `## Summary` → `## Question` → `## Hypotheses`
+     → `## Findings` → `## Cross-reference table` → `## Empirical tests` →
+     `## Mainnet reachability` (only when `impact` is `mainnet-*`; omitted
+     otherwise) → `## Conclusion`.
+  4. Under `## Findings`, **H3 client subsections in order**: `### geth`,
+     `### besu`, `### erigon`, `### revm`, `### ethrex`, `### nethermind`.
+     Short codebase names only — no filenames or other parenthetical detail
+     in the heading itself.
 - `WORKLOG.md` stub — one block per item: status + 1-line finding + line-refs + F-vector count, linking to the item README.
 
 An item is never inlined in `WORKLOG.md`. Depth goes in `itemN/README.md`.
 
-### 3. Status vocabulary
+`driver/run_all_items.py <session> <window>` drives the recheck loop:
+iterates every `itemN[suffix]/` directory, waits for the screen-bound agent
+to go idle, sends the rendered prompt, repeats. See `driver/` for the
+primitives (`ScreenSession`, `wait_for_idle`, `send_prompt`, `iter_items`).
 
-Status describes **the new verdict of this audit only**. Cross-references to prior items go in a separate `Re-confirms:` field in the body, not in the status.
+### 3. Status and impact
 
-Pending (pre-fuzzing) states:
-- `divergence-found-pending-fuzzing` — source-level hypothesis of a fork; F-vector set defined.
-- `no-divergence-pending-fuzzing` — no asymmetry in the audited surfaces; F-vectors defined to confirm.
+Two orthogonal front-matter enums, jointly replacing the old
+`divergence-confirmed` / `no-divergence-pending-fuzzing` / etc. vocabulary.
 
-Post-fuzzing terminal states:
-- `divergence-confirmed` — a concrete F-vector reproduced the fork under differential execution.
-- `equivalence-confirmed` — F-vectors ran; all six clients agreed.
-- `false-positive` — source-level hypothesis did not reproduce; write-up explains why (missed code path, config gate, equivalent-modulo-reachability, etc.).
+**`status`** — workflow ladder, advances forward only:
+- `drafting` — stub only.
+- `hypotheses-formed` — `## Question` and `## Hypotheses` sections written.
+- `source-code-reviewed` — per-client `## Findings` populated for all six.
+- `fuzzed` — `## Empirical tests` section carries actual differential
+  execution results (not just suggested vectors).
+- `final` — conclusion reached, no more work expected.
 
-`no-new-divergence-pending-fuzzing` is **not** a valid status. If this audit found nothing new but re-hit a prior item under new parameters, use `no-divergence-pending-fuzzing` and add `Re-confirms: item #N` as the second line of the README.
+**`impact`** — exploitability ladder; `none` and any non-`unknown` value
+together replace the old terminal verdicts.
+- `unknown` — not yet determined (early `status` items).
+- `none` — confirmed no divergence in any layer.
+- `contained` — divergence in EVM/state code but caught by an upstream
+  layer (newPayload validation, RLP decoding, tx-pool admission) before
+  it can produce a state-root mismatch.
+- `synthetic-state` — would fork given crafted state; no upstream guard.
+  Includes the old class-E (cryptographic-break-required) cases since
+  those are practically only reachable via crafted state.
+- `custom-chain` — exists but only triggerable on a custom chain
+  configuration, or on mainnet only at thresholds unreachable given
+  realistic capital. (e.g. #45b's revm `fake_exponential` u128 overflow:
+  ~10 ETH blob spam or 32 ETH proposer threshold.)
+- `mainnet-proposer` — mainnet-reachable, but only by a block proposer.
+  Subsumes the old class-C consensus-path cases.
+- `mainnet-everyone` — mainnet-reachable by any tx sender. Subsumes the
+  old class-A and class-B cases.
 
-### 4. Reachability classes
+When `impact ∈ {mainnet-proposer, mainnet-everyone}`, the README must
+include a `## Mainnet reachability` section justifying the classification;
+when not, the heading must be omitted entirely (presubmit enforces both
+directions).
 
-Every divergence must carry an explicit reachability argument classified as:
+Cross-references to prior items live in `builds_on:` (front matter), not
+prose. The relevant EIPs go in `eips:`.
 
-- **A** — reachable by any well-formed tx from any EOA. Lowest barrier; highest value.
-- **B** — reachable via pre-existing mainnet state: specific contracts, rare accounts, historical artefacts. Requires one-off setup but no adversarial infrastructure.
-- **C** — consensus-only, reachable via block-level / system-call paths (e.g. EIP-2935, EIP-4788, withdrawal processing). No transaction can trigger it.
-- **D** — reachable on custom genesis / state-test fixtures / alt-chains only. Not reachable on canonical mainnet under current state.
-- **E** — requires a cryptographic break (hash preimage, key/hash collision, BLS break). Theoretically reachable, practically infeasible.
-
-Prior findings: #45b (revm u128 `fake_exponential` overflow) = D. #52 (ethrex EIP-161 `!was_empty` deletion gate) = D. #62 (revm EIP-7610 storage-root collision gap) = D.
-
-### 5. Evidence hierarchy
+### 4. Evidence hierarchy
 
 - **Primary**: source read directly from the client's tree. Never rely on summaries, blog posts, or spec quotes alone.
 - **Corroborating**: test-skip lists (`expected_failures.yaml`, `skip_test`, blockchaintest runner skips), code comments referencing EIPs, EELS / consensus-spec cross-refs, commit messages.
@@ -65,8 +115,9 @@ Prior findings: #45b (revm u128 `fake_exponential` overflow) = D. #52 (ethrex EI
 
 Claims like "bit-for-bit equal" refer to **source-text equivalence**, not runtime equivalence. Runtime equivalence requires fuzzing.
 
-### 6. Fuzzing vector format
+### 5. Fuzzing vector format
 
+F-vectors live in the `## Empirical tests` section of the item README.
 Each F-vector must be an **executable PoC specification**, not a sentence:
 
 - **Pre-state**: accounts, balances, nonces, storage, code (genesis pre-alloc or tx-sequence reaching it).
@@ -76,7 +127,7 @@ Each F-vector must be an **executable PoC specification**, not a sentence:
 
 Vectors are numbered `F1`, `F2`, … within their item README.
 
-### 7. Anti-patterns
+### 6. Anti-patterns
 
 Seen and avoid:
 
@@ -87,8 +138,8 @@ Seen and avoid:
 - Over-relying on inline comments. They rot. Verify against current code.
 - Treating an F-vector as closure. It is not — fuzzing must actually run.
 
-### 8. Fuzzing pipeline (decoupled)
+### 7. Fuzzing pipeline (decoupled)
 
-Source audit produces **candidates**, not findings. A separate verification loop consumes the F-vector queue and closes each hypothesis by differential execution across the six clients, producing one of the three terminal statuses (§3). Without this loop, the audit accumulates unverified hypotheses and the false-positive rate stays unknown.
+Source audit produces **candidates**, not findings. A separate verification loop consumes the F-vector queue and closes each hypothesis by differential execution across the six clients, advancing the item from `status: source-code-reviewed` to `status: fuzzed` and resolving `impact` from `unknown` to a concrete value (§3). Without this loop, the audit accumulates unverified hypotheses and the false-positive rate stays unknown.
 
 Every item's F-vectors are part of the fuzzing backlog until each vector is resolved.
