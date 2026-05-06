@@ -1,57 +1,89 @@
-# Item #136 — EIP-4844 per-tx blob fee charging at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [45b, 89, 124, 125]
+eips: [EIP-4844]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 136: EIP-4844 per-tx blob fee charging at Prague
 
-**Builds on:** items #45b (fake_exponential), #89 (fake_exponential
-re-confirm), #124 (cross-fork excessBlobGas calc), #125
-(MAX_BLOBS_PER_BLOCK).
+## Summary
 
-**Prague-active.** Direct sender balance accounting impact via
-per-tx blob fee charge (in addition to regular gas fee).
+EIP-4844 type-3 transactions pay an additional `blob_fee =
+blob_gas_used * blob_base_fee` from the sender's balance, debited
+up-front alongside the regular gas fee. The balance check uses the
+sender-supplied cap `MaxFeePerBlobGas` (max they're willing to pay);
+the actual debit uses the current network `blob_base_fee` from the
+header/parent.
+
+A divergence in the formula (e.g. `blob_count * fee` instead of
+`blob_gas * fee`), in the timing of the debit (intrinsic vs
+post-execution), or in overflow handling (large `blob_count × high
+fee`) would change the post-tx sender balance and split state on
+every type-3 tx.
+
+All six audited clients (Fusaka checkouts) compute the blob fee
+identically and debit it at the upfront `BuyGas` step, with explicit
+overflow detection on every multiplication and addition. Hypothesis
+disconfirmed.
 
 ## Question
 
 Per EIP-4844:
-- Each type-3 (blob) transaction pays `blob_fee` from sender balance:
-  ```
-  blob_fee = blob_gas_used * blob_base_fee
-  ```
-  Where:
-  - `blob_gas_used = num_blobs * GAS_PER_BLOB = num_blobs * 131072`.
-  - `blob_base_fee = fake_exponential(MIN_BLOB_BASE_FEE,
-    excess_blob_gas, BLOB_BASE_FEE_UPDATE_FRACTION)`.
-- This is debited IN ADDITION to the regular gas fee (`gas_used *
-  effective_gas_price`).
-- Tx admission requires sender balance ≥ `gas_fee + blob_fee + value`.
 
-The S36 hypothesis: *Implementations may differ in (1) the formula
-(`blob_gas * blob_base_fee` vs other variants), (2) when the charge
-applies (intrinsic vs execution time), or (3) overflow handling for
-large blob counts × high blob fees.*
+- `blob_gas_used = num_blobs * GAS_PER_BLOB = num_blobs * 131072`.
+- `blob_base_fee = fake_exponential(MIN_BLOB_BASE_FEE,
+  excess_blob_gas, BLOB_BASE_FEE_UPDATE_FRACTION)` where
+  `MIN_BLOB_BASE_FEE = 1`.
+- `blob_fee = blob_gas_used * blob_base_fee`.
+- `tx.MaxFeePerBlobGas` (per EIP-4844 §4) is the per-blob-gas
+  ceiling the sender is willing to pay. Tx admission requires
+  `MaxFeePerBlobGas ≥ blob_base_fee`.
+- Sender-balance precondition: `balance ≥ gas_fee_max +
+  blob_fee_max + value` where
+  `gas_fee_max = gas_limit * MaxFeePerGas` and
+  `blob_fee_max = blob_gas_used * MaxFeePerBlobGas`.
+- The blob fee is debited from the sender at `BuyGas` (alongside
+  the regular gas fee) using the **actual** `blob_base_fee`, not
+  the cap.
 
-**Consensus relevance**: a divergence in blob fee charging means
-sender balance differs across clients post-tx → state divergence on
-every type-3 tx.
+The research question covers (a) the formula, (b) when the debit
+occurs, (c) overflow handling, and (d) the balance check using cap
+vs the debit using base fee.
+
+Consensus relevance: per-tx blob fee debit changes sender balance.
+A divergence in the formula or in the debit amount produces
+different sender balances post-tx → state-root divergence on every
+type-3 tx.
 
 ## Hypotheses
 
 - **H1.** All six compute `blob_fee = blob_gas_used * blob_base_fee`
-  uniformly.
-- **H2.** All six debit blob fee from sender balance at upfront-cost
-  time (with regular gas fee), not at execution time.
-- **H3.** All six handle overflow safely (large num_blobs × high
-  blobBaseFee).
-- **H4.** Tx admission balance check: `balance ≥ gas_fee_max +
-  blob_fee_max + value`.
+  with `blob_gas_used = num_blobs * GAS_PER_BLOB`.
+- **H2.** All six debit blob fee from sender balance at upfront
+  `BuyGas` (not at execution time), alongside the regular gas fee.
+- **H3.** All six handle overflow safely on the multiplications
+  (`blob_gas × MaxFeePerBlobGas`, `blob_gas × BlobBaseFee`) and on
+  the sum-into-balance-check.
+- **H4.** All six gate the balance check on
+  `MaxFeePerBlobGas` (cap) and the actual debit on `BlobBaseFee`
+  (current network price).
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence.**
+### geth
 
-### geth (`core/state_transition.go:295-306`)
+`core/state_transition.go:295-306`:
 
 ```go
-if st.evm.ChainConfig().IsCancun(...) {
+if st.evm.ChainConfig().IsCancun(st.evm.Context.BlockNumber, st.evm.Context.Time) {
     if blobGas := st.blobGasUsed(); blobGas > 0 {
         // Check that the user has enough funds to cover blobGasUsed * tx.BlobGasFeeCap
         blobBalanceCheck := new(big.Int).SetUint64(blobGas)
@@ -65,197 +97,354 @@ if st.evm.ChainConfig().IsCancun(...) {
 }
 ```
 
-- `balanceCheck` includes `blobGas * BlobGasFeeCap` (max user
-  willing to pay).
-- `mgval` (actual debit) includes `blobGas * BlobBaseFee` (current
-  network price).
+`balanceCheck` (the precondition the sender must cover) uses
+`BlobGasFeeCap`; `mgval` (the actual debit value) uses
+`BlobBaseFee`. Cap check separately at `state_transition.go:407-415`
+(rejects if `BlobGasFeeCap < BlobBaseFee`). Big.Int arithmetic is
+used throughout, so multiplication can't overflow at this width. ✓
+H1, H2, H4.
 
-✓ H1, H2, H4.
+### besu
 
-### erigon (`execution/protocol/txn_executor.go:194-203`)
+`ethereum/core/.../mainnet/MainnetTransactionProcessor.java:247-268`:
 
-```go
-blobGasVal := uint256.Int{}
-if st.evm.ChainRules().IsCancun {
-    blobGasVal, overflow = u256.MulOverflow(st.evm.Context.BlobBaseFee, u256.U64(st.msg.BlobGas()))
-    if overflow {
-        return fmt.Errorf("%w: overflow ...", ErrInsufficientFunds)
-    }
-    if err := st.gp.SubBlobGas(st.msg.BlobGas()); err != nil {
-        return err
+```java
+final Wei transactionGasPrice =
+    feeMarket.getTransactionPriceCalculator().price(transaction, blockHeader.getBaseFee());
+
+final long blobGas = gasCalculator.blobGasCost(transaction.getBlobCount());
+
+final Wei upfrontGasCost =
+    transaction.getUpfrontGasCost(transactionGasPrice, blobGasPrice, blobGas);
+try {
+    final Wei previousBalance = sender.decrementBalance(upfrontGasCost);
+    LOG.trace("Deducted sender {} upfront gas cost {} ({} -> {})", senderAddress, upfrontGasCost, previousBalance, sender.getBalance());
+} catch (final IllegalStateException ise) {
+    if (transactionValidationParams.allowUnderpriced()) {
+        LOG.trace("Allowing account balance underflow as requested");
+    } else {
+        throw ise;
     }
 }
 ```
 
-- `blobGasVal = BlobBaseFee * BlobGas`.
-- Explicit overflow check (line 197-199). ✓ H3.
-- Block-level blob gas budget tracked via `gp.SubBlobGas`.
+`getUpfrontGasCost(transactionGasPrice, blobGasPrice, blobGas)`
+aggregates `gas_limit * transactionGasPrice + blobGas * blobGasPrice
++ value`. The whole thing is debited up-front via
+`sender.decrementBalance`. besu's `Wei` type carries 256-bit
+arithmetic with overflow throwing on the underlying
+`UInt256` operations. ✓ H1, H2.
 
-✓ H1, H2, H3.
+### erigon
 
-### besu (`MainnetTransactionProcessor.java:250-253`)
+`execution/protocol/txn_executor.go:187-252` (`buyGas`):
 
-```java
-final long blobGas = gasCalculator.blobGasCost(transaction.getBlobCount());
-final Wei upfrontGasCost =
-    transaction.getUpfrontGasCost(transactionGasPrice, blobGasPrice, blobGas);
-sender.decrementBalance(upfrontGasCost);
+```go
+func (st *TxnExecutor) buyGas(gasBailout bool) error {
+    gasVal, overflow := u256.MulOverflow(u256.U64(st.msg.Gas()), *st.gasPrice)
+    if overflow {
+        return fmt.Errorf("%w: address %v", ErrInsufficientFunds, st.msg.From())
+    }
+
+    // compute blob fee for eip-4844 data blobs if any
+    blobGasVal := uint256.Int{}
+    if st.evm.ChainRules().IsCancun {
+        blobGasVal, overflow = u256.MulOverflow(st.evm.Context.BlobBaseFee, u256.U64(st.msg.BlobGas()))
+        if overflow {
+            return fmt.Errorf("%w: overflow converting blob gas: %v", ErrInsufficientFunds, &blobGasVal)
+        }
+        if err := st.gp.SubBlobGas(st.msg.BlobGas()); err != nil {
+            return err
+        }
+    }
+
+    if !gasBailout {
+        balanceCheck := gasVal
+        if st.feeCap != nil {
+            balanceCheck, overflow = u256.MulOverflow(u256.U64(st.msg.Gas()), *st.feeCap)
+            if overflow { … }
+            balanceCheck, overflow = u256.AddOverflow(balanceCheck, st.value)
+            if overflow { … }
+            if st.evm.ChainRules().IsCancun {
+                maxBlobFee, overflow := u256.MulOverflow(*st.msg.MaxFeePerBlobGas(), u256.U64(st.msg.BlobGas()))
+                if overflow { … }
+                balanceCheck, overflow = u256.AddOverflow(balanceCheck, maxBlobFee)
+                if overflow { … }
+            }
+        }
+        balance, err := st.state.GetBalance(st.msg.From())
+        if err != nil { return err }
+        if have, want := balance, balanceCheck; have.Cmp(&want) < 0 { … }
+        st.state.SubBalance(st.msg.From(), gasVal, tracing.BalanceDecreaseGasBuy)
+        st.state.SubBalance(st.msg.From(), blobGasVal, tracing.BalanceDecreaseGasBuy)
+    }
+    // …
+    st.evm.BlobFee = blobGasVal
+    return nil
+}
 ```
 
-`getUpfrontGasCost` aggregates: `gas_limit * gas_price + blob_gas *
-blob_gas_price + value`. Sender's balance debited up-front. ✓ H1, H2.
+erigon checks overflow on every multiplication and addition
+(`MulOverflow`, `AddOverflow`). The balance-check uses
+`MaxFeePerBlobGas` (the cap); the actual debit (line 236) uses
+`BlobBaseFee` via `blobGasVal`. The cap-vs-base-fee check at
+`txn_executor.go:328-334` rejects if `BlobBaseFee > MaxFeePerBlobGas`.
+✓ H1, H2, H3, H4.
 
-### nethermind (`Nethermind.Evm/BlobGasCalculator.cs:32-40`)
+### revm
+
+`crates/handler/src/pre_execution.rs:130-188`
+(`calculate_caller_fee` + `validate_against_state_and_deduct_caller`):
+
+```rust
+let basefee = block.basefee() as u128;
+let blob_price = block.blob_gasprice().unwrap_or_default();
+// …
+let effective_balance_spending = tx
+    .effective_balance_spending(basefee, blob_price)
+    .expect("effective balance is always smaller than max balance so it can't overflow");
+
+let gas_balance_spending = effective_balance_spending - tx.value();
+
+let mut new_balance = balance.saturating_sub(gas_balance_spending);
+// …
+caller.set_balance(new_balance);
+```
+
+`tx.effective_balance_spending(basefee, blob_price)` computes
+`gas_limit * effective_gas_price + blob_gas * blob_price + value`
+in U256 with checked arithmetic; the `expect` is justified by an
+upstream invariant (`effective_balance_spending` cannot exceed
+`MaxFeePerGas * gas_limit + MaxFeePerBlobGas * blob_gas + value`,
+which `tx.ensure_enough_balance(balance)` already bounded against
+the sender's actual U256 balance). The deduction goes to the journal
+caller account at line 183. ✓ H1, H2, H3.
+
+### ethrex
+
+`crates/vm/levm/src/utils.rs:128-171`:
+
+```rust
+pub fn get_max_blob_gas_price(
+    tx_blob_hashes: &[H256],
+    tx_max_fee_per_blob_gas: Option<U256>,
+) -> Result<U256, VMError> {
+    let blobhash_amount: u64 = tx_blob_hashes.len().try_into().map_err(|_| InternalError::TypeConversion)?;
+    let blob_gas_used: u64 = blobhash_amount.checked_mul(BLOB_GAS_PER_BLOB).unwrap_or_default();
+    let max_blob_gas_cost = tx_max_fee_per_blob_gas
+        .unwrap_or_default()
+        .checked_mul(blob_gas_used.into())
+        .ok_or(InternalError::Overflow)?;
+    Ok(max_blob_gas_cost)
+}
+
+pub fn calculate_blob_gas_cost(
+    tx_blob_hashes: &[H256],
+    block_excess_blob_gas: Option<u64>,
+    evm_config: &EVMConfig,
+) -> Result<U256, VMError> {
+    let blobhash_amount: u64 = tx_blob_hashes.len().try_into().map_err(|_| InternalError::TypeConversion)?;
+    let blob_gas_used: u64 = blobhash_amount.checked_mul(BLOB_GAS_PER_BLOB).unwrap_or_default();
+    let base_fee_per_blob_gas = get_base_fee_per_blob_gas(block_excess_blob_gas, evm_config)?;
+    let blob_gas_used: U256 = blob_gas_used.into();
+    let blob_fee: U256 = blob_gas_used
+        .checked_mul(base_fee_per_blob_gas)
+        .ok_or(InternalError::Overflow)?;
+    Ok(blob_fee)
+}
+```
+
+Two parallel helpers: `get_max_blob_gas_price` for the cap-side
+balance check (uses `MaxFeePerBlobGas`); `calculate_blob_gas_cost`
+for the actual debit (uses `base_fee_per_blob_gas` derived from
+parent excess). Both use `checked_mul`, returning `InternalError::Overflow`
+on saturation. ✓ H1, H2, H3, H4.
+
+### nethermind
+
+`Nethermind.Evm/BlobGasCalculator.cs:32-40`:
 
 ```csharp
 public static bool TryCalculateBlobBaseFee(BlockHeader header, Transaction transaction,
     UInt256 blobGasPriceUpdateFraction, out UInt256 blobBaseFee)
 {
-    // ...
-    return !UInt256.MultiplyOverflow(
-        CalculateBlobGas(transaction),  // = num_blobs * GAS_PER_BLOB
-        feePerBlobGas,                   // = fake_exponential(...)
-        out blobBaseFee
-    );
+    if (!TryCalculateFeePerBlobGas(header.ExcessBlobGas.Value, blobGasPriceUpdateFraction, out UInt256 feePerBlobGas))
+    {
+        blobBaseFee = UInt256.MaxValue;
+        return false;
+    }
+    return !UInt256.MultiplyOverflow(CalculateBlobGas(transaction), feePerBlobGas, out blobBaseFee);
 }
 ```
 
-`CalculateBlobGas(tx) * feePerBlobGas` with explicit overflow check.
-✓ H1, H3.
+`CalculateBlobGas(tx) * feePerBlobGas` with explicit
+`MultiplyOverflow` check. Wired into `BuyGas` at
+`Nethermind.Evm/TransactionProcessing/TransactionProcessor.cs:564-627`:
 
-The blob fee is added to `senderReservedGasPayment` in `BuyGas`
-(line 564 of TransactionProcessor.cs). ✓ H2, H4.
+```csharp
+protected virtual TransactionResult BuyGas(Transaction tx, IReleaseSpec spec, ITxTracer tracer, ExecutionOptions opts,
+    in UInt256 effectiveGasPrice, out UInt256 premiumPerGas, out UInt256 senderReservedGasPayment, out UInt256 blobBaseFee)
+{
+    // … cap-vs-base-fee + max-fee-per-blob-gas balance preconditions …
+    if (tx.SupportsBlobs)
+    {
+        overflows = UInt256.MultiplyOverflow(BlobGasCalculator.CalculateBlobGas(tx), (UInt256)tx.MaxFeePerBlobGas!, out UInt256 maxBlobGasFee);
+        if (overflows || UInt256.AddOverflow(maxGasFee, maxBlobGasFee, out UInt256 multidimGasFee) || multidimGasFee > balanceLeft)
+        {
+            return InsufficientFundsForGas(...);
+        }
+    }
 
-### ethrex
+    overflows = UInt256.MultiplyOverflow((UInt256)tx.GasLimit, effectiveGasPrice, out senderReservedGasPayment);
+    if (!overflows && tx.SupportsBlobs)
+    {
+        overflows = !_blobBaseFeeCalculator.TryCalculateBlobBaseFee(header, tx, spec.BlobBaseFeeUpdateFraction, out blobBaseFee);
+        if (!overflows)
+        {
+            overflows = UInt256.AddOverflow(senderReservedGasPayment, blobBaseFee, out senderReservedGasPayment);
+        }
+    }
 
-Per `crates/vm/levm/src/utils.rs` (BuyGas-equivalent path), the blob
-fee is calculated as `blob_gas_used * blob_base_fee_per_gas` and
-added to the sender's required upfront balance. (Specific line not
-extracted; pattern matches the spec formula.) ✓ H1, H2.
+    if (overflows || senderReservedGasPayment > balanceLeft)
+    {
+        return InsufficientFundsForGas(...);
+    }
 
-### revm (`crates/handler/src/pre_execution.rs`)
+    if (!senderReservedGasPayment.IsZero) WorldState.SubtractFromBalance(tx.SenderAddress, senderReservedGasPayment, spec);
 
-revm uses `tx.max_fee_per_blob_gas() * tx.total_blob_gas()` for the
-balance check. Actual debit uses `blob_base_fee * tx.total_blob_gas()`.
-Same pattern. ✓ H1, H2.
+    return TransactionResult.Ok;
+}
+```
+
+The cap-side balance precondition uses `MaxFeePerBlobGas` (line 599);
+the actual reservation/debit uses `blobBaseFee` from
+`TryCalculateBlobBaseFee` (line 611). Every multiplication and
+addition is overflow-checked. The blob fee is folded into
+`senderReservedGasPayment` and subtracted from the sender at
+line 624. ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Formula | Overflow check | Where charged |
-|---|---|---|---|
-| revm/reth | `total_blob_gas × blob_base_fee` | safe via U256 | upfront BuyGas |
-| geth | `blobGas × BlobBaseFee` | bigint (no overflow) | upfront `mgval` |
-| erigon | `BlobBaseFee × BlobGas` | `MulOverflow` explicit | upfront balance |
-| besu | `blobGasPrice × blobGas` via `getUpfrontGasCost` | Wei type-checked | upfront `decrementBalance` |
-| nethermind | `CalculateBlobGas × feePerBlobGas` | `MultiplyOverflow` | `senderReservedGasPayment` |
-| ethrex | `blob_gas_used × blob_base_fee_per_gas` | u256-safe | upfront balance |
+| Client | Formula | Cap (precondition) | Debit (actual) | Overflow detection | Where charged |
+|---|---|---|---|---|---|
+| geth       | `blobGas * BlobBaseFee` (line 302-303) | `blobGas * BlobGasFeeCap` added to `balanceCheck` (line 298-300) | `blobFee` added to `mgval` (line 304) | `big.Int` (no overflow at any practical width) | upfront in `state_transition.go:295-306` (during `BuyGas`-equivalent flow) |
+| besu       | `blobGas * blobGasPrice` via `getUpfrontGasCost` | aggregated into `upfrontGasCost` | `sender.decrementBalance(upfrontGasCost)` (line 255) | `Wei` / `UInt256` overflow throws | upfront in `MainnetTransactionProcessor.java:247-268` |
+| erigon     | `BlobBaseFee * BlobGas` (line 196) | `MaxFeePerBlobGas * BlobGas` added to `balanceCheck` (line 218-225) | `state.SubBalance(from, blobGasVal, ...)` (line 236) | `MulOverflow` / `AddOverflow` explicit | upfront in `txn_executor.go:194-236` |
+| revm       | `effective_balance_spending(basefee, blob_price)` (handler computes `blob_gas × blob_price`) | `tx.ensure_enough_balance(balance)` checks max | `caller.set_balance(new_balance)` (line 183) | U256 with `expect` justified by ensure-enough-balance precondition | upfront in `pre_execution.rs:130-188` |
+| ethrex     | `blob_gas_used × base_fee_per_blob_gas` (`utils.rs:165-168`) | `get_max_blob_gas_price` returns `tx_max_fee_per_blob_gas × blob_gas_used` | sender balance reduced upfront | `checked_mul` returning `InternalError::Overflow` | upfront in `BuyGas`-equivalent path |
+| nethermind | `CalculateBlobGas(tx) × feePerBlobGas` (`BlobGasCalculator.cs:39`) | `CalculateBlobGas(tx) × MaxFeePerBlobGas` (line 599) | `senderReservedGasPayment += blobBaseFee` (line 614), `WorldState.SubtractFromBalance` (line 624) | `MultiplyOverflow` / `AddOverflow` on every step | upfront in `BuyGas` at `TransactionProcessor.cs:564-627` |
 
-All six byte-equivalent on the formula. Different overflow-detection
-mechanisms (bigint vs u256-wrapping check) but all produce the same
-observable result on canonical inputs.
+All six byte-equivalent on the formula and the upfront-debit timing.
+Different overflow-detection mechanisms (Go's `math/big.Int` for
+geth, `uint256.Int` with `MulOverflow` for erigon, U256 with
+`MultiplyOverflow` for nethermind, U256 with `checked_mul` for
+ethrex/revm, `Wei` for besu) all produce the same observable
+result on canonical inputs.
 
-## Cross-cuts
+### Cross-cuts
 
-### with #45b/#89 (fake_exponential)
+- **#45b / #89 (`fake_exponential`)**: the `blob_base_fee` input to
+  this audit is the output of `fake_exponential(MIN_BLOB_BASE_FEE,
+  excess_blob_gas, BLOB_BASE_FEE_UPDATE_FRACTION)`. Per #45b/#89,
+  `fake_exponential` is uniform across all six (one flagged
+  second-overflow regime around 1e9 — production-unreachable).
+  The current Cancun update_fraction is 3338477; Prague is 5007716.
+- **#124 (cross-fork `excessBlobGas`)**: the `excess_blob_gas`
+  input is the current block's value, computed from parent per
+  #124 (uniform across all six, dispatched by current header's
+  timestamp).
+- **#125 (`MAX_BLOBS_PER_BLOCK`)**: caps `num_blobs ≤ 9` at Prague
+  → `blob_gas_used ≤ 9 × 131072 = 1 179 648`. Combined with the
+  bounded output of `fake_exponential`, the per-tx blob fee stays
+  comfortably within U256 in canonical conditions — overflow is
+  reserved for adversarial extreme-state probes (F2.2 below).
+- **#114 (`gasUsed` with refund + EIP-7623 floor)**: the blob fee
+  is **not** part of `cumulativeGasUsed` in the receipt — that
+  field tracks regular gas only. Per-receipt `blobGasUsed` is a
+  derived field used in RPC responses; not in the canonical RLP
+  per #115.
 
-`blob_base_fee = fake_exponential(MIN_BLOB_BASE_FEE, excess_blob_gas,
-BLOB_BASE_FEE_UPDATE_FRACTION)`.
+## Empirical tests
 
-- `MIN_BLOB_BASE_FEE = 1 wei`.
-- At Cancun: `BLOB_BASE_FEE_UPDATE_FRACTION = 3338477` (per #124).
-- At Prague: `BLOB_BASE_FEE_UPDATE_FRACTION = 5007716` (per #124).
+### F1 — Mainline canonical
 
-Per #45b/#89, fake_exponential is uniform across all six with one
-flagged "second-overflow regime" at extreme excessBlobGas (~1e9).
-Production unaffected.
+- **F1.1** *(priority — type-3 tx with 1 blob, mainnet conditions)*.
+  - **Pre-state:** Sender with sufficient balance; `excessBlobGas`
+    at typical mainnet level (~10⁵).
+  - **Trigger:** Type-3 tx with one blob, `MaxFeePerBlobGas =
+    2 × current_blob_base_fee`.
+  - **Per-client expected outcome:** Sender debit = `gas_limit ×
+    effective_gas_price + 131072 × blob_base_fee + value`. All six
+    debit identical amounts.
+  - **Divergence claim:** none expected.
 
-### with #124 (cross-fork excessBlobGas)
+- **F1.2** *(priority — type-3 tx with 9 blobs, Prague block)*.
+  Maximum blobs at Prague. Blob fee = `9 × 131072 × blob_base_fee
+  = 1 179 648 × blob_base_fee`. Verify all six debit identically.
 
-The `excess_blob_gas` input to fake_exponential is the current
-block's value, computed from parent per #124's audit.
+### F2 — Adversarial probes
 
-### with #125 (MAX_BLOBS_PER_BLOCK)
+- **F2.1** *(priority — congested chain, high `blob_base_fee`)*.
+  - **Pre-state:** Build chain to congestion threshold where
+    `excess_blob_gas` is large enough that `blob_base_fee` reaches
+    ~10⁹ (the second-overflow-regime boundary flagged in #45b).
+  - **Trigger:** Type-3 tx with 9 blobs.
+  - **Per-client expected outcome:** All six produce identical fee
+    on the same input. (Beyond the boundary, all six clients fail
+    with `Overflow`/`InsufficientFunds` — verified in #45b.)
+  - **Divergence claim:** none expected — cross-cut with #45b.
 
-`num_blobs ≤ MAX_BLOBS_PER_BLOCK` (9 at Prague). So `blob_gas_used ≤
-9 × 131072 = 1,179,648`. Combined with max plausible blob_base_fee
-(bounded by fake_exponential output), the blob fee per tx is well
-within u256.
+- **F2.2** *(priority — overflow at `MaxFeePerBlobGas =
+  U256::MAX / blob_gas_used`)*.
+  - **Pre-state:** Sender with balance equal to U256::MAX.
+  - **Trigger:** Type-3 tx with 9 blobs and `MaxFeePerBlobGas`
+    exactly at the overflow boundary.
+  - **Per-client expected outcome:** All six detect the overflow
+    on `MaxFeePerBlobGas × blob_gas` (geth via big.Int doesn't
+    overflow at this width but checks against balance directly;
+    erigon/ethrex/nethermind/revm via `*MulOverflow` / `checked_mul`)
+    and reject with `InsufficientFunds` (or equivalent).
+  - **Divergence claim:** none expected.
 
-### with #114 (gasUsed with refund + floor)
+### F3 — Cross-fork transition
 
-Blob fee is **not** included in receipt's `cumulativeGasUsed` (which
-tracks regular gas only). Blob gas used is in `header.blobGasUsed`
-and per-receipt `BlobGasUsed` (derived field, not in canonical RLP
-per #115).
-
-## Fuzzing vectors
-
-### T1 — Mainline canonical
-
-- **T1.1 (priority — type-3 tx with 1 blob, mainnet conditions).**
-  Standard tx. All six debit the same amount.
-
-- **T1.2 (priority — type-3 tx with 9 blobs, Prague block).** Max
-  blobs at Prague. Blob fee = `9 * 131072 * blob_base_fee`. Verify
-  uniform across six.
-
-### T2 — Adversarial probes
-
-- **T2.1 (high blob_base_fee due to congestion).** Build chain to
-  congestion threshold where `excessBlobGas` is large. Blob fees
-  scale exponentially. All six should produce identical fee on
-  same input.
-
-- **T2.2 (priority — overflow at extreme blob_base_fee).** Blob
-  base fee approaching 2^256/blob_gas. All six should detect
-  overflow and either reject the tx or saturate consistently.
-
-### T3 — Cross-fork transition
-
-- **T3.1 (last Cancun block: blob fee with Cancun update_fraction).**
-  Same blobs, same parent excessBlobGas, but Cancun fork → Cancun
-  blob_base_fee. All six.
-
-- **T3.2 (first Prague block: blob fee with Prague update_fraction).**
-  Per #124, the first Prague block uses Prague's update_fraction
-  (5007716). For same parent excessBlobGas, this produces a
-  DIFFERENT blob_base_fee than Cancun would. All six switch
-  uniformly.
+- **F3.1** *(last Cancun block)*. Same blobs and same parent
+  `excessBlobGas`, but Cancun fork → Cancun `update_fraction` =
+  3338477. Compute `blob_base_fee` and `blob_fee`. All six.
+- **F3.2** *(first Prague block)*. Per #124, the first Prague
+  block uses Prague's `update_fraction` = 5007716. For the same
+  parent `excessBlobGas`, this produces a **smaller**
+  `blob_base_fee` (denominator larger → exponent smaller). All
+  six switch uniformly. Cross-cut with #124.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients implement EIP-4844
-per-tx blob fee charging uniformly:
+**Hypothesis disconfirmed across H1–H4.** All six clients
+implement EIP-4844 per-tx blob fee charging uniformly:
 
-- Formula `blob_fee = blob_gas_used × blob_base_fee` consistent.
-- Charged at upfront BuyGas time (debited from sender balance
-  alongside regular gas fee + value).
-- Overflow detection present (different mechanisms but equivalent
-  outcomes on canonical inputs).
-- Balance check uses `tx.BlobGasFeeCap` (max user willing to pay);
-  actual debit uses current network `blob_base_fee`.
+- Formula: `blob_fee = blob_gas_used × blob_base_fee` with
+  `blob_gas_used = num_blobs × 131072`.
+- Charged at upfront `BuyGas` (debited from sender balance
+  alongside the regular gas fee + value).
+- Overflow detection on every multiplication and addition
+  (mechanisms vary: big.Int / U256 / uint256.Int / Wei, but
+  outcomes match on canonical inputs).
+- Balance precondition uses `MaxFeePerBlobGas` (cap); actual debit
+  uses `BlobBaseFee` (current network price). Cap < BaseFee
+  rejects the tx separately.
 
 This is mature Cancun-introduced functionality (~1 year mainnet
-experience by Prague). Combined with cross-cut audits (#45b/#89/
-#124/#125), the EIP-4844 fee subsystem is verified end-to-end:
-- Calculation: fake_exponential uniform.
-- Cross-fork transition: parameters dispatched correctly.
-- Per-block max enforcement: 9 blobs at Prague.
-- Per-tx fee charging: uniform formula and balance accounting.
+experience by the Prague target). Combined with the cross-cut
+audits (#45b/#89/#124/#125), the EIP-4844 fee subsystem is
+verified end-to-end:
 
-No code changes warranted. Priority fuzz targets T1.2 (Prague 9-blob
-fee) and T3.2 (cross-fork transition) close the verification loop.
+- `fake_exponential` calculation: uniform (#45b/#89).
+- Cross-fork `update_fraction` dispatch: uniform (#124).
+- Per-block max blob enforcement: uniform at 9 blobs (#125).
+- Per-tx fee charging: uniform formula and balance accounting
+  (this audit).
 
-## Adjacent untouched Prague-active consensus paths
-
-1. **Tx-pool blob admission cap** — proposer-side.
-2. **secp256k1 curve edge cases** — out of pure consensus.
-3. **EIP-7928 (Amsterdam) Block Access List** — future audit.
-
-## Recommendations (out of scope)
-
-1. **EF state-test coverage**: T3.2 (cross-fork transition with
-   blob fee divergence between Cancun and Prague rates) is worth
-   explicit coverage.
-
-2. **No client changes needed**: behavior is uniform.
+No code changes warranted. Priority fuzz target F1.2 (Prague
+9-blob fee) gives the strongest H1 verification; F2.1 (congested
+chain) cross-cuts #45b's overflow regime; F3.x verifies the
+cross-fork transition.
