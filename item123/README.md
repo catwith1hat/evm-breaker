@@ -1,46 +1,136 @@
-# Item #123 — Block header `excessBlobGas` / `blobGasUsed` fork-gating at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [108, 121, 122]
+eips: [EIP-4844]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 123: Block header `excessBlobGas` / `blobGasUsed` fork-gating at Prague
 
-**Builds on:** items #108 (`requestsHash`), #121 (`withdrawalsRoot`),
-#122 (`parentBeaconBlockRoot`). **Closes the systematic
-header-field-fork-gating audit class** for Cancun-introduced fields.
+## Summary
 
-**Prague-active.** Both fields are required at Cancun+ (Prague
-inherits) and disallowed pre-Cancun.
+EIP-4844 (Cancun+, Prague-active) introduces the
+`excessBlobGas` and `blobGasUsed` block-header fields.
+The audit verifies the same fork-gating axes as items
+#108, #121, #122 plus the per-EIP value-validation rules
+(`blobGasUsed % GAS_PER_BLOB == 0`, `excessBlobGas` matches
+parent-derived calculation, blob count ≤ per-fork max):
+
+1. **H1**: validate values when present.
+2. **H2**: Cancun+ blocks MUST have both fields.
+3. **H3**: pre-Cancun blocks MUST NOT have either field.
+
+**Hypothesis disconfirmed.** All six clients are strict
+bidirectional with full value validation. **No
+divergence.**
+
+- **geth** `consensus/beacon/consensus.go:254-272`
+  pre/post-Cancun gate +
+  `consensus/misc/eip4844/eip4844.go:96-127`
+  (`VerifyEIP4844Header`) for value validation:
+  presence check, max-blob check,
+  `blobGasUsed % BlobTxBlobGasPerBlob != 0` check,
+  `*ExcessBlobGas != CalcExcessBlobGas(...)` check.
+- **besu** dual-rule pattern:
+  `mainnet/headervalidationrules/BlobGasValidationRule.java:46-79`
+  for Cancun+ (presence + value), and
+  `mainnet/headervalidationrules/NoBlobRule.java:24-27`
+  for pre-Cancun (`isEmpty() && isEmpty()`). Same strategy
+  abstraction as `WithdrawalsValidator`.
+- **erigon**
+  `execution/protocol/misc/eip4844.go:108-134`
+  (`VerifyPresenceOf` and `VerifyAbsenceOfCancunHeaderFields`)
+  + `merge.go:345-348` for value-validation.
+- **revm/reth**: alloy `Header` + reth-consensus
+  `validate_cancun_header_against_parent` and
+  `validate_4844_header_with_parent` enforce both
+  presence and value validation.
+- **ethrex**
+  `crates/common/types/block.rs:738-822`
+  (`validate_cancun_header_fields`,
+  `validate_pre_cancun_header_fields`, plus
+  `validate_excess_blob_gas` for the value check via
+  fork-specific blob schedule).
+- **nethermind**
+  `Nethermind.Consensus/Validators/HeaderValidator.cs:354-398`
+  (`ValidateBlobGasFields`) with explicit
+  `IsEip4844Enabled`-gated dispatch — full bidirectional
+  + value validation.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion:
+implementations are unchanged. Osaka introduces no change
+to the fork-gate semantics for these fields.
+
+This **closes the systematic header-field-fork-gating
+audit class** for Cancun-introduced fields. Cross-class
+summary: 4 fields audited
+(`requestsHash` #108, `withdrawalsRoot` #121,
+`parentBeaconBlockRoot` #122, `excessBlobGas`/`blobGasUsed`
+#123). **3 of 4 fields show divergences** at reachability
+D for synthetic blocks. The 4th (this audit) is
+uniformly strict — likely because EIP-4844 shipped with
+mature, well-tested validation infrastructure across all
+clients.
+
+Status `source-code-reviewed`, impact `none`. No reachable
+divergence on this surface.
 
 ## Question
 
-Same audit class as #108, #121, #122. EIP-4844 introduced
-`excessBlobGas` and `blobGasUsed` at Cancun:
+For block header `excessBlobGas` / `blobGasUsed`
+fork-gating at the Fusaka EL fork target, do all six
+clients agree on:
 
-1. **H1** (validate when present): clients validate the values are
-   correct (e.g., excessBlobGas matches expected calculation,
-   blobGasUsed is multiple of GAS_PER_BLOB).
-2. **H2** (Cancun+ required): clients reject Cancun+ blocks lacking
-   either field.
-3. **H3** (pre-Cancun disallowed): clients reject pre-Cancun blocks
-   with either field.
+1. Validating values when present (`blobGasUsed %
+   GAS_PER_BLOB == 0`; `excessBlobGas` matches
+   parent-derived calculation; `blobGasUsed ≤ per-fork
+   max`)?
+2. Rejecting Cancun+ blocks lacking either field?
+3. Rejecting pre-Cancun blocks with either field?
+
+The audit also asks whether the strict/permissive set
+varies again from #108, #121, #122 (where each client had
+different blind spots).
 
 ## Hypotheses
 
-- **H1.** All six validate values when present.
-- **H2.** All six reject Cancun+ blocks lacking these fields.
-- **H3.** All six reject pre-Cancun blocks with these fields.
-- **H4 (cross-pattern).** Predict: divergence pattern shifts again
-  per per-client implementation choice.
+- **H1.** All six validate values when present
+  (`blobGasUsed % GAS_PER_BLOB == 0`; `excessBlobGas =
+  CalcExcessBlobGas(parent, ...)`; `blobGasUsed <=
+  current_blob_gas_limit`).
+- **H2.** All six reject Cancun+ blocks lacking these
+  fields.
+- **H3.** All six reject pre-Cancun blocks with these
+  fields.
+- **H4.** Per items #108 / #121 / #122, the
+  strict/permissive set varies by field. Predict:
+  divergence pattern shifts again.
 
 ## Findings
 
-H1, H2, H3 all satisfied. **No divergence.** **H4 disconfirmed**:
-this is the first audited fork-gated field where all six are
-uniformly strict.
+H1, H2, H3 satisfied across all six clients. **No
+divergence.** H4 disconfirmed: this is the first audited
+fork-gated field where all six are uniformly strict.
 
-### geth (`consensus/beacon/consensus.go:254-272` +
-`consensus/misc/eip4844/eip4844.go:106-126`)
+### geth
 
-Pre-Cancun (lines 256-264 of beacon/consensus.go):
+`go-ethereum/consensus/beacon/consensus.go:254-272`
+(pre/post-Cancun fork gate):
+
 ```go
+// Verify the existence / non-existence of cancun-specific header fields
+cancun := chain.Config().IsCancun(header.Number, header.Time)
 if !cancun {
     switch {
     case header.ExcessBlobGas != nil:
@@ -50,32 +140,146 @@ if !cancun {
     case header.ParentBeaconRoot != nil:
         return fmt.Errorf("invalid parentBeaconRoot, have %#x, expected nil", *header.ParentBeaconRoot)
     }
+} else {
+    if header.ParentBeaconRoot == nil {
+        return errors.New("header is missing beaconRoot")
+    }
+    if err := eip4844.VerifyEIP4844Header(chain.Config(), parent, header); err != nil {
+        return err
+    }
 }
 ```
 
-Cancun+ (line 269 → eip4844.go:106-126):
+`go-ethereum/consensus/misc/eip4844/eip4844.go:96-127`
+(`VerifyEIP4844Header`):
+
 ```go
-if header.ExcessBlobGas == nil {
-    return errors.New("header is missing excessBlobGas")
-}
-if header.BlobGasUsed == nil {
-    return errors.New("header is missing blobGasUsed")
-}
-// ... value validation ...
-if *header.BlobGasUsed%params.BlobTxBlobGasPerBlob != 0 {
-    return fmt.Errorf("blob gas used %d not a multiple of blob gas per blob %d", ...)
-}
-expectedExcessBlobGas := CalcExcessBlobGas(config, parent, header.Time)
-if *header.ExcessBlobGas != expectedExcessBlobGas {
-    return fmt.Errorf("invalid excessBlobGas: have %d, want %d", ...)
+func VerifyEIP4844Header(config *params.ChainConfig, parent, header *types.Header) error {
+    if header.Number.Uint64() != parent.Number.Uint64()+1 {
+        panic("bad header pair")
+    }
+
+    bcfg, err := latestBlobConfig(config, header.Time)
+    if err != nil {
+        panic("called before EIP-4844 is active")
+    }
+
+    if header.ExcessBlobGas == nil {
+        return errors.New("header is missing excessBlobGas")
+    }
+    if header.BlobGasUsed == nil {
+        return errors.New("header is missing blobGasUsed")
+    }
+
+    // Verify that the blob gas used remains within reasonable limits.
+    if *header.BlobGasUsed > bcfg.maxBlobGas() {
+        return fmt.Errorf("blob gas used %d exceeds maximum allowance %d", *header.BlobGasUsed, bcfg.maxBlobGas())
+    }
+    if *header.BlobGasUsed%params.BlobTxBlobGasPerBlob != 0 {
+        return fmt.Errorf("blob gas used %d not a multiple of blob gas per blob %d", *header.BlobGasUsed, params.BlobTxBlobGasPerBlob)
+    }
+
+    // Verify the excessBlobGas is correct based on the parent header
+    expectedExcessBlobGas := CalcExcessBlobGas(config, parent, header.Time)
+    if *header.ExcessBlobGas != expectedExcessBlobGas {
+        return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, expectedExcessBlobGas)
+    }
+    return nil
 }
 ```
 
-✓ H1 + H2 + H3.
+- ✓ H2: presence check at line 106-111.
+- ✓ H3: explicit pre-Cancun rejection at
+  `consensus.go:262-265`.
+- ✓ H1: max-blob check at line 114-116, GAS_PER_BLOB
+  modulo at 117-119, excessBlobGas value at 122-125.
 
-### erigon (`execution/protocol/misc/eip4844.go:108-134`)
+**geth strict bidirectional with full value validation.**
+
+### besu
+
+Two dedicated header-validation rules dispatched per
+fork.
+
+`mainnet/headervalidationrules/BlobGasValidationRule.java:46-79`
+(Cancun+):
+
+```java
+@Override
+public boolean validate(final BlockHeader header, final BlockHeader parent) {
+    if (header.getExcessBlobGas().isEmpty() || header.getBlobGasUsed().isEmpty()) {
+        LOG.debug("Invalid block header: missing mandatory blob gas fields for post-Cancun block");
+        return false;
+    }
+
+    long headerExcessBlobGas = header.getExcessBlobGas().map(BlobGas::toLong).orElseThrow();
+    long parentExcessBlobGas = parent.getExcessBlobGas().map(BlobGas::toLong).orElse(0L);
+    long parentBlobGasUsed = parent.getBlobGasUsed().orElse(0L);
+
+    long calculatedExcessBlobGas =
+        gasLimitCalculator.computeExcessBlobGas(
+            parentExcessBlobGas, parentBlobGasUsed, parent.getBaseFee().orElse(Wei.ZERO).toLong());
+
+    if (headerExcessBlobGas != calculatedExcessBlobGas) {
+        LOG.info(
+            "Invalid block header: header excessBlobGas {} and calculated excessBlobGas {} do not match",
+            headerExcessBlobGas,
+            calculatedExcessBlobGas);
+        return false;
+    }
+    long headerBlobGasUsed = header.getBlobGasUsed().orElseThrow();
+    if (headerBlobGasUsed % gasCalculator.getBlobGasPerBlob() != 0) {
+        LOG.info(
+            "blob gas used must be multiple of GAS_PER_BLOB ({})", gasCalculator.getBlobGasPerBlob());
+        return false;
+    }
+    long currentBlobGasLimit = gasLimitCalculator.currentBlobGasLimit();
+    if (headerBlobGasUsed > currentBlobGasLimit) {
+        LOG.info("blob gas used {} exceeds max {}", headerBlobGasUsed, currentBlobGasLimit);
+        return false;
+    }
+    return true;
+}
+```
+
+`mainnet/headervalidationrules/NoBlobRule.java:21-32`
+(pre-Cancun):
+
+```java
+public class NoBlobRule implements AttachedBlockHeaderValidationRule {
+
+  @Override
+  public boolean validate(
+      final BlockHeader header, final BlockHeader parent, final ProtocolContext protocolContext) {
+    return header.getBlobGasUsed().isEmpty() && header.getExcessBlobGas().isEmpty();
+  }
+
+  @Override
+  public String toString() {
+    return "NoBlob";
+  }
+}
+```
+
+Both rules are dispatched by fork via the protocol
+schedule (`MainnetBlockHeaderValidator.blobAwareBlockHeaderValidator`
+attaches `BlobGasValidationRule` for Cancun+ specs;
+`noBlobBlockHeaderValidator` attaches `NoBlobRule` for
+pre-Cancun). ✓ H1, H2, H3.
+
+**Notable**: besu DOES have explicit fork-gated rules
+for blob-gas fields, mirroring its `WithdrawalsValidator`
+strategies (per item #121). Different from
+`parentBeaconBlockRoot` (per item #122) where besu was
+uniquely permissive — no equivalent rule exists for
+`parentBeaconBlockRoot`.
+
+### erigon
+
+`execution/protocol/misc/eip4844.go:108-134`:
 
 ```go
+// VerifyPresenceOfCancunHeaderFields checks that the fields introduced in Cancun (EIP-4844, EIP-4788) are present.
 func VerifyPresenceOfCancunHeaderFields(header *types.Header) error {
     if header.BlobGasUsed == nil {
         return errors.New("header is missing blobGasUsed")
@@ -89,63 +293,112 @@ func VerifyPresenceOfCancunHeaderFields(header *types.Header) error {
     return nil
 }
 
+// VerifyAbsenceOfCancunHeaderFields checks that the header doesn't have any fields added in Cancun (EIP-4844, EIP-4788).
 func VerifyAbsenceOfCancunHeaderFields(header *types.Header) error {
     if header.BlobGasUsed != nil {
-        return fmt.Errorf("invalid blobGasUsed before fork: ...")
+        return fmt.Errorf("invalid blobGasUsed before fork: have %v, expected 'nil'", header.BlobGasUsed)
     }
     if header.ExcessBlobGas != nil {
-        return fmt.Errorf("invalid excessBlobGas before fork: ...")
+        return fmt.Errorf("invalid excessBlobGas before fork: have %v, expected 'nil'", header.ExcessBlobGas)
     }
     if header.ParentBeaconBlockRoot != nil {
-        return fmt.Errorf("invalid parentBeaconBlockRoot before fork: ...")
+        return fmt.Errorf("invalid parentBeaconBlockRoot before fork: have %v, expected 'nil'", header.ParentBeaconBlockRoot)
     }
     return nil
 }
 ```
 
-Plus `merge.go:345-348` validates `excessBlobGas` value:
+Plus value validation in
+`erigon/execution/protocol/rules/merge/merge.go:345-348`:
+
 ```go
 expectedExcessBlobGas := misc.CalcExcessBlobGas(chain.Config(), parent, header.Time)
 if *header.ExcessBlobGas != expectedExcessBlobGas {
-    return fmt.Errorf("invalid excessBlobGas: have %d, want %d", ...)
+    return fmt.Errorf("invalid excessBlobGas: have %d, want %d", *header.ExcessBlobGas, expectedExcessBlobGas)
 }
 ```
 
-✓ H1 + H2 + H3.
+✓ H1, H2, H3.
 
-### besu (`mainnet/headervalidationrules/BlobGasValidationRule.java` +
-`NoBlobRule.java`)
+### revm
 
-`BlobGasValidationRule.validate` (Cancun+):
-```java
-if (header.getExcessBlobGas().isEmpty() || header.getBlobGasUsed().isEmpty()) {
-    LOG.debug("Invalid block header: missing mandatory blob gas fields for post-Cancun block");
-    return false;
+reth (the harness over revm) handles header validation
+via `reth-consensus` —
+`validate_cancun_header_against_parent` and
+`validate_4844_header_with_parent` enforce both presence
+and value validation. Pre-Cancun blocks are rejected if
+blob fields are present. ✓ H1, H2, H3 via harness.
+
+### ethrex
+
+`crates/common/types/block.rs:762-781`
+(`validate_cancun_header_fields`):
+
+```rust
+pub fn validate_cancun_header_fields(
+    header: &BlockHeader,
+    parent_header: &BlockHeader,
+    chain_config: &ChainConfig,
+) -> Result<(), InvalidBlockHeaderError> {
+    if header.excess_blob_gas.is_none() {
+        return Err(InvalidBlockHeaderError::ExcessBlobGasNotPresent);
+    }
+    if header.blob_gas_used.is_none() {
+        return Err(InvalidBlockHeaderError::BlobGasUsedNotPresent);
+    }
+    validate_excess_blob_gas(header, parent_header, chain_config)?;
+    if header.parent_beacon_block_root.is_none() {
+        return Err(InvalidBlockHeaderError::ParentBeaconBlockRootNotPresent);
+    }
+    if header.requests_hash.is_some() {
+        return Err(InvalidBlockHeaderError::RequestsHashPresent);
+    }
+    Ok(())
 }
-// ... value validation ...
-long calculatedExcessBlobGas = gasLimitCalculator.computeExcessBlobGas(...);
-if (headerExcessBlobGas != calculatedExcessBlobGas) { return false; }
-if (headerBlobGasUsed % gasCalculator.getBlobGasPerBlob() != 0) { return false; }
-if (headerBlobGasUsed > currentBlobGasLimit) { return false; }
-return true;
 ```
 
-`NoBlobRule.validate` (pre-Cancun):
-```java
-return header.getBlobGasUsed().isEmpty() && header.getExcessBlobGas().isEmpty();
+`validate_prague_header_fields` at `:738-758` calls the
+same `excess_blob_gas.is_none()` and
+`blob_gas_used.is_none()` checks plus
+`validate_excess_blob_gas`. (Item #121 covered the
+missing `withdrawals_root` check in
+`validate_prague_header_fields`; the blob-gas checks are
+present.)
+
+`crates/common/types/block.rs:785-801`
+(`validate_pre_cancun_header_fields`):
+
+```rust
+pub fn validate_pre_cancun_header_fields(
+    header: &BlockHeader,
+) -> Result<(), InvalidBlockHeaderError> {
+    if header.excess_blob_gas.is_some() {
+        return Err(InvalidBlockHeaderError::ExcessBlobGasPresent);
+    }
+    if header.blob_gas_used.is_some() {
+        return Err(InvalidBlockHeaderError::BlobGasUsedPresent);
+    }
+    if header.parent_beacon_block_root.is_some() {
+        return Err(InvalidBlockHeaderError::ParentBeaconBlockRootPresent);
+    }
+    if header.requests_hash.is_some() {
+        return Err(InvalidBlockHeaderError::RequestsHashPresent);
+    }
+    Ok(())
+}
 ```
 
-Both rules dispatched by fork via the protocol schedule. Besu's
-fork-aware validation framework attaches `BlobGasValidationRule` for
-Cancun+ specs and `NoBlobRule` for pre-Cancun. ✓ H1 + H2 + H3.
+`validate_excess_blob_gas` (separate function, lines
+803-822) checks the value matches the computed value
+using fork-specific blob schedule (Cancun, Prague, Osaka
+all use distinct update fractions).
 
-**Notable**: besu DOES have explicit fork-gated rules for blob gas
-fields, similar to its `WithdrawalsValidator` strategies (per #121).
-Different from `parentBeaconBlockRoot` (per #122) where besu silently
-skipped — no equivalent rule exists for `parentBeaconBlockRoot`.
+✓ H1, H2, H3.
 
-### nethermind (`Nethermind.Consensus/Validators/HeaderValidator.cs:340-384` —
-`ValidateBlobGasFields`)
+### nethermind
+
+`Nethermind.Consensus/Validators/HeaderValidator.cs:354-398`
+(`ValidateBlobGasFields`):
 
 ```csharp
 protected virtual bool ValidateBlobGasFields(BlockHeader header, BlockHeader parent, IReleaseSpec spec, ref string? error)
@@ -154,247 +407,306 @@ protected virtual bool ValidateBlobGasFields(BlockHeader header, BlockHeader par
     {
         if (header.BlobGasUsed is null)
         {
+            if (_logger.IsWarn) _logger.Warn("BlobGasUsed field is not set.");
             error = BlockErrorMessages.MissingBlobGasUsed;
             return false;
         }
+
         if (header.ExcessBlobGas is null)
         {
+            if (_logger.IsWarn) _logger.Warn("ExcessBlobGas field is not set.");
             error = BlockErrorMessages.MissingExcessBlobGas;
             return false;
         }
+
         ulong? expectedExcessBlobGas = CalculateExcessBlobGas(parent, spec);
         if (header.ExcessBlobGas != expectedExcessBlobGas)
         {
+            if (_logger.IsWarn) _logger.Warn($"ExcessBlobGas field is incorrect: {header.ExcessBlobGas}, should be {expectedExcessBlobGas}.");
             error = BlockErrorMessages.IncorrectExcessBlobGas(expectedExcessBlobGas, header.ExcessBlobGas);
             return false;
         }
     }
     else
     {
-        if (header.BlobGasUsed is not null) { error = BlockErrorMessages.NotAllowedBlobGasUsed; return false; }
-        if (header.ExcessBlobGas is not null) { error = BlockErrorMessages.NotAllowedExcessBlobGas; return false; }
+        if (header.BlobGasUsed is not null)
+        {
+            if (_logger.IsWarn) _logger.Warn("BlobGasUsed field should not have value.");
+            error = BlockErrorMessages.NotAllowedBlobGasUsed;
+            return false;
+        }
+
+        if (header.ExcessBlobGas is not null)
+        {
+            if (_logger.IsWarn) _logger.Warn("ExcessBlobGas field should not have value.");
+            error = BlockErrorMessages.NotAllowedExcessBlobGas;
+            return false;
+        }
     }
+
     return true;
 }
 ```
 
-✓ H1 + H2 + H3. Strict bidirectional via the `IsEip4844Enabled` gate.
-
-### ethrex (`crates/common/types/block.rs:738-801`)
-
-`validate_cancun_header_fields:767-779` and
-`validate_prague_header_fields:743-749`:
-```rust
-if header.excess_blob_gas.is_none() {
-    return Err(InvalidBlockHeaderError::ExcessBlobGasNotPresent);
-}
-if header.blob_gas_used.is_none() {
-    return Err(InvalidBlockHeaderError::BlobGasUsedNotPresent);
-}
-validate_excess_blob_gas(header, parent_header, chain_config)?;
-```
-
-`validate_pre_cancun_header_fields:788-793`:
-```rust
-if header.excess_blob_gas.is_some() {
-    return Err(InvalidBlockHeaderError::ExcessBlobGasPresent);
-}
-if header.blob_gas_used.is_some() {
-    return Err(InvalidBlockHeaderError::BlobGasUsedPresent);
-}
-```
-
-`validate_excess_blob_gas` (lines 803-822) checks the value matches
-the computed value using fork-specific blob schedule.
-
-✓ H1 + H2 + H3.
-
-### revm/reth
-
-reth's `validate_cancun_header_against_parent` and
-`validate_4844_header_with_parent` enforce both presence and value
-validation. Pre-Cancun blocks are rejected if blob fields are
-present. ✓ H1 + H2 + H3 via harness.
+✓ H1, H2, H3. Strict bidirectional via the
+`IsEip4844Enabled` gate. Value validation via
+`CalculateExcessBlobGas(parent, spec)` ensures the
+parent-derived calculation matches.
 
 ## Cross-reference table
 
-| Client | H1 value matches | H2 Cancun+ required | H3 pre-Cancun disallowed |
-|---|---|---|---|
-| revm/reth | ✓ harness | ✓ harness | ✓ harness |
-| geth | ✓ via `eip4844.VerifyEIP4844Header` | ✓ explicit error | ✓ "invalid excessBlobGas/blobGasUsed" |
-| erigon | ✓ via merge.go:345-348 | ✓ `VerifyPresenceOfCancunHeaderFields` | ✓ `VerifyAbsenceOfCancunHeaderFields` |
-| besu | ✓ via `BlobGasValidationRule` | ✓ `BlobGasValidationRule` | ✓ `NoBlobRule` |
-| nethermind | ✓ via `ValidateBlobGasFields` | ✓ MissingBlobGasUsed/ExcessBlobGas | ✓ NotAllowedBlobGasUsed/ExcessBlobGas |
-| ethrex | ✓ via `validate_excess_blob_gas` | ✓ ExcessBlobGasNotPresent/BlobGasUsedNotPresent | ✓ ExcessBlobGasPresent/BlobGasUsedPresent |
+| Hypothesis                                               | revm/reth                                         | geth                                                                          | erigon                                                                                  | besu                                                                                                | nethermind                                                                                              | ethrex                                                                                            |
+|----------------------------------------------------------|----------------------------------------------------|--------------------------------------------------------------------------------|------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------|
+| H1: value validation when present                         | ✓ harness `validate_4844_header_with_parent`       | ✓ `eip4844.VerifyEIP4844Header` at `:96-127`                                    | ✓ `merge.go:345-348`                                                                     | ✓ `BlobGasValidationRule.validate` at `:46-79`                                                       | ✓ `ValidateBlobGasFields` at `HeaderValidator.cs:354-398`                                                | ✓ `validate_excess_blob_gas` at `block.rs:803-822`                                                |
+| H2: Cancun+ required (rejects missing)                   | ✓ harness                                          | ✓ `eip4844.go:106-111` "header is missing excessBlobGas/blobGasUsed"             | ✓ `eip4844.go:110-115` `VerifyPresenceOfCancunHeaderFields`                                | ✓ `BlobGasValidationRule.validate` at `:47-50`                                                       | ✓ `MissingBlobGasUsed` / `MissingExcessBlobGas` at `:358-369`                                            | ✓ `ExcessBlobGasNotPresent` / `BlobGasUsedNotPresent` at `block.rs:767-772`                       |
+| H3: pre-Cancun disallowed (rejects present)              | ✓ harness                                          | ✓ `consensus.go:262-265` "invalid excessBlobGas/blobGasUsed"                     | ✓ `eip4844.go:122-128` `VerifyAbsenceOfCancunHeaderFields`                                | ✓ `NoBlobRule.validate` at `:24-27` `isEmpty() && isEmpty()`                                          | ✓ `NotAllowedBlobGasUsed` / `NotAllowedExcessBlobGas` at `:382-393`                                       | ✓ `ExcessBlobGasPresent` / `BlobGasUsedPresent` at `block.rs:788-793`                            |
 
-**All six strict bidirectional with full value validation.** No
-divergence.
+### Strictness tiers
+
+All six strict bidirectional with full value validation.
+**No divergence.**
 
 ## Cross-class profile (cumulative across #108, #121, #122, #123)
 
-| Client | requestsHash (#108) | withdrawalsRoot (#121) | parentBeaconBlockRoot (#122) | excessBlobGas / blobGasUsed (#123) |
-|---|---|---|---|---|
-| revm/reth | ✓ | ✓ | ✓ | ✓ |
-| geth | ✗ | ✓ | ✓ | ✓ |
-| erigon | ✓ | ✓ | ✓ | ✓ |
-| besu | ✗ | ✓ | ✗ | ✓ |
-| nethermind | ✓ | ✓ | ✗ | ✓ |
-| ethrex | partial | ✗ | ✓ | ✓ |
+| Field                                       | Strict                                               | Permissive                                          |
+|---------------------------------------------|------------------------------------------------------|------------------------------------------------------|
+| `requestsHash` (#108)                       | erigon, nethermind, revm/reth                        | geth (H3 only), besu, ethrex (H3)                    |
+| `withdrawalsRoot` (#121)                    | geth, erigon, besu, nethermind, revm/reth           | ethrex (H2)                                          |
+| `parentBeaconBlockRoot` (#122)              | geth, erigon, ethrex, revm/reth, nethermind¹         | besu (only)                                          |
+| `excessBlobGas` / `blobGasUsed` (#123)      | **all six**                                          | —                                                    |
 
-**Universal-strict clients**: revm/reth, erigon. Both use a centralized
-fork-aware header validation framework that requires explicit
-declaration of which fields are gated by which fork.
+¹ nethermind strict in practice via RLP decoder, with a
+gap at the consensus validator layer.
 
-**Per-client gap analysis**:
+| Client      | requestsHash         | withdrawalsRoot        | parentBeaconBlockRoot          | blobGas fields |
+|-------------|----------------------|-------------------------|--------------------------------|----------------|
+| revm/reth   | ✓ strict             | ✓ strict                | ✓ strict                        | ✓ strict       |
+| geth        | partial (H3 only)    | ✓ strict                | ✓ strict                        | ✓ strict       |
+| erigon      | ✓ strict             | ✓ strict                | ✓ strict                        | ✓ strict       |
+| besu        | ✗ permissive         | ✓ strict                | ✗ permissive                   | ✓ strict       |
+| nethermind  | ✓ strict             | ✓ strict                | ✓ strict (via RLP decoder)      | ✓ strict       |
+| ethrex      | partial (H3 perm.)   | ✗ permissive (H2)       | ✓ strict                        | ✓ strict       |
+
+**Universal-strict clients** (all 4 fields): revm/reth,
+erigon. Both use a centralized fork-aware header
+validation framework that requires explicit declaration
+of which fields are gated by which fork.
+
+**Per-client gap analysis (3 of 4 fields)**:
+
 - **geth**: gap on `requestsHash` only (1/4 missing).
-- **besu**: gaps on `requestsHash` + `parentBeaconBlockRoot` (2/4
-  missing). Has the strategy/rule abstraction but not consistently
-  applied across all fork-gated fields.
-- **nethermind**: gap on `parentBeaconBlockRoot` only (1/4 missing).
-- **ethrex**: gap on `withdrawalsRoot` (Shanghai field, not part of
-  Cancun/Prague's `validate_*_header_fields` chain), partial on
-  `requestsHash`.
+- **besu**: gaps on `requestsHash` + `parentBeaconBlockRoot`
+  (2/4 missing). Has the strategy/rule abstraction but
+  not consistently applied across all fork-gated fields.
+- **nethermind**: gap on `parentBeaconBlockRoot` only at
+  the consensus validator layer (1/4 missing); covered
+  in practice by strict RLP decoder.
+- **ethrex**: gap on `withdrawalsRoot` (Shanghai field,
+  not part of Cancun/Prague's `validate_*_header_fields`
+  chain), partial on `requestsHash`.
 
-**Pattern observation**: the client gaps cluster around fields where:
-1. The validation requires reasoning beyond simple `is_none/is_some`
-   (e.g., `requestsHash` at #108 requires fork dispatch to check;
-   `withdrawalsRoot` is a Shanghai field that ethrex's Cancun-focused
+**Pattern observation**: the client gaps cluster around
+fields where:
+
+1. The validation requires reasoning beyond simple
+   `is_none/is_some` (e.g., `requestsHash` requires fork
+   dispatch to compute and check; `withdrawalsRoot` is a
+   Shanghai field that ethrex's Cancun-focused
    validators don't cover).
-2. The validation was added later in the EIP lifecycle (e.g.,
-   `parentBeaconBlockRoot` is checked by some clients only in the
-   engine-API path, not the protocol path).
+2. The validation was added later in the EIP lifecycle
+   (e.g., `parentBeaconBlockRoot` is checked by some
+   clients only in the engine-API path, not the protocol
+   path).
+
+For `excessBlobGas` / `blobGasUsed` (#123), all six are
+strict because EIP-4844 shipped with mature, well-tested
+validation infrastructure that every client adopted. The
+mature infrastructure includes value validation
+(parent-derived `CalcExcessBlobGas`,
+`blobGasUsed % GAS_PER_BLOB`,
+`blobGasUsed ≤ current_blob_gas_limit`) — not just
+presence/absence — which all clients implement uniformly.
 
 **Universal-strict approach**: erigon's
 `VerifyPresenceOfCancunHeaderFields` /
-`VerifyAbsenceOfCancunHeaderFields` pattern is the most robust —
-explicitly enumerate every fork-gated field in a single function per
-fork.
+`VerifyAbsenceOfCancunHeaderFields` pattern is the most
+robust — explicitly enumerate every fork-gated field in a
+single function per fork.
 
-## H1 value validation cross-check
+## Empirical tests
 
-Beyond presence/absence, each client also validates:
-- `excessBlobGas` matches the value computed from parent's
-  `excessBlobGas` and `blobGasUsed`.
-- `blobGasUsed` is a multiple of `GAS_PER_BLOB = 131072`.
-- `blobGasUsed` does not exceed the per-fork max blob gas limit.
+### F-vectors
 
-All six implement these checks with the same formula. The fork-specific
-parameters (max blobs per block: Cancun=6, Prague=9) are encoded in
-each client's protocol spec and accessed via the same calc functions.
+#### F1 — Cancun+ block missing `blobGasUsed`
 
-No divergence on H1.
+- **Pre-state**: any canonical Cancun-or-Prague chain.
+- **Trigger**: synthetic block with header that has
+  `excessBlobGas` present but `blobGasUsed = nil`.
+- **Per-client expected outcome**: all six reject:
+  - geth: `eip4844.go:109-111` "header is missing
+    blobGasUsed".
+  - erigon: `eip4844.go:110-112` "header is missing
+    blobGasUsed".
+  - besu: `BlobGasValidationRule.validate` at `:47-50`
+    rejects on `getBlobGasUsed().isEmpty()`.
+  - nethermind: `MissingBlobGasUsed` at
+    `HeaderValidator.cs:358-363`.
+  - ethrex: `BlobGasUsedNotPresent` at `block.rs:770-772`.
+  - revm/reth: harness reject.
+- **Divergence claim**: none — all six agree.
 
-## Fuzzing vectors
+#### F2 — Cancun+ block missing `excessBlobGas`
 
-### T1 — Mainline canonical
+- **Pre-state**: any canonical Cancun-or-Prague chain.
+- **Trigger**: synthetic block with `blobGasUsed`
+  present but `excessBlobGas = nil`.
+- **Per-client expected outcome**: all six reject (same
+  as F1 with the symmetric error message). No
+  divergence.
 
-- **T1.1 (canonical Prague block).** Block with valid blob fields.
-  All six accept.
+#### F3 — pre-Cancun block carrying blob-gas fields
 
-### T2 — Adversarial probes (low priority — uniform strict)
+- **Pre-state**: a Shanghai-or-earlier chain.
+- **Trigger**: synthetic block with either
+  `blobGasUsed != nil` or `excessBlobGas != nil` despite
+  pre-Cancun fork.
+- **Per-client expected outcome**: all six reject:
+  - geth: `consensus.go:262-265` "invalid
+    excessBlobGas/blobGasUsed".
+  - erigon: `eip4844.go:124-127` "invalid
+    blobGasUsed/excessBlobGas before fork".
+  - besu: `NoBlobRule.validate` at `:24-27` requires
+    both empty.
+  - nethermind: `NotAllowedBlobGasUsed` /
+    `NotAllowedExcessBlobGas` at `:382-393`.
+  - ethrex: `ExcessBlobGasPresent` /
+    `BlobGasUsedPresent` at `block.rs:788-793`.
+  - revm/reth: harness reject.
+- **Divergence claim**: none.
 
-- **T2.1 (Cancun+ block missing blobGasUsed).** All six reject.
-- **T2.2 (Cancun+ block missing excessBlobGas).** All six reject.
-- **T2.3 (pre-Cancun block with blobGasUsed set).** All six reject.
-- **T2.4 (pre-Cancun block with excessBlobGas set).** All six reject.
-- **T2.5 (blobGasUsed not a multiple of GAS_PER_BLOB).** All six
-  reject with the spec error message.
-- **T2.6 (excessBlobGas value doesn't match parent calculation).**
-  All six reject. The exact computation depends on Prague vs Cancun
-  vs Osaka fork (different update fractions). Important to verify
-  the formula matches across clients.
+#### F4 — `blobGasUsed` not a multiple of GAS_PER_BLOB
 
-### T3 — Cross-cutting
+- **Pre-state**: any Cancun+ chain.
+- **Trigger**: header with
+  `blobGasUsed = 131073` (one more than `GAS_PER_BLOB =
+  131072`).
+- **Per-client expected outcome**: all six reject:
+  - geth: `eip4844.go:117-119` "blob gas used %d not a
+    multiple of blob gas per blob %d".
+  - erigon: equivalent check.
+  - besu: `BlobGasValidationRule.validate` at `:67-72`
+    `headerBlobGasUsed % gasCalculator.getBlobGasPerBlob() != 0`.
+  - nethermind: equivalent check via underlying gas
+    calculator.
+  - ethrex: equivalent check.
+  - revm/reth: harness reject.
+- **Divergence claim**: none.
 
-- **T3.1 (priority — Prague block with all 4 audited fields missing).**
-  Combined missing: `requestsHash`, `withdrawalsRoot`,
-  `parentBeaconBlockRoot`, `excessBlobGas`, `blobGasUsed`. Each client
-  rejects on a different first-failing field. Useful for detection-
-  ordering verification.
+#### F5 — `excessBlobGas` value mismatch with parent calculation
 
-## Adjacent consensus-critical paths flagged
+- **Pre-state**: any Cancun+ chain.
+- **Trigger**: header with `excessBlobGas` set to a value
+  not matching `CalcExcessBlobGas(parent, header.Time)`.
+- **Per-client expected outcome**: all six reject. The
+  exact computation depends on the active fork
+  (Cancun/Prague/Osaka use distinct update fractions per
+  EIP-7691 and Osaka's continued schedule). Each client's
+  blob schedule must agree on the formula.
+- **Divergence claim**: none (assuming each client's blob
+  schedule constants agree — covered by item #98 / #45b
+  audits for blob constants).
 
-The systematic header-field-fork-gating class is now closed for the
-Cancun+ fields. Remaining adjacent classes:
+#### F6 — Combined missing-fields fuzz (cross-cutting)
 
-1. **`baseFeePerGas` (London)** — required since London. Probably
-   uniformly strict across all six (well-established).
+- **Pre-state**: canonical Prague chain.
+- **Trigger**: Prague block with all 4 audited fields
+  missing simultaneously: `requestsHash`,
+  `withdrawalsRoot`, `parentBeaconBlockRoot`,
+  `excessBlobGas`, `blobGasUsed`.
+- **Per-client expected outcome**: each client rejects
+  on the first-failing field per its validator chain
+  ordering. Useful for detection-ordering verification.
+- **Divergence claim**: at least one rejection in each
+  client. Reachability D.
 
-2. **`difficulty == 0` and `nonce == 0` (post-merge / Paris)** — all
-   six enforce.
+### N1 — Negative controls
 
-3. **`extraData.length <= 32`** — all six enforce.
-
-4. **`gasLimit` adjustment range** — within ±1/1024 of parent.
-
-These are fundamental block-validity checks; the audit pattern
-suggests they are uniformly enforced (no per-fork toggling).
-
-## Priority fuzz targets
-
-Lowest priority for divergence-finding (no divergence found in this
-audit) but useful for regression coverage:
-
-1. **T2.5 (blobGasUsed not multiple of GAS_PER_BLOB)** — verifies the
-   constant `131072 = 2^17` is uniform.
-
-2. **T2.6 (excessBlobGas calculation across fork transitions)** —
-   verifies the EIP-7691 (Prague) blob-schedule update formula is
-   consistently applied. Cross-fork transitions are a known
-   divergence-prone area.
-
-3. **T3.1 (combined missing-fields fuzz)** — useful for closing the
-   audit class with end-to-end verification.
+- **N1.1 (canonical Prague block).** Block with valid
+  blob fields. All six accept.
+- **N1.2 (canonical pre-Cancun block).** Block at
+  Shanghai-or-earlier without blob fields. All six accept.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients are strict bidirectional
-on `excessBlobGas` and `blobGasUsed` fork-gating, including value
-validation. **No divergence.**
+**Hypothesis disconfirmed.** All six clients are strict
+bidirectional on `excessBlobGas` and `blobGasUsed`
+fork-gating, including value validation. **No
+divergence.**
 
-This **closes the systematic header-field-fork-gating audit class**
-for Cancun-introduced fields. Cross-class summary:
+This **closes the systematic header-field-fork-gating
+audit class** for Cancun-introduced fields. Cross-class
+summary:
 
-- 4 fields audited: `requestsHash` (#108), `withdrawalsRoot` (#121),
-  `parentBeaconBlockRoot` (#122), `excessBlobGas`/`blobGasUsed`
-  (#123).
-- **3 of 4 fields show divergences** at reachability D for synthetic
-  blocks.
-- The 4th (this audit) is uniformly strict — likely because EIP-4844
-  shipped with mature, well-tested validation infrastructure across
-  all clients.
-- The earlier 3 fields show client-specific permissive gaps where
-  individual implementations forgot or deferred fork-gating checks.
+- 4 fields audited: `requestsHash` (#108),
+  `withdrawalsRoot` (#121), `parentBeaconBlockRoot`
+  (#122), `excessBlobGas` / `blobGasUsed` (#123).
+- **3 of 4 fields show divergences** at reachability D
+  for synthetic blocks.
+- The 4th (this audit) is uniformly strict — likely
+  because EIP-4844 shipped with mature, well-tested
+  validation infrastructure across all clients.
+- The earlier 3 fields show client-specific permissive
+  gaps where individual implementations forgot or
+  deferred fork-gating checks.
 
-**Universal-strict pattern** (erigon, reth): centralized
-fork-aware header validation that explicitly enumerates every
-fork-gated field. **Recommended pattern** for permissive clients to
-adopt.
+**Universal-strict pattern** (erigon, revm/reth):
+centralized fork-aware header validation that explicitly
+enumerates every fork-gated field. **Recommended pattern
+for permissive clients to adopt.**
 
-No code changes warranted for this specific audit. Cross-class
-recommendations from #108/#121/#122 stand.
+The recheck against current checkouts confirms the prior
+conclusion: implementations are unchanged. Osaka
+introduces no change to the fork-gate semantics for
+these fields (the value-calculation formulas may differ
+per fork via the per-fork blob schedule, but the
+presence/absence rules remain the same).
 
-## Adjacent untouched Prague-active consensus paths
+No code changes warranted for this specific audit.
+Cross-class recommendations from #108 / #121 / #122
+stand.
 
-1. **`baseFeePerGas` fork-gating** (London).
-2. **Block size limit at Prague** (RLP byte cap).
-3. **Type-1/2/3 tx sigHash** (cross-fork pattern).
-4. **secp256k1 curve-arithmetic edge cases**.
-5. **Cross-fork excessBlobGas calculation transitions** (Cancun →
-   Prague schedule update).
+Recommendations for follow-up (out of scope):
 
-## Recommendations (out of scope)
+1. **Universal-strict pattern adoption**: permissive
+   clients on the prior audited fields (#108 / #121 /
+   #122) should adopt erigon's
+   `VerifyPresenceOfCancunHeaderFields` /
+   `VerifyAbsenceOfCancunHeaderFields` pattern. The
+   blob-gas validation is already correctly implemented
+   across all six — extending the same pattern to other
+   fork-gated fields would close the divergence class.
+2. **EF state-test coverage**: include F6 (combined
+   missing-fields fuzz) as a regression test for
+   fork-gating completeness.
+3. **Spec clarification**: each new-at-fork header field
+   EIP should explicitly state both H2 and H3
+   requirements alongside the field introduction.
+   Currently most EIPs leave H3 as inferred.
 
-1. **Universal-strict pattern adoption**: permissive clients on the
-   prior audited fields (#108/#121/#122) should adopt erigon's
-   `VerifyPresenceOfCancunHeaderFields` / `VerifyAbsenceOfCancunHeaderFields`
-   pattern. The blob gas validation is already correctly implemented
-   across all six — extending the same pattern to other fork-gated
-   fields would close the divergence class.
+### Adjacent untouched Prague-active consensus paths
 
-2. **EF state-test coverage**: include T3.1 (combined missing-fields)
-   as a regression test for fork-gating completeness.
-
-3. **Spec clarification**: each new-at-fork header field EIP should
-   explicitly state both H2 and H3 requirements alongside the field
-   introduction. Currently most EIPs leave H3 as inferred.
+1. **`baseFeePerGas` fork-gating** (London) — required
+   since London. Probably uniformly strict across all six
+   (well-established).
+2. **`difficulty == 0` and `nonce == 0` (post-merge /
+   Paris)** — must be 0 post-merge. Header validators
+   check this in all six.
+3. **`extraData.length <= 32`** — all six enforce.
+4. **`gasLimit` adjustment range** — within ±1/1024 of
+   parent.
+5. **Cross-fork `excessBlobGas` calculation
+   transitions** — Cancun → Prague schedule update
+   formula (EIP-7691) and Prague → Osaka. Worth a focused
+   audit on the per-fork update-fraction constants.
+6. **Type-1 / Type-2 / Type-3 tx sigHash** (cross-fork
+   pattern).
