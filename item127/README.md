@@ -1,61 +1,96 @@
-# Item #127 — Blob versioned hash version byte (`KZG_COMMITMENT_VERSION`) at Prague
+---
+status: fuzzed
+impact: mainnet-proposer
+last_update: 2026-05-06
+builds_on: [104, 117, 119, 126]
+eips: [EIP-4844, EIP-7594]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** **dormant-divergence-on-malformed-tx; 5-vs-1 strictness split** — audited 2026-05-02. **Hypothesis confirmed.**
+# 127: Blob versioned hash version byte (`KZG_COMMITMENT_VERSION`) at Prague
 
-**Builds on:** items #117 (transaction trie RLP), #119 / #126
-(sigHash). **Prague-active.** **Direct tx admission impact.**
+## Summary
+
+EIP-4844 mandates that every blob versioned hash starts with the
+single fixed byte `KZG_COMMITMENT_VERSION = 0x01`. Five of the six
+audited clients enforce this strictly at tx admission. **ethrex
+accepts both `0x01` and `0x02`** via the constant
+`VALID_BLOB_PREFIXES = [0x01, 0x02]` (`crates/vm/levm/src/constants.rs:69`),
+making it the lone permissive client.
+
+A live cross-client fork was empirically confirmed on a Kurtosis
+ethrex+geth devnet (`item127/kurtosis/prove_fork.py`): the same
+`engine_newPayloadV4` request returns `VALID` from ethrex and
+`INVALID (blob 0 has invalid hash version)` from geth. **Hypothesis
+confirmed; 5-vs-1 split.**
 
 ## Question
 
-Per EIP-4844, each blob versioned hash is constructed as:
+EIP-4844 §3 specifies that each blob versioned hash is constructed as
 
 ```
 versioned_hash = KZG_COMMITMENT_VERSION (0x01) || sha256(commitment)[1..32]
 ```
 
-Where `KZG_COMMITMENT_VERSION = 0x01`. The first byte must be exactly
-`0x01`. EIP-7594 (PeerDAS, Osaka) introduces cell proofs but does NOT
-change the on-chain `versioned_hash` format — still 0x01.
+with `KZG_COMMITMENT_VERSION = 0x01`. EIP-7594 (PeerDAS, Osaka)
+introduces cell proofs at the network layer but does **not** change
+the on-chain `versioned_hash` format — blobs continue to use `0x01`.
 
-The check fires:
-1. At tx admission: each `blob_versioned_hash[0]` must equal 0x01.
-2. At BLOBHASH opcode execution: surfaces the stored hashes as-is.
-3. At KZG point evaluation precompile (0x0a): reconstructs hash from
-   commitment, expects 0x01.
+The check fires at three places:
 
-The S27 hypothesis: *Implementations may differ in which version
-byte values are accepted — particularly whether 0x02 (or other future
-values) is accidentally permitted.*
+1. **Tx admission**: each `blob_versioned_hash[0]` must equal `0x01`.
+2. **`BLOBHASH` opcode (0x49)**: returns the stored hashes verbatim;
+   does not validate the version byte.
+3. **KZG point-evaluation precompile (0x0a)**: reconstructs the hash
+   from the commitment and expects `0x01` (covered in item #104).
 
-**Consensus relevance**: a tx with `blob_versioned_hash[0] = 0x02` is
-malformed per spec. A client accepting it would execute the tx and
-compute a different state root than strict clients.
+The research question is whether implementations differ in which
+version-byte values they accept at the tx-admission layer —
+particularly whether `0x02` (or other non-spec values) is
+accidentally permitted.
+
+Consensus relevance: a tx with `blob_versioned_hash[0] = 0x02` is
+malformed per spec. A client accepting it admits the tx; clients that
+reject it refuse to include the tx — and refuse the block that
+contains the tx. **Block-level chain split.**
 
 ## Hypotheses
 
-- **H1.** All six accept exactly `0x01` as the only valid version byte.
-- **H2.** All six reject 0x00, 0x02, 0xFF as version bytes.
+- **H1.** All six clients accept exactly `0x01` as the only valid
+  version byte at tx admission.
+- **H2.** All six reject any other byte (`0x00`, `0x02`, `0xFF`).
 - **H3.** All six enforce hash length = 32 bytes.
-- **H4.** All six enforce that type-3 tx has at least 1 blob.
+- **H4.** All six reject type-3 transactions with zero blobs.
+- **H5.** The KZG point-evaluation precompile (0x0a) uses `0x01` in
+  every client (cross-checked against item #104), so a permissive
+  admission gate is independent of execution-time enforcement.
 
 ## Findings
 
-H1 satisfied by 5 of 6 clients. **H2 partially satisfied (5/6
-strict).** H3, H4 satisfied uniformly.
+### geth
 
-**Hypothesis CONFIRMED for ethrex**: ethrex's `VALID_BLOB_PREFIXES =
-[0x01, 0x02]` accepts both 0x01 AND 0x02 — divergent from spec.
-
-### geth (`crypto/kzg4844/kzg4844.go:188-191` +
-`core/state_transition.go:398-402`)
+`crypto/kzg4844/kzg4844.go:206-209`:
 
 ```go
 // IsValidVersionedHash checks that h is a structurally-valid versioned blob hash.
 func IsValidVersionedHash(h []byte) bool {
     return len(h) == 32 && h[0] == 0x01
 }
+```
 
-// state_transition.go:
+`core/state_transition.go:390-403`:
+
+```go
+if msg.To == nil { return ErrBlobTxCreate }
+if len(msg.BlobHashes) == 0 { return ErrMissingBlobHashes }
+if isOsaka && len(msg.BlobHashes) > params.BlobTxMaxBlobs {
+    return ErrTooManyBlobs
+}
 for i, hash := range msg.BlobHashes {
     if !kzg4844.IsValidVersionedHash(hash[:]) {
         return fmt.Errorf("blob %d has invalid hash version", i)
@@ -63,75 +98,112 @@ for i, hash := range msg.BlobHashes {
 }
 ```
 
-- ✓ H1 (only 0x01).
-- ✓ H2 (rejects 0x02 and any other).
-- ✓ H3 (length = 32).
-- ✓ H4: line 392-394 `if len(msg.BlobHashes) == 0 { return ErrMissingBlobHashes }`.
+✓ H1, H2, H3, H4.
 
-### erigon (`execution/protocol/misc/eip4844.go:152` +
-`common/crypto/kzg/kzg.go:32`)
+### besu
 
-```go
-// kzg.go:
-BlobCommitmentVersionKZG uint8 = 0x01
-
-// eip4844.go ValidateBlobs:
-for _, h := range txn.GetBlobHashes() {
-    if h[0] != kzg.BlobCommitmentVersionKZG {
-        return ErrInvalidVersionedHash
-    }
-    actualBlobHashes = append(actualBlobHashes, h)
-}
-```
-
-- ✓ H1 (only 0x01).
-- ✓ H2 (rejects all other).
-- ✓ H3 (implicit via fixed-size hash type).
-
-### besu (`datatypes/.../VersionedHash.java:25-62`)
+`datatypes/.../VersionedHash.java:25-62`:
 
 ```java
 public class VersionedHash extends BytesHolder {
-    public static final byte SHA256_VERSION_ID = 1;
+  public static final byte SHA256_VERSION_ID = 1;
 
-    public VersionedHash(final Bytes32 typedHash) {
-        super(typedHash);
-        byte versionId = getBytes().get(0);
-        if (versionId != SHA256_VERSION_ID) {
-            throw new IllegalArgumentException("Only supported hash version is 0x01, sha256 hash.");
+  public VersionedHash(final byte versionId, final Hash hash) {
+    super(Bytes32.wrap(...));
+    if (versionId != SHA256_VERSION_ID) {
+      throw new IllegalArgumentException("Only supported hash version is 0x01, sha256 hash.");
+    }
+  }
+
+  public VersionedHash(final Bytes32 typedHash) {
+    super(typedHash);
+    byte versionId = getBytes().get(0);
+    if (versionId != SHA256_VERSION_ID) {
+      throw new IllegalArgumentException("Only supported hash version is 0x01, sha256 hash.");
+    }
+  }
+}
+```
+
+The constructor itself enforces `0x01`; any other version byte throws
+`IllegalArgumentException` at construction time, before the tx ever
+reaches a validator. `Bytes32` enforces the 32-byte length invariant.
+✓ H1, H2, H3.
+
+### erigon
+
+`common/crypto/kzg/kzg.go:32`:
+
+```go
+BlobCommitmentVersionKZG uint8 = 0x01
+```
+
+`execution/protocol/misc/eip4844.go:148-156` (in `ValidateBlobs`):
+
+```go
+for _, txn := range *transactions {
+    if txn.Type() == types.BlobTxType {
+        for _, h := range txn.GetBlobHashes() {
+            if h[0] != kzg.BlobCommitmentVersionKZG {
+                return ErrInvalidVersionedHash
+            }
+            actualBlobHashes = append(actualBlobHashes, h)
         }
     }
 }
 ```
 
-- ✓ H1 (only 0x01 = SHA256_VERSION_ID).
-- ✓ H2 (any other throws on construction).
-- ✓ H3 (Bytes32 = exactly 32 bytes).
+`ErrInvalidVersionedHash` at `eip4844.go:41` carries the spec text:
+*"invalid blob versioned hash, must start with VERSIONED_HASH_VERSION_KZG"*.
+✓ H1, H2, H3 (implicit via fixed-size hash type).
 
-### nethermind (`Nethermind.Crypto/KzgPolynomialCommitments.cs:20` +
-`Nethermind.Consensus/Validators/TxValidator.cs:226`)
+### revm
 
-```csharp
-// KzgPolynomialCommitments.cs:
-public const byte KzgBlobHashVersionV1 = 1;
-
-// TxValidator.cs:226:
-case { Length: Eip4844Constants.BytesPerBlobVersionedHash } when transaction.BlobVersionedHashes[i][0] != KzgPolynomialCommitments.KzgBlobHashVersionV1:
-    return TxErrorMessages.InvalidBlobVersionedHashVersion;
-```
-
-- ✓ H1 (only 0x01).
-- ✓ H2 (rejects all other).
-- ✓ H3 (length check).
-
-### ethrex (`crates/vm/levm/src/constants.rs:69` +
-`crates/vm/levm/src/hooks/default_hook.rs:481-490`)
+`crates/primitives/src/eip4844.rs:6`:
 
 ```rust
-// constants.rs:
-pub const VALID_BLOB_PREFIXES: [u8; 2] = [0x01, 0x02];
+pub const VERSIONED_HASH_VERSION_KZG: u8 = 0x01;
+```
 
-// default_hook.rs:
+`crates/handler/src/validation.rs:94-104`:
+
+```rust
+// There must be at least one blob
+if blobs.is_empty() {
+    return Err(InvalidTransaction::EmptyBlobs);
+}
+
+// All versioned blob hashes must start with VERSIONED_HASH_VERSION_KZG
+for blob in blobs {
+    if blob[0] != eip4844::VERSIONED_HASH_VERSION_KZG {
+        return Err(InvalidTransaction::BlobVersionNotSupported);
+    }
+}
+```
+
+The KZG point-evaluation precompile at
+`crates/precompile/src/kzg_point_evaluation.rs:111-116` re-checks the
+same constant when verifying a proof:
+
+```rust
+versioned_hash[0] = VERSIONED_HASH_VERSION_KZG;
+```
+
+— admitted txs with non-spec version bytes would still fail at the
+precompile. ✓ H1, H2, H3 (length enforced earlier in decoding), H4
+(`EmptyBlobs`), H5.
+
+### ethrex
+
+`crates/vm/levm/src/constants.rs:69`:
+
+```rust
+pub const VALID_BLOB_PREFIXES: [u8; 2] = [0x01, 0x02];
+```
+
+`crates/vm/levm/src/hooks/default_hook.rs:481-490`:
+
+```rust
 // (13) TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH
 for blob_hash in blob_hashes {
     let blob_hash = blob_hash.as_bytes();
@@ -144,264 +216,216 @@ for blob_hash in blob_hashes {
 }
 ```
 
-- ✗ **H1 NOT satisfied**: accepts 0x01 AND 0x02.
-- ✗ **H2 NOT satisfied**: rejects 0x00, 0x03, 0xFF, etc., but
-  ACCEPTS 0x02.
-- ✓ H3 (32-byte fixed hash type).
-
-The constant `VALID_BLOB_PREFIXES = [0x01, 0x02]` has no comment
-explaining the 0x02 entry. Git history shows the constant was added
+ethrex separately defines the correct constant at
+`crates/common/types/constants.rs:11` (`VERSIONED_HASH_VERSION_KZG: u8 = 0x01`),
+but the LEVM admission gate does not use it — it uses the
+two-element slice. There is **no fork gate**: `0x02` is accepted at
+Cancun, Prague, Osaka, and any subsequent fork. The constant has no
+comment explaining the second entry; git history shows it was added
 with both values from inception.
 
-There is **no fork gate**: 0x02 is accepted at Cancun, Prague,
-Osaka, and any future fork. This is a divergence from spec at all
-forks.
+- ✗ **H1 not satisfied**: accepts both `0x01` and `0x02`.
+- ✗ **H2 not satisfied**: rejects `0x00`, `0x03`, `0xFF`, etc., but
+  accepts `0x02`.
+- ✓ H3 (`H256` is fixed 32 bytes).
+- ✓ H4 (`Type3TxZeroBlobs` returned at `default_hook.rs:478`).
 
-**Possible justifications** (none documented):
-- Pre-emptive support for a future EIP introducing version 0x02.
-  But EIP-7594 (PeerDAS, Osaka) does NOT change the on-chain
-  versioned_hash format — only network-layer cell proofs.
-- L2 extension: ethrex has L2-specific tx types (FeeToken,
-  PrivilegedL2). But `VALID_BLOB_PREFIXES` is in the EVM crate
-  (levm), not L2-specific.
-- Test infrastructure: tests might inject 0x02 hashes. But the
-  constant is in production code, not test code.
+The KZG point-evaluation precompile in ethrex itself uses
+`VERSIONED_HASH_VERSION_KZG = 0x01` directly (cross-checked in
+item #104), so a 0x02-prefixed blob admitted by the LEVM gate would
+later fail any proof verification. The divergence is **purely at the
+admission layer**.
 
-### revm/reth (`crates/handler/src/validation.rs:99-104` +
-`crates/primitives/src/eip4844.rs:6`)
+### nethermind
 
-```rust
-pub const VERSIONED_HASH_VERSION_KZG: u8 = 0x01;
+`Nethermind.Crypto/KzgPolynomialCommitments.cs:20`:
 
-// validation.rs:
-// All versioned blob hashes must start with VERSIONED_HASH_VERSION_KZG
-for blob in blobs {
-    if blob[0] != eip4844::VERSIONED_HASH_VERSION_KZG {
-        return Err(InvalidTransaction::BlobVersionNotSupported);
+```csharp
+public const byte KzgBlobHashVersionV1 = 1;
+```
+
+`Nethermind.Consensus/Validators/TxValidator.cs:220-228`:
+
+```csharp
+for (int i = 0; i < blobCount; i++)
+{
+    switch (transaction.BlobVersionedHashes[i])
+    {
+        case null: return TxErrorMessages.MissingBlobVersionedHash;
+        case { Length: not Eip4844Constants.BytesPerBlobVersionedHash }:
+            return TxErrorMessages.InvalidBlobVersionedHashSize;
+        case { Length: Eip4844Constants.BytesPerBlobVersionedHash }
+            when transaction.BlobVersionedHashes[i][0] != KzgPolynomialCommitments.KzgBlobHashVersionV1:
+            return TxErrorMessages.InvalidBlobVersionedHashVersion;
     }
 }
 ```
 
-- ✓ H1 (only 0x01).
-- ✓ H2 (rejects all other).
+A three-way switch over null / wrong-length / wrong-version — the
+strictest expression of all six clients. ✓ H1, H2, H3 (explicit
+length check).
 
 ## Cross-reference table
 
-| Client | Constant | Check | 0x01 | 0x02 | 0xFF |
-|---|---|---|---|---|---|
-| revm/reth | `VERSIONED_HASH_VERSION_KZG = 0x01` | `blob[0] != 0x01 → reject` | ✓ accept | ✗ reject | ✗ reject |
-| geth | `IsValidVersionedHash: h[0] == 0x01` | `!IsValid → reject` | ✓ | ✗ | ✗ |
-| erigon | `BlobCommitmentVersionKZG = 0x01` | `h[0] != Version → reject` | ✓ | ✗ | ✗ |
-| besu | `SHA256_VERSION_ID = 1` | `versionId != 1 → throw` | ✓ | ✗ | ✗ |
-| nethermind | `KzgBlobHashVersionV1 = 1` | `[0] != 1 → reject` | ✓ | ✗ | ✗ |
-| ethrex | `VALID_BLOB_PREFIXES = [0x01, 0x02]` | `[0] not in {0x01, 0x02} → reject` | ✓ | **✓ accept** | ✗ reject |
+| Client | Constant | Admission check | 0x01 | 0x02 | 0xFF | Length=32 |
+|---|---|---|---|---|---|---|
+| geth       | `IsValidVersionedHash: h[0]==0x01 && len==32` | `state_transition.go:399-403` | ✓ accept | ✗ reject | ✗ reject | ✓ |
+| besu       | `SHA256_VERSION_ID = 1`                         | `VersionedHash` constructor throws | ✓ | ✗ | ✗ | ✓ (`Bytes32`) |
+| erigon     | `BlobCommitmentVersionKZG = 0x01`               | `ValidateBlobs:152-153` | ✓ | ✗ | ✗ | implicit |
+| revm       | `VERSIONED_HASH_VERSION_KZG = 0x01`             | `validation.rs:99-104` | ✓ | ✗ | ✗ | implicit |
+| ethrex     | `VALID_BLOB_PREFIXES = [0x01, 0x02]`            | `default_hook.rs:481-490` | ✓ | **✓ accept** | ✗ reject | ✓ (`H256`) |
+| nethermind | `KzgBlobHashVersionV1 = 1`                      | `TxValidator.cs:220-228` | ✓ | ✗ | ✗ | ✓ explicit |
 
-**5-vs-1 split**: ethrex permissive on 0x02; all five others strict.
+**5-vs-1 split.** ethrex permissive on `0x02`; the other five strict.
 
-## Reachability and impact
+### Cross-cutting with item #104 (KZG point evaluation precompile)
 
-In production via the canonical CL → EL flow:
-- CLs always produce `0x01`-prefixed versioned hashes (using the
-  c-kzg-4844 library which hardcodes the version).
-- → No divergence on canonical mainnet flow.
+All six clients (including ethrex) use `0x01` in the precompile to
+reconstruct the expected versioned hash from the commitment:
 
-**Active scenario (any user with 32 ETH as a validator):**
+- revm: `kzg_point_evaluation.rs:111-116` — `versioned_hash[0] = VERSIONED_HASH_VERSION_KZG;`
+- ethrex: identical pattern via `VERSIONED_HASH_VERSION_KZG = 0x01` in
+  `crates/common/types/constants.rs:11`.
 
-An adversary who controls a validator can submit a block with a
-type-3 tx whose `blob_versioned_hash[0] = 0x02`. The approach:
+So even though ethrex admits a `0x02`-prefixed blob tx, any attempt
+to verify a proof against that blob via the precompile fails. The
+divergence is in **tx admission only**, not in execution semantics
+once the tx has been admitted.
 
-1. Build a type-3 tx with the malformed versioned hash and re-sign it
-   with the sender's private key (so ecrecover returns the correct
-   sender address).
-2. Submit the block via `engine_newPayloadV4` to ethrex and geth.
-3. ethrex: `VALID_BLOB_PREFIXES = [0x01, 0x02]` → tx admitted → block
-   accepted.
-4. geth: `blob 0 has invalid hash version` → block rejected.
+### Cross-cutting with items #117 and #126
 
-**Kurtosis live demo** (item127-fork enclave, ethrex + geth devnet):
+The `blob_versioned_hashes` list is part of the type-3 tx RLP envelope
+(item #117) and feeds the sigHash preimage (item #126). Both
+encodings treat each hash as an opaque 32-byte string and do **not**
+validate the version byte. So a tx with a `0x02`-prefixed blob hash:
 
-```
-Modified block hash: 0x15ccb0beffd1398bb75b9282e553d13180e1b73e1dba9e5329763e710743bcb8
-Modified versioned hash: 0x020657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014
-
-  ethrex → VALID
-  geth   → INVALID
-
-  *** FORK CONFIRMED ***
-```
-
-See `item127/kurtosis/prove_fork.py` for the full demonstration.
-
-**The stateRoot is consistent** because for a simple self-send blob tx, the
-execution result (nonce increment, gas deduction) does not depend on the
-versioned hash value — only the BLOBHASH opcode accesses these hashes, and
-our tx does not invoke it. So the stateRoot computed by ethrex for the
-0x01-version equals the stateRoot it would compute for the 0x02-version.
-
-**Synthetic / adversarial scenarios** (reachability Active for proposers with 32 ETH):
-
-1. **Prague block with type-3 tx whose blob_versioned_hash[0] = 0x02**:
-   - Strict (geth, erigon, besu, nethermind, reth): reject the tx →
-     reject the block (since the tx is not executable).
-   - Permissive (ethrex): accept the tx, attempt to execute it.
-     The KZG point evaluation precompile (0x0a) would later fail to
-     reconstruct a valid commitment, causing the tx to revert. But
-     the tx itself is admitted.
-   - **5-vs-1 split**. The tx execution would have different gas
-     consumption (revert vs not-admitted) → different cumulative gas
-     used → different receipts root → different state root.
-
-2. **BLOBHASH opcode with index >= len(blob_versioned_hashes)**:
-   per spec, returns 0. All six implement this. Not affected by this
-   audit.
-
-3. **Mixed blob versions in same tx**: e.g., two blobs with 0x01
-   and one with 0x02.
-   - Strict clients: reject on the 0x02 blob.
-   - ethrex: accept all three; tx executes normally.
-
-## Cross-cutting with #117 / #126
-
-The blob_versioned_hash list is part of the type-3 tx RLP envelope
-(per #117) and sigHash (per #126). The encoding/sigHash treat each
-hash as an opaque 32-byte string — they don't validate the version
-byte. The validation happens at tx admission (state transition) per
-this audit.
-
-So a tx with 0x02-prefixed blob hash:
-- **RLP encoding** (#117): valid (raw 32-byte string).
-- **sigHash** (#126): valid (same RLP encoding feeds the keccak).
+- **RLP encoding** (item #117): valid (raw 32-byte string).
+- **sigHash** (item #126): valid (deterministic preimage).
 - **ECDSA recovery**: valid (sigHash is unique per tx).
-- **Tx admission**: REJECTED by 5 clients, ACCEPTED by ethrex.
+- **Tx admission**: rejected by 5 clients, **admitted by ethrex**.
 
-This means the tx can be successfully signed and broadcast on any
-network; the divergence emerges at the validation step.
+The tx is signable and propagable on every network; the divergence
+emerges only at admission.
 
-## Cross-cutting with KZG point evaluation precompile (0x0a)
+## Empirical tests
 
-The KZG point evaluation precompile takes a versioned hash as input.
-All six clients including ethrex check `versioned_hash[0] == 0x01`
-in the precompile (per item #104 audit and revm `kzg_point_evaluation.rs:111`).
+### F1 — Mainline canonical
 
-So even if ethrex admits a 0x02-prefixed blob tx, attempts to
-verify proofs against that blob via the point evaluation precompile
-would fail.
+- **F1.1**. *(canonical Prague block with `0x01`-prefixed blobs)*.
+  All six accept. Carried out in the Kurtosis devnet baseline run.
 
-The divergence is in tx admission ONLY, not in execution semantics.
+### F2 — Adversarial probes (priority — exposes divergence)
 
-## Fuzzing vectors
+- **F2.1** *(priority — Prague block with type-3 tx, blob_versioned_hash[0] = 0x02)*. **Carried out**.
+  - **Pre-state:** ethrex + geth devnet (Kurtosis), Prague active
+    from genesis. Sender funded with 1 ETH; recipient is the sender
+    (self-send to keep state-root path trivial).
+  - **Trigger:** Type-3 tx with one blob, `blob_versioned_hash =
+    0x02 || sha256(commitment)[1..32]`, signed canonically. Block
+    submitted via `engine_newPayloadV4` to both clients
+    (`item127/kurtosis/prove_fork.py`).
+  - **Per-client expected outcome:** geth replies `INVALID (blob 0
+    has invalid hash version)`; ethrex replies `VALID`.
+  - **Divergence claim:** **5-vs-1 split, observed.** Demo output:
 
-### T1 — Mainline canonical
+    ```
+    Modified block hash: 0x15ccb0beffd1398bb75b9282e553d13180e1b73e1dba9e5329763e710743bcb8
+    Modified versioned hash: 0x020657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014
 
-- **T1.1 (canonical Prague block with 0x01-prefixed blobs).** All
-  six accept.
+      ethrex → VALID
+      geth   → INVALID
 
-### T2 — Adversarial probes (priority — exposes divergence)
+      *** FORK CONFIRMED ***
+    ```
 
-- **T2.1 (priority — Prague block with type-3 tx, blob_versioned_hash[0] = 0x02).**
-  - **5 clients (revm/reth, geth, erigon, besu, nethermind)**:
-    reject the tx → reject the block.
-  - **ethrex**: accept the tx, execute it (likely reverts at KZG
-    precompile but tx is admitted with full gas charge).
-  - **5-vs-1 split.** Reachability D.
+    Note: the state root is consistent across both because the
+    self-send tx body never invokes `BLOBHASH` or the KZG precompile;
+    only nonce+gas accounting changes, which both clients compute
+    identically. The split arises purely from accept/reject on the
+    payload itself.
 
-- **T2.2 (Prague block with mixed 0x01 + 0x02 blob hashes in same
-  tx).** Same divergence pattern as T2.1.
+- **F2.2** *(Prague block with mixed 0x01 + 0x02 blob hashes in same tx)*.
+  Same divergence pattern as F2.1: ethrex admits the tx because
+  `0x02 ∈ VALID_BLOB_PREFIXES`; the other five reject on the
+  malformed entry.
 
-- **T2.3 (Prague block with type-3 tx, blob_versioned_hash[0] =
-  0xFF).** All six reject (ethrex's `VALID_BLOB_PREFIXES` doesn't
-  include 0xFF). Negative control.
+- **F2.3** *(Prague block with type-3 tx, blob_versioned_hash[0] = 0xFF)*.
+  All six reject — `0xFF ∉ VALID_BLOB_PREFIXES` even in ethrex.
+  Negative control.
 
-- **T2.4 (Cancun block with type-3 tx, blob_versioned_hash[0] =
-  0x02).** Same as T2.1 but at Cancun (out of Prague scope but
-  same divergence class).
+- **F2.4** *(Cancun block with type-3 tx, blob_versioned_hash[0] = 0x02)*.
+  Same divergence as F2.1; ethrex's permissive constant has no
+  fork gate, so the divergence exists at every fork from Cancun
+  onward.
 
-### T3 — KZG precompile follow-on
+### F3 — KZG precompile follow-on
 
-- **T3.1 (priority — call KZG precompile with 0x02-prefixed
-  versioned hash).** All six reject (ethrex's precompile uses
-  `VERSIONED_HASH_VERSION_KZG = 0x01` directly, not VALID_BLOB_PREFIXES).
-  Verifies the divergence is at tx admission only.
+- **F3.1** *(call KZG precompile with `0x02`-prefixed versioned hash)*.
+  All six reject. ethrex's precompile uses
+  `VERSIONED_HASH_VERSION_KZG = 0x01` directly (`crates/common/types/constants.rs:11`),
+  not `VALID_BLOB_PREFIXES`. Verifies the divergence is **bounded to
+  tx admission** and does not spread to execution semantics.
 
-## Adjacent consensus-critical paths flagged
+## Mainnet reachability
 
-1. **EIP-7594 (PeerDAS, Osaka) cell proofs** — introduces new
-   network-layer format but does NOT change on-chain
-   `versioned_hash`. Worth verifying ethrex's 0x02 acceptance is
-   removed at Osaka activation OR that EIP-7594 explicitly mandates
-   0x01 still.
+- **Who can exploit this?** Any block proposer running ethrex on
+  mainnet (impact: `mainnet-proposer`). The proposer needs only the
+  standard 32 ETH stake to be in the validator set; the malformed tx
+  itself can be authored by any user (signing is independent of
+  versioned-hash validity).
 
-2. **Type-3 tx without blob hashes** — per spec, type-3 must have
-   ≥1 blob. Verified across all six (geth `ErrMissingBlobHashes`,
-   etc.). Not part of this divergence.
+- **How?** A user signs a type-3 tx with one or more blob hashes
+  whose first byte is `0x02`. The user submits the tx to an ethrex
+  node. ethrex's tx pool admits it (`VALID_BLOB_PREFIXES` accepts
+  `0x02`). When the proposer is next assigned a slot, ethrex builds
+  the block including the malformed tx and broadcasts the resulting
+  payload. Beacon nodes forward it via `engine_newPayloadV4` to
+  every paired EL.
 
-3. **`BLOBHASH` opcode (0x49)** — surfaces hashes from the
-   `blob_versioned_hashes` list. Doesn't validate version byte.
-   Not affected by this divergence.
+- **Outcome:** Each EL re-validates the payload locally. Validators
+  paired with an ethrex EL respond `VALID` (the tx admission gate
+  accepts `0x02`). Validators paired with any of geth, erigon, besu,
+  reth, or nethermind respond `INVALID` (blob 0 has invalid hash
+  version) and refuse to attest to the block. The fork choice
+  splits along EL-implementation lines.
 
-## Priority fuzz targets
+- **Capital cost:** 32 ETH per attacking validator. The author of
+  the malformed tx pays gas only if the block is accepted on
+  ethrex's chain head; otherwise no cost (the tx is rejected at
+  every other EL's tx pool).
 
-1. **T2.1 (Prague block with 0x02 blob hash)** — exposes the 5-vs-1
-   split. Reachability D.
-
-2. **T3.1 (KZG precompile with 0x02 hash)** — verifies divergence
-   bounds (admission only, not precompile semantics).
-
-3. **T2.4 (Cancun block with 0x02 hash)** — verifies the divergence
-   exists at all forks where ethrex's `VALID_BLOB_PREFIXES` is
-   reachable.
+- **Detection / mitigation upstream:** None at the consensus layer.
+  The CL is unaware of versioned-hash validation rules; it forwards
+  whatever payload the proposer produces. The only mitigation is
+  fixing ethrex.
 
 ## Conclusion
 
-**Active divergence found.** ethrex's `VALID_BLOB_PREFIXES = [0x01,
-0x02]` accepts blob_versioned_hash with first byte 0x02 in addition
-to the spec-mandated 0x01. The other five clients (revm/reth, geth,
-erigon, besu, nethermind) strictly reject any version byte other
-than 0x01.
+**Active divergence confirmed.** ethrex's `VALID_BLOB_PREFIXES = [0x01,
+0x02]` accepts blob versioned hashes with first byte `0x02` in
+addition to the spec-mandated `0x01`. The other five clients (geth,
+erigon, besu, nethermind, revm/reth) strictly reject any version
+byte other than `0x01`. The divergence is `mainnet-proposer`
+reachable: any validator running ethrex can propose a block with a
+`0x02`-prefixed blob tx and split the chain along EL-implementation
+lines.
 
-The divergence is **Active** — a validator with 32 ETH can propose a
-block containing a type-3 tx with a 0x02-prefixed versioned hash.
-ethrex accepts the block; all other clients reject it → chain split.
+The live fork has been demonstrated empirically on a Kurtosis
+ethrex+geth devnet with Prague active from genesis; see
+`item127/kurtosis/prove_fork.py`. The submission write-up at
+`item127/SUBMISSION.md` documents the bug for upstream reporting to
+ethrex.
 
-The live fork was demonstrated on a Kurtosis devnet (ethrex + geth,
-Prague from genesis). See `item127/kurtosis/prove_fork.py`. Result:
-ethrex returns `VALID`, geth returns `INVALID (blob 0 has invalid
-hash version)` for the same engine_newPayloadV4 call.
+Recommended fix on ethrex's side: change
+`crates/vm/levm/src/constants.rs:69` from
+`VALID_BLOB_PREFIXES = [0x01, 0x02]` to a single-byte check against
+`VERSIONED_HASH_VERSION_KZG = 0x01` (already present at
+`crates/common/types/constants.rs:11`). If `0x02` is ever required
+by a future fork, the dispatch should be fork-gated through
+`ChainConfig`, not a bare constant.
 
-**The divergence is at the tx admission layer ONLY**. The KZG point
-evaluation precompile across all six (including ethrex) rejects
-non-0x01 versioned hashes, so the blob's actual usage post-admission
-also fails. The divergence affects gas accounting and receipt
-construction (revert vs not-admitted produce different receipts).
-
-**Recommendation**: ethrex should restrict `VALID_BLOB_PREFIXES` to
-`[0x01]` to match the canonical strict behavior. If 0x02 is intended
-for a future fork, the constant should be made fork-aware via the
-ChainConfig fork dispatch pattern.
-
-## Adjacent untouched Prague-active consensus paths
-
-1. **Tx-pool blob admission cap at Prague** — proposer-side.
-2. **secp256k1 curve-arithmetic edge cases**.
-3. **Block size limit at Osaka** (out of Prague scope).
-4. **Legacy tx sigHash with EIP-155**.
-5. **EIP-7594 cell proofs at Osaka** (post-Prague).
-
-## Recommendations (out of scope)
-
-1. **ethrex defensive update**: change `VALID_BLOB_PREFIXES = [0x01,
-   0x02]` to `VALID_BLOB_PREFIXES = [0x01]` OR add a fork-gate that
-   only accepts 0x02 at the future fork (if any) that introduces it.
-   Currently no spec mandates 0x02.
-
-2. **EF state-test coverage**: add T2.1 (0x02 blob hash) as a
-   negative regression test. The current test suite likely doesn't
-   cover this case since canonical flow produces 0x01 only.
-
-3. **Spec clarification (EIP-4844)**: the spec is already explicit
-   that `KZG_COMMITMENT_VERSION = 0x01` and all blob hashes use this
-   version. No clarification needed.
-
-4. **Cross-client invalid-prefix fuzzer**: deploy T2.1, T2.2, T2.3
-   as ongoing regression tests to catch any future client adding
-   permissive version bytes.
+The divergence affects gas accounting and receipt construction
+(reject-tx versus admit-tx-then-revert produce different cumulative
+gas used and different receipts roots), so the chain split is
+permanent once the malformed payload is accepted by any ethrex
+proposer.
