@@ -2,8 +2,7 @@
 
 An autonomous audit of the Ethereum execution layer across six production clients at the Prague (Pectra) hard fork, driven entirely by a large language model.
 
-**Clients audited:** geth · erigon · besu · nethermind · ethrex · revm/reth  
-**Scope:** 152 items covering EVM opcodes, precompiles, transaction validation, block header fields, system calls, and EIP-161/4788/2935/4844/7610/7685/7702 semantics at Prague.
+**Clients audited:** geth · erigon · besu · nethermind · ethrex · revm/reth
 
 ---
 
@@ -17,25 +16,28 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 ## Findings
 
-13 confirmed divergences found. Reachability codes: **Active** = exploitable by anyone with 32 ETH and a validator slot (or by natural blob activity); **D** = dormant, requires synthetic state or a custom chain.
-
-| # | Finding | Split | Permissive client(s) | Mainnet reach | Fixture |
-|---|---|---|---|---|---|
-| [#122](item122/) | `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks | 5-vs-1 | besu | D — code-level only; engine API hash check blocks live exploitation (see note) | [blockchain test](item122/fixture/test_parentBeaconBlockRoot_missing.json) |
-| [#121](item121/) | `withdrawalsRoot` absent from header: ethrex lacks fork-gating check | 5-vs-1 | ethrex | D — code-level only; engine API hash check blocks live exploitation (see note) | [blockchain test](item121/fixture/test_withdrawalsRoot_fork_gating.json) |
-| [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | 5-vs-1 | ethrex | **Active** — 32 ETH validator proposes the block; ethrex accepts, all others reject | [Kurtosis demo](item127/kurtosis/) |
-| [#45b](item45b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | 5-vs-1 | revm/reth | D — threshold (`excess_blob_gas ≥ 284,284,039`) unreachable organically; blob fee grows as e^(excess/3.3M), exceeding 10,000 gwei/blob-gas at excess ≈ 100M; effectively unlimited capital required on mainnet (see `estimate_cost.py`) | [Kurtosis demo](item45b/kurtosis/) · [state test](item45b/blobbasefee_divergence.json) |
-| [#89](item89/) | Second overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split | 4-way | revm wraps; erigon/ethrex error; nethermind MaxValue | **Active** — extreme blob spam | [state test](item89/fixture/test_second_overflow.json) |
-| [#52](item52/) | ethrex `!was_empty` guard: pre-existing empty accounts not deleted by EIP-161 | 5-vs-1 | ethrex | D — synthetic state | [state tests](item52/) |
-| [#62](item62/) | revm/reth missing EIP-7610 storage-root collision check in CREATE | 4-vs-2 | revm/reth + geth (allowlist) | D — custom genesis | [Kurtosis demo](item62/kurtosis_demo/) · [state test](item62/fixture/) |
-| [#99](item99/) | `codeHash=0` in EIP-161 predicate: 3-vs-3 split | 3-vs-3 | revm, erigon, besu | D — synthetic state | [code-level](item99/fixture/) |
-| [#96](item96/) | ethrex skips zero-amount withdrawal; pre-existing empty account not deleted | 5-vs-1 | ethrex | D — validators don't issue zero-amount | [blockchain test](item96/fixture/test_preexisting_empty_account_withdrawal.json) |
-| [#107](item107/) | geth has no empty-code pre-check for EIP-7002/7251 system calls | 1-vs-4 | geth | D — custom chain | [code-level](item107/fixture/empty_code_check.go) |
-| [#86](item86/) | EIP-4788 halt-on-revert: geth/erigon/ethrex tolerate; besu/reth strict | 3-vs-2 | geth, erigon, ethrex | D — non-canonical bytecode | [blockchain test](item86/fixture/test_4788_revert.json) |
-| [#90](item90/) | EIP-2935 syscall-revert: erigon/nethermind bypass EVM; geth panics; besu crashes | EVM-bypass vs EVM-call | erigon, nethermind | D — non-canonical bytecode | [blockchain test](item90/fixture/test_2935_revert.json) |
-| [#106](item106/) | EIP-6110 deposit log ABI offset validation: geth blind-extracts, others validate | 1-vs-3+ | geth | D — custom chain | [code-level](item106/fixture/) |
-
----
+| # | Finding | Split | Mainnet reach |
+|---|---|---|---|
+| [#127](item127/) | ethrex accepts blob versioned hash with 0x02 prefix | ethrex (1-vs-5) | Active — proposer |
+| [#44](item44/) | revm/reth bytecode-decoder rejects malformed `0xef01...` prefixes as bad EIP-7702 designators; 5 strict clients accept as legacy bytecode | reth (1-vs-5) | D — custom chain |
+| [#45](item45/) | tx-level consequence of #44: revm/reth refuse state with malformed `0xef01...` sender bytecode; 5 strict clients reject the tx instead | reth (1-vs-5) | D — custom chain |
+| [#45b](item45b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | reth (1-vs-5) | D — custom chain |
+| [#52](item52/) | ethrex `!was_empty` guard: pre-existing empty accounts not deleted by EIP-161 | ethrex (1-vs-5) | D — custom chain |
+| [#60](item60/) | ethrex `amount > 0` filter in process_withdrawals composes with #52 EIP-161 bug; forks on zero-amount withdrawal to pre-existing empty account | ethrex (1-vs-5) | D — custom chain |
+| [#61](item61/) | revm/reth `fake_exponential` u128 overflow surface (#45b carryover) under Prague EIP-7691/7918 schedule | reth (1-vs-5) | D — custom chain |
+| [#62](item62/) | revm/reth missing EIP-7610 storage-root collision check in CREATE | geth, reth (2-vs-4) | D — custom chain |
+| [#86](item86/) | EIP-4788 system-call halt-on-revert: only reth strict-rejects per spec; geth/erigon/ethrex/nethermind tolerate; besu crashes | besu, erigon, ethrex, geth, nethermind (5-vs-1) | D — custom chain |
+| [#90](item90/) | EIP-2935 syscall-revert: erigon/nethermind bypass EVM and extend the bad-block chain; geth/besu/reth/ethrex halt | erigon, nethermind (2-vs-4) | D — custom chain |
+| [#112](item112/) | erigon parses tx type 0x05 (gated by `--aa`, off on mainnet); ethrex parses 0x7d/0x7e for L2 — by-design custom-chain extensions | erigon, ethrex (2-vs-4) | D — custom chain |
+| [#89](item89/) | Second `fake_exponential` overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split | erigon, ethrex, nethermind, reth (4-vs-2) | D — synthetic state |
+| [#96](item96/) | ethrex skips zero-amount withdrawal; pre-existing empty account not deleted | ethrex (1-vs-5) | D — synthetic state |
+| [#99](item99/) | `codeHash=0` in EIP-161 predicate: 3-vs-3 split | besu, erigon, reth (3-vs-3) | D — synthetic state |
+| [#106](item106/) | EIP-6110 deposit log ABI offset validation: geth blind-extracts, others validate | geth (1-vs-5) | D — synthetic state |
+| [#107](item107/) | geth has no empty-code pre-check for EIP-7002/7251 system calls | geth (1-vs-5) | D — synthetic state |
+| [#108](item108/) | T2.2 pre-Prague-disallow of `requestsHash` header missing in geth/besu (T2.1 closed; unreachable on post-Pectra) | besu, geth (2-vs-4) | D — synthetic state |
+| [#121](item121/) | `withdrawalsRoot` absent from header: ethrex lacks fork-gating check | ethrex (1-vs-5) | D — synthetic state |
+| [#122](item122/) | `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks | besu (1-vs-5) | D — synthetic state |
+| [#94](item94/) | BLS12-381 MSM/Pairing on empty input (k=0): 5 clients error explicitly; besu's JNI-deferred behavior unverified pending fuzz | — | Unknown |
 
 ## Cross-cutting observations
 
