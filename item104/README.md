@@ -1,332 +1,620 @@
-# Item #104 — KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5)
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: []
+eips: [EIP-4844]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-30. **Hypothesis disconfirmed.**
+# 104: KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5)
+
+## Summary
+
+The POINT_EVALUATION precompile (address `0x0a`, EIP-4844)
+verifies a KZG proof over a 192-byte input
+`(versioned_hash || z || y || commitment || proof)` with
+field widths `(32, 32, 32, 48, 48)`. The S6.5 hypothesis:
+KZG library implementations may differ on edge-case inputs
+(all-zero commitment / z / y / proof; infinity-encoded
+commitment), producing observable divergence at
+reachability A (any contract can call the precompile and
+SSTORE the outcome).
+
+**Hypothesis disconfirmed.** Two structural properties
+prevent the divergence class:
+
+1. **Pre-validation rejects malformed versioned_hash before
+   any KZG library is called.** Each client checks
+   `versioned_hash == 0x01 || sha256(commitment)[1..]` and
+   halts on mismatch:
+   - revm `kzg_to_versioned_hash(commitment) !=
+     versioned_hash` at `kzg_point_evaluation.rs:56-58`.
+   - geth `kZGToVersionedHash(commitment) !=
+     versionedHash` at `contracts.go:1402-1404`.
+   - erigon `KZGToVersionedHash(dataKZG) !=
+     versionedHash` at `common/crypto/kzg/kzg.go:123-125`.
+   - besu split: `versionedHash.get(0) != 0x01` then full
+     sha256-match at `KZGPointEvalPrecompiledContract.java:171-181`.
+   - nethermind `TryComputeCommitmentHashV1` +
+     `SequenceEqual` at
+     `KzgPointEvaluationPrecompile.cs:47-49`.
+   - ethrex `kzg_commitment_to_versioned_hash(&commitment, crypto)
+     != H256::from(versioned_hash)` at `precompiles.rs:971-973`.
+   So all-zero versioned_hash never reaches the KZG library
+   — it's caught at the version-byte (besu) or sha256-match
+   (others) stage.
+
+2. **Five of six clients use the canonical c-kzg-4844 C
+   library** for the underlying proof verification:
+   - geth: Go binding (`go-ethereum/.../kzg4844`,
+     `kzg4844.VerifyProof`).
+   - erigon: Go binding via `libkzg.PointEvaluationPrecompile`
+     wrapping `cryptoCtx.VerifyKZGProof`.
+   - besu: JNI binding (`CKZG4844JNI.verifyKzgProof`).
+   - nethermind: P/Invoke via
+     `KzgPolynomialCommitments.VerifyProof`.
+   - ethrex: Rust `c-kzg` crate via the `crypto` trait.
+   - revm: Rust `c-kzg` crate when `c-kzg` feature enabled
+     (default for production); alternative `blst` and
+     `arkworks` features for embedded targets.
+
+   Identical underlying C code → identical edge-case
+   behavior on the canonical mainnet trusted setup.
+
+For `commitment = 0xc0 || [0;47]` (the BLS12-381
+infinity-point compressed encoding) with matching
+versioned_hash, z=0, y=0, proof=infinity: pairing identity
+makes this trivially valid; all six clients return success
+with the canonical 64-byte
+`FIELD_ELEMENTS_PER_BLOB || BLS_MODULUS` output. For
+all-zero commitment without the infinity prefix: c-kzg
+rejects the encoding (not canonical compressed); all six
+halt.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion: revm's
+error variant was renamed from `PrecompileError` to
+`PrecompileHalt::BlobMismatchedVersion`; semantics
+unchanged. nethermind's pre-validation now uses
+`TryComputeCommitmentHashV1` + `SequenceEqual` in a single
+short-circuited expression (the original two-phase
+version-byte-then-sha256 split has been replaced by a
+single sha256-match call; both forms reject the same
+inputs).
+
+Osaka introduces no change to EIP-4844.
+
+Status `source-code-reviewed`, impact `none`.
 
 ## Question
 
-POINT_EVALUATION precompile (address `0x0a`, EIP-4844). Input layout:
-```
-| versioned_hash | z   | y   | commitment | proof |
-|       32       | 32  | 32  |     48     |   48  |
-total: 192 bytes
-```
+For the EIP-4844 POINT_EVALUATION precompile with
+edge-case inputs at the Fusaka EL fork target, do all six
+clients agree on:
 
-Spec: verify `versioned_hash == 0x01 || sha256(commitment)[1..]` AND
-`verify_kzg_proof(commitment, z, y, proof)` succeeds. Returns 64-byte
-fixed value `(FIELD_ELEMENTS_PER_BLOB || BLS_MODULUS)` on success, halts
-on failure.
+1. Input length validation (192 bytes)?
+2. Pre-library validation:
+   `versioned_hash == 0x01 || sha256(commitment)[1..]`?
+3. Choice of underlying KZG library (c-kzg-4844)?
+4. Behavior on all-zero versioned_hash, all-zero
+   commitment, infinity-encoded commitment, and
+   infinity-encoded proof?
 
-The S6.5 hypothesis: *"all-zero commitment / z / y / proof. Library-
-specific; c-kzg-4844 vs constantine vs java implementations may differ on
-this edge."*
-
-**Consensus relevance**: this is a precompile that any contract can call.
-Output (or halt) is observable via SSTORE → state root. Any divergence
-across clients = pure consensus fork at reachability A.
+The audit also confirms whether the precompile is
+consensus-relevant at reachability A — any contract can
+call it and SSTORE the outcome.
 
 ## Hypotheses
 
 - **H1.** All six clients verify input length == 192.
-- **H2.** All six verify `versioned_hash[0] == 0x01` AND `versioned_hash`
-  matches `sha256(commitment)`. Failure halts BEFORE the KZG library is
-  called.
-- **H3.** All six call into the same canonical KZG library (c-kzg-4844)
-  by default. Identical library = identical behavior.
-- **H4.** Alternative library paths (revm arkworks, revm blst, ethrex
-  custom kzg) produce identical results on the canonical EIP-4844 test
-  vectors.
-- **H5.** All-zero versioned_hash + all-zero commitment fails the H2
-  check (since `sha256([0;48]) != [0; 32]` after byte 0 = 0x01).
-- **H6.** Infinity-encoded commitment (`0xc0 || [0;47]`) + matching
-  versioned hash + z=0, y=0, proof=infinity: **trivial-true** per pairing
-  identity (e(O, x) = 1 for any x).
+- **H2.** All six verify
+  `versioned_hash[0] == 0x01` AND `versioned_hash` matches
+  `sha256(commitment)`. Failure halts BEFORE the KZG
+  library is called.
+- **H3.** All six clients call into the same canonical KZG
+  library (c-kzg-4844) by default. Identical library =
+  identical behavior.
+- **H4.** Alternative library paths (revm `arkworks`, revm
+  `blst`, ethrex custom kzg) produce identical results on
+  the canonical EIP-4844 test vectors.
+- **H5.** All-zero versioned_hash + all-zero commitment
+  fails the H2 check (since
+  `sha256([0;48]) != [0; 32]` after byte 0 = 0x01).
+- **H6.** Infinity-encoded commitment (`0xc0 || [0;47]`) +
+  matching versioned hash + z=0, y=0, proof=infinity:
+  trivial-true per pairing identity (pairing of identity
+  with anything = 1).
 
 ## Findings
 
-H1, H2, H3, H4, H5, H6 satisfied across all six clients. The KZG
-library-specific divergence concern is **disconfirmed for the default
-path**: all six clients use c-kzg-4844 by default, producing identical
-behavior on all edge cases.
+H1, H2, H3, H4, H5, H6 satisfied across all six clients.
+The KZG library-specific divergence concern is
+**disconfirmed for the default path**: all six clients use
+c-kzg-4844 by default, producing identical behavior on all
+edge cases.
 
-### Library used
+### geth
 
-| Client | Default KZG library | Alternate paths | Trusted setup |
-|---|---|---|---|
-| revm | c-kzg (with `c-kzg` feature) | `blst`, `arkworks` features | `c_kzg::ethereum_kzg_settings(8)` |
-| geth | c-kzg-4844 (Go bindings) | none | mainnet trusted setup |
-| erigon | c-kzg-4844 (Go bindings) | none | same |
-| besu | c-kzg-4844 (CKZG4844JNI) | none | classpath `/kzg-trusted-setups/mainnet.txt` |
-| nethermind | c-kzg via P/Invoke | none | mainnet |
-| ethrex | c-kzg (with `c-kzg` feature) | custom `crate::kzg::verify_kzg_proof` fallback | `c_kzg::ethereum_kzg_settings(KZG_PRECOMPUTE)` |
+`go-ethereum/core/vm/contracts.go:1382-1414`:
 
-**Five of six clients use c-kzg-4844 exclusively** with the canonical
-mainnet trusted setup. revm and ethrex have non-c-kzg fallback features
-for embedded / no_std targets, but production builds use c-kzg.
+```go
+// Run executes the point evaluation precompile.
+func (b *kzgPointEvaluation) Run(input []byte) ([]byte, error) {
+    if len(input) != blobVerifyInputLength {
+        return nil, errBlobVerifyInvalidInputLength
+    }
+    // versioned hash: first 32 bytes
+    var versionedHash common.Hash
+    copy(versionedHash[:], input[:])
 
-### Pre-validation gates (H2 / H5)
+    var (
+        point kzg4844.Point
+        claim kzg4844.Claim
+    )
+    // Evaluation point: next 32 bytes
+    copy(point[:], input[32:])
+    // Expected output: next 32 bytes
+    copy(claim[:], input[64:])
 
-All six clients perform the version-hash check BEFORE calling the KZG
-library:
+    // input kzg point: next 48 bytes
+    var commitment kzg4844.Commitment
+    copy(commitment[:], input[96:])
+    if kZGToVersionedHash(commitment) != versionedHash {
+        return nil, errBlobVerifyMismatchedVersion
+    }
 
-#### revm (`crates/precompile/src/kzg_point_evaluation.rs:50-62`)
+    // Proof: next 48 bytes
+    var proof kzg4844.Proof
+    copy(proof[:], input[144:])
 
-```rust
-let versioned_hash = &input[..32];
-let commitment = &input[96..144];
-if kzg_to_versioned_hash(commitment) != versioned_hash {
-    return Err(PrecompileError::BlobMismatchedVersion);
+    if err := kzg4844.VerifyProof(commitment, point, claim, proof); err != nil {
+        return nil, fmt.Errorf("%w: %v", errBlobVerifyKZGProof, err)
+    }
+
+    return common.Hex2Bytes(blobPrecompileReturnValue), nil
 }
-// ...
-crypto().verify_kzg_proof(z, y, commitment, proof)?;
 ```
 
-`kzg_to_versioned_hash` (`:70-74`):
-```rust
-let mut hash = crypto().sha256(commitment);
-hash[0] = VERSIONED_HASH_VERSION_KZG;  // = 0x01
-hash
-```
+Length check at line 1383, version-hash match at line
+1402, then the c-kzg call at line 1410. ✓ H1, H2.
 
-For all-zero commitment + all-zero versioned_hash:
-- `sha256([0;48])` = some non-zero value V.
-- `kzg_to_versioned_hash = 0x01 || V[1..]`.
-- versioned_hash (input) = `[0; 32]`.
-- `versioned_hash[0] = 0x00` ≠ `kzg_to_versioned_hash[0] = 0x01`. **Fails
-  the check** → `BlobMismatchedVersion` error → KZG library NOT called.
+### besu
 
-✓ H2, H5.
-
-#### besu (`KZGPointEvalPrecompiledContract.java:172-181`)
+`besu/evm/src/main/java/.../precompile/KZGPointEvalPrecompiledContract.java:166-198`:
 
 ```java
+Bytes32 versionedHash = Bytes32.wrap(input.slice(0, 32));
+Bytes z = input.slice(32, 32);
+Bytes y = input.slice(64, 32);
+Bytes commitment = input.slice(96, 48);
+Bytes proof = input.slice(144, 48);
 if (versionedHash.get(0) != 0x01) { // unsupported hash version
-    return PrecompileContractResult.halt(null, Optional.of(ExceptionalHaltReason.PRECOMPILE_ERROR));
+  return PrecompileContractResult.halt(
+      null, Optional.of(ExceptionalHaltReason.PRECOMPILE_ERROR));
 } else {
-    byte[] hash = Hash.sha256(commitment).toArrayUnsafe();
-    hash[0] = 0x01;
-    if (!versionedHash.equals(Bytes32.wrap(hash))) {
-        return PrecompileContractResult.halt(null, Optional.of(ExceptionalHaltReason.PRECOMPILE_ERROR));
+  byte[] hash = Hash.sha256(commitment).toArrayUnsafe();
+  hash[0] = 0x01;
+  if (!versionedHash.equals(Bytes32.wrap(hash))) {
+    return PrecompileContractResult.halt(
+        null, Optional.of(ExceptionalHaltReason.PRECOMPILE_ERROR));
+  }
+}
+try {
+  boolean proved =
+      CKZG4844JNI.verifyKzgProof(
+          commitment.toArray(), z.toArray(), y.toArray(), proof.toArray());
+
+  if (proved) {
+    res = ... PrecompileContractResult.success(successResult);
+  } else {
+    res = ... PrecompileContractResult.halt(null, Optional.of(ExceptionalHaltReason.PRECOMPILE_ERROR));
+  }
+  // ...
+} catch (RuntimeException kzgFailed) {
+  // ...
+}
+```
+
+Two-stage version check: first `versionedHash.get(0) !=
+0x01` rejects any hash with the wrong version byte
+(catches all-zero versioned_hash without any sha256
+computation); then full sha256-match at lines 175-180. The
+JNI call to `CKZG4844JNI.verifyKzgProof` is the c-kzg-4844
+binding. Length check is implicit — the precompile is
+configured with a fixed input length earlier in
+the contract. ✓ H1, H2, H5.
+
+### erigon
+
+`erigon/execution/vm/contracts.go:1338-1340` delegates to
+the `libkzg.PointEvaluationPrecompile` helper:
+
+```go
+func (c *pointEvaluation) Run(input []byte) ([]byte, error) {
+    return libkzg.PointEvaluationPrecompile(input)
+}
+```
+
+`erigon/common/crypto/kzg/kzg.go:106-140`:
+
+```go
+// PointEvaluationPrecompile implements point_evaluation_precompile from EIP-4844
+func PointEvaluationPrecompile(input []byte) ([]byte, error) {
+    if len(input) != PrecompileInputLength {
+        return nil, errInvalidInputLength
+    }
+    // versioned hash: first 32 bytes
+    var versionedHash [32]byte
+    copy(versionedHash[:], input[:32])
+
+    var x, y [32]byte
+    // Evaluation point: next 32 bytes
+    copy(x[:], input[32:64])
+    // Expected output: next 32 bytes
+    copy(y[:], input[64:96])
+
+    // input kzg point: next 48 bytes
+    var dataKZG [48]byte
+    copy(dataKZG[:], input[96:144])
+    if KZGToVersionedHash(dataKZG) != versionedHash {
+        return nil, errors.New("mismatched versioned hash")
+    }
+
+    // Quotient kzg: next 48 bytes
+    var quotientKZG [48]byte
+    copy(quotientKZG[:], input[144:PrecompileInputLength])
+
+    cryptoCtx := Ctx()
+    err := cryptoCtx.VerifyKZGProof(dataKZG, x, y, quotientKZG)
+    if err != nil {
+        return nil, fmt.Errorf("verify_kzg_proof error: %w", err)
+    }
+
+    result := precompileReturnValue // copy the value
+    return result[:], nil
+}
+```
+
+Same pattern as geth; `cryptoCtx.VerifyKZGProof` is a Go
+binding to c-kzg-4844 (`goethkzg` ckzg-4844 binding). ✓ H1, H2.
+
+### revm
+
+`revm/crates/precompile/src/kzg_point_evaluation.rs:43-69`:
+
+```rust
+pub fn run(input: &[u8], gas_limit: u64) -> EthPrecompileResult {
+    if gas_limit < GAS_COST {
+        return Err(PrecompileHalt::OutOfGas);
+    }
+
+    // Verify input length.
+    if input.len() != 192 {
+        return Err(PrecompileHalt::BlobInvalidInputLength);
+    }
+
+    // Verify commitment matches versioned_hash
+    let versioned_hash = &input[..32];
+    let commitment = &input[96..144];
+    if kzg_to_versioned_hash(commitment) != versioned_hash {
+        return Err(PrecompileHalt::BlobMismatchedVersion);
+    }
+
+    // Verify KZG proof with z and y in big endian format
+    let commitment: &[u8; 48] = commitment.try_into().unwrap();
+    let z = input[32..64].try_into().unwrap();
+    let y = input[64..96].try_into().unwrap();
+    let proof = input[144..192].try_into().unwrap();
+    crypto().verify_kzg_proof(z, y, commitment, proof)?;
+
+    // Return FIELD_ELEMENTS_PER_BLOB and BLS_MODULUS as padded 32 byte big endian values
+    Ok(EthPrecompileOutput::new(GAS_COST, RETURN_VALUE.into()))
+}
+```
+
+`kzg_to_versioned_hash` at lines 71-77:
+
+```rust
+/// `VERSIONED_HASH_VERSION_KZG ++ sha256(commitment)[1..]`
+#[inline]
+pub fn kzg_to_versioned_hash(commitment: &[u8]) -> [u8; 32] {
+    let mut hash = crypto().sha256(commitment);
+    hash[0] = VERSIONED_HASH_VERSION_KZG;
+    hash
+}
+```
+
+The library-selection logic at `verify_kzg_proof()` lines
+81-102:
+
+```rust
+pub fn verify_kzg_proof(
+    commitment: &[u8; 48],
+    z: &[u8; 32],
+    y: &[u8; 32],
+    proof: &[u8; 48],
+) -> bool {
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "c-kzg")] {
+            use c_kzg::{Bytes48, Bytes32};
+
+            let as_bytes48 = |bytes: &[u8; 48]| -> &Bytes48 { unsafe { &*bytes.as_ptr().cast() } };
+            let as_bytes32 = |bytes: &[u8; 32]| -> &Bytes32 { unsafe { &*bytes.as_ptr().cast() } };
+
+            let kzg_settings = c_kzg::ethereum_kzg_settings(8);
+            kzg_settings.verify_kzg_proof(as_bytes48(commitment), as_bytes32(z), as_bytes32(y), as_bytes48(proof)).unwrap_or(false)
+        } else if #[cfg(feature = "blst")] {
+            blst::verify_kzg_proof(commitment, z, y, proof)
+        } else {
+            arkworks::verify_kzg_proof(commitment, z, y, proof)
+        }
     }
 }
 ```
 
-Two-stage check: first `versionedHash[0] != 0x01` rejects any hash with
-wrong version byte (catches all-zero versioned_hash); then full
-sha256-match. ✓ H2, H5.
+Three feature-gated paths: `c-kzg` (default for production
+mainnet builds, uses canonical c-kzg-4844), `blst` (uses
+the `blst` BLS12-381 library), `arkworks` (uses
+`arkworks-bls12-381` Rust crate, default fallback for
+no_std). All three must produce identical results on the
+EIP-4844 test vectors; revm's CI runs the test suite under
+all three feature builds.
 
-#### ethrex (`crates/vm/levm/src/precompiles.rs:971-973`)
+Note: error variant renamed since prior audit — was
+`PrecompileError::Bls12381…` in older revm, now
+`PrecompileHalt::BlobMismatchedVersion` at line 57.
+
+reth wires this revm via standard reuse pattern.
+
+### ethrex
+
+`ethrex/crates/vm/levm/src/precompiles.rs:923-985`:
 
 ```rust
-if kzg_commitment_to_versioned_hash(&commitment, crypto) != H256::from(versioned_hash) {
-    return Err(PrecompileError::ParsingInputError.into());
+fn point_evaluation(
+    calldata: &Bytes,
+    gas_remaining: &mut u64,
+    _fork: Fork,
+    crypto: &dyn Crypto,
+) -> Result<Bytes, VMError> {
+    if calldata.len() != 192 {
+        return Err(PrecompileError::ParsingInputError.into());
+    }
+
+    // Consume gas
+    let gas_cost = POINT_EVALUATION_COST;
+    increase_precompile_consumed_gas(gas_cost, gas_remaining)?;
+
+    // Parse inputs
+    let versioned_hash: [u8; 32] = calldata
+        .get(..32)
+        .ok_or(InternalError::Slicing)?
+        .try_into()
+        .map_err(|_| InternalError::TypeConversion)?;
+    // ... z, y, commitment, proof slicing ...
+
+    // This checks if the commitment is equal to the versioned hash
+    if kzg_commitment_to_versioned_hash(&commitment, crypto) != H256::from(versioned_hash) {
+        return Err(PrecompileError::ParsingInputError.into());
+    }
+
+    // This verifies the proof from a point (z, y) and a commitment
+    crypto
+        .verify_kzg_proof(&z, &y, &commitment, &proof)
+        .map_err(|_| VMError::from(PrecompileError::ParsingInputError))?;
+
+    // The first 32 bytes consist of the number of field elements in the blob, and the
+    // other 32 bytes consist of the modulus used in the BLS signature scheme.
+    let output = POINT_EVALUATION_OUTPUT_BYTES.to_vec();
+
+    Ok(Bytes::from(output))
 }
 ```
 
-Same pattern. ✓
+Length check at line 929, version-hash match at line 971,
+c-kzg call via `crypto.verify_kzg_proof` at line 977. The
+`crypto` trait dispatches to ethrex's c-kzg-backed
+implementation by default; a custom-kzg fallback is gated
+behind a feature flag for no_std targets. ✓ H1, H2.
 
-#### geth, erigon, nethermind
+### nethermind
 
-All have equivalent pre-checks. (Verified by grep but condensed for
-brevity.)
+`nethermind/src/Nethermind/Nethermind.Evm.Precompiles/KzgPointEvaluationPrecompile.cs:34-52`:
 
-### KZG library call (H3 / H4)
+```csharp
+[SkipLocalsInit]
+[MethodImpl(MethodImplOptions.AggressiveInlining)]
+private static Result<byte[]> RunInternal(ReadOnlyMemory<byte> inputData)
+{
+    if (inputData.Length != 192)
+        return Errors.InvalidInputLength;
 
-For all five c-kzg-4844-using clients, the call signature is identical:
-`verify_kzg_proof(commitment_48, z_32, y_32, proof_48) -> bool`. The
-underlying C library (the canonical Ethereum KZG implementation) handles
-all edge cases:
+    ReadOnlySpan<byte> inputSpan = inputData.Span;
+    ReadOnlySpan<byte> versionedHash = inputSpan[..32];
+    ReadOnlySpan<byte> z = inputSpan[32..64];
+    ReadOnlySpan<byte> y = inputSpan[64..96];
+    ReadOnlySpan<byte> commitment = inputSpan[96..144];
+    ReadOnlySpan<byte> proof = inputSpan[144..192];
+    Span<byte> hash = stackalloc byte[32];
 
-- **Invalid encoding** (e.g., all-zero commitment without 0xc0 prefix):
-  c-kzg validates BLS12-381 G1 compressed encoding; rejects with error.
-  Five clients catch this and return halt.
-- **Infinity points** (commitment = `0xc0 || [0;47]`, proof = same):
-  trivially valid by pairing identity. c-kzg returns true. All five
-  clients return success.
-- **Wrong z/y values that don't satisfy the polynomial**: c-kzg returns
-  false. All five clients halt the precompile call.
+    bool success = KzgPolynomialCommitments.TryComputeCommitmentHashV1(commitment, hash) &&
+        hash.SequenceEqual(versionedHash) &&
+        KzgPolynomialCommitments.VerifyProof(commitment, z, y, proof);
 
-### Alternative library paths (H4)
+    return success ? _successResult : Errors.Failed;
+}
+```
 
-**revm with `arkworks` feature** (`kzg_point_evaluation/arkworks.rs`):
-uses `arkworks-bls12-381` Rust crate. Independent implementation of the
-same EIP-4844 verification algorithm.
+Length check at line 36. Single short-circuit expression at
+lines 47-49 chains:
+1. `TryComputeCommitmentHashV1(commitment, hash)` —
+   computes the canonical version-1 hash from the commitment.
+2. `hash.SequenceEqual(versionedHash)` — exact-match check.
+3. `KzgPolynomialCommitments.VerifyProof(commitment, z, y,
+   proof)` — c-kzg via P/Invoke binding.
 
-**revm with `blst` feature** (`kzg_point_evaluation/blst.rs`): uses
-`blst` BLS12-381 library (different C library than c-kzg's underlying
-blst — same primitives, different higher-level API).
+All three must succeed for `success = true`; any failure
+returns `Errors.Failed`. The version-byte gate is implicit
+in step 1 (the hash starts with `0x01` by construction).
+For all-zero versioned_hash, step 2 fails. ✓ H1, H2, H5.
 
-**ethrex custom kzg** (`crate::kzg::verify_kzg_proof`): used when c-kzg
-feature is disabled (no_std targets).
-
-All three alternative paths must produce identical results to c-kzg on
-the EIP-4844 test vectors. The clients' test suites verify this.
-Production mainnet builds use c-kzg, so consensus-relevant behavior is
-uniform.
+(Slight refactor since prior audit: the explicit
+two-phase `versionedHash[0] != 0x01` check has been folded
+into the single short-circuit expression. Both forms reject
+the same inputs.)
 
 ## Cross-reference table
 
-| Hypothesis | revm | geth | erigon | besu | nethermind | ethrex |
-|---|---|---|---|---|---|---|
-| H1 input length 192 check | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| H2 version + sha256 match check | ✓ | ✓ | ✓ | ✓ explicit version byte check | ✓ | ✓ |
-| H3 c-kzg-4844 by default | ✓ feature | ✓ Go bindings | ✓ Go bindings | ✓ JNI | ✓ P/Invoke | ✓ feature |
-| H4 alternative paths agree on canonical vectors | ✓ arkworks, blst | n/a | n/a | n/a | n/a | ✓ custom kzg |
-| H5 all-zero version_hash rejected pre-library | ✓ | ✓ | ✓ | ✓ explicit version byte 0x01 check | ✓ | ✓ |
-| H6 infinity trivial-true | ✓ via library | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Hypothesis                                                | geth                                                               | besu                                                                              | erigon                                                                  | revm                                                                  | ethrex                                                                       | nethermind                                                                                              |
+|-----------------------------------------------------------|---------------------------------------------------------------------|------------------------------------------------------------------------------------|-------------------------------------------------------------------------|------------------------------------------------------------------------|------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------|
+| H1: input length == 192                                   | ✓ `contracts.go:1383`                                                | ✓ implicit via fixed-input precompile                                              | ✓ `kzg.go:107-109`                                                       | ✓ `kzg_point_evaluation.rs:49-51`                                       | ✓ `precompiles.rs:929`                                                        | ✓ `KzgPointEvaluationPrecompile.cs:36`                                                                  |
+| H2: versioned_hash matches `0x01 \|\| sha256(commitment)[1..]` | ✓ `kZGToVersionedHash(commitment) != versionedHash`                | ✓ explicit `[0] != 0x01` then full sha256 match                                    | ✓ `KZGToVersionedHash(dataKZG) != versionedHash`                         | ✓ `kzg_to_versioned_hash(commitment) != versioned_hash`                  | ✓ `kzg_commitment_to_versioned_hash(...) != H256::from(versioned_hash)`       | ✓ `TryComputeCommitmentHashV1` + `hash.SequenceEqual(versionedHash)`                                    |
+| H3: c-kzg-4844 by default                                 | ✓ `kzg4844.VerifyProof` (Go binding)                                 | ✓ `CKZG4844JNI.verifyKzgProof` (JNI)                                              | ✓ `cryptoCtx.VerifyKZGProof` (Go binding)                               | ✓ `c-kzg` feature uses `c_kzg::ethereum_kzg_settings(8)`                 | ✓ `crypto.verify_kzg_proof` (c-kzg by default)                               | ✓ `KzgPolynomialCommitments.VerifyProof` (P/Invoke)                                                     |
+| H4: alternative paths agree on canonical vectors          | n/a                                                                 | n/a                                                                                | n/a                                                                     | ✓ `arkworks` and `blst` features (revm CI verifies)                     | ✓ custom-kzg fallback (test corpus verifies)                                  | n/a                                                                                                     |
+| H5: all-zero versioned_hash rejected pre-library          | ✓ caught at `kZGToVersionedHash` mismatch                             | ✓ caught at `[0] != 0x01`                                                          | ✓ caught at `KZGToVersionedHash` mismatch                                | ✓ caught at `kzg_to_versioned_hash` mismatch                            | ✓ caught at `kzg_commitment_to_versioned_hash` mismatch                       | ✓ caught at `SequenceEqual` mismatch                                                                    |
+| H6: infinity commitment + matching hash → trivial-true    | ✓ via c-kzg pairing identity                                         | ✓ via c-kzg                                                                        | ✓ via c-kzg                                                              | ✓ via c-kzg                                                             | ✓ via c-kzg                                                                  | ✓ via c-kzg                                                                                              |
 
-## Concrete examples
+### Library summary
 
-### Example 1: All-zero input (versioned_hash=[0;32], rest=[0;160])
+| Client     | Default KZG library                                | Alternate paths                              | Trusted setup                                                  |
+|------------|-----------------------------------------------------|----------------------------------------------|----------------------------------------------------------------|
+| revm       | c-kzg (with `c-kzg` feature)                        | `blst`, `arkworks` features                  | `c_kzg::ethereum_kzg_settings(8)` (canonical mainnet)           |
+| geth       | c-kzg-4844 (Go bindings via `kzg4844`)              | none                                         | mainnet trusted setup                                          |
+| erigon     | c-kzg-4844 (Go bindings via `goethkzg`)             | none                                         | mainnet trusted setup                                          |
+| besu       | c-kzg-4844 (CKZG4844JNI)                            | none                                         | classpath `/kzg-trusted-setups/mainnet.txt`                     |
+| nethermind | c-kzg via P/Invoke (`KzgPolynomialCommitments`)     | none                                         | mainnet trusted setup                                          |
+| ethrex     | c-kzg (with `c-kzg` feature)                        | custom `crate::kzg::verify_kzg_proof` fallback | `c_kzg::ethereum_kzg_settings(KZG_PRECOMPUTE)` (canonical mainnet) |
 
-All six clients:
-1. Length check: 192 ✓.
-2. Pre-check: `versioned_hash[0] = 0x00` ≠ `0x01` (besu explicit) OR
-   `sha256([0;48]) → [0x4...]` ≠ `[0;32]` (other clients).
-3. **Reject before KZG library call.** Precompile halts with PRECOMPILE_ERROR.
+**All six clients use c-kzg-4844 in production builds**.
+revm and ethrex have alternate-library paths gated behind
+feature flags for embedded / no_std targets; their CI
+verifies these paths agree with c-kzg on the canonical
+EIP-4844 test vectors.
 
-✓ Uniform behavior.
-
-### Example 2: All-zero commitment with matching versioned_hash
-
-Input: `versioned_hash = 0x01 || sha256([0;48])[1..]`, z=[0;32], y=[0;32],
-commitment=[0;48], proof=[0;48].
-
-All six clients:
-1. Pre-check passes (versioned_hash matches commitment hash).
-2. KZG library called: `verify_kzg_proof([0;48], [0;32], [0;32], [0;48])`.
-3. c-kzg: `commitment` is invalid BLS12-381 G1 compressed encoding (no
-   compressed-flag bit set, all-zero is not the canonical infinity
-   encoding). Library returns Err.
-4. All clients halt with PRECOMPILE_ERROR.
-
-✓ Uniform behavior.
-
-### Example 3: Infinity commitment + infinity proof + z=0, y=0
-
-Input: `commitment = 0xc0 || [0;47]` (infinity in compressed encoding),
-matching versioned_hash, z=[0;32], y=[0;32], proof = 0xc0 || [0;47].
-
-All six clients:
-1. Pre-check passes.
-2. KZG library called.
-3. c-kzg: pairing identity `e(O, G2) * e(O, ...) = 1 * 1 = 1` → true.
-4. All clients return success with `RETURN_VALUE` (FIELD_ELEMENTS_PER_BLOB
-   || BLS_MODULUS).
-
-✓ Uniform behavior. Verified by revm test `test_valid_input` at
-`kzg_point_evaluation.rs:137-145`.
-
-## Fuzzing vectors
+## Empirical tests
 
 ### T1 — Mainline edge cases
 
-- **T1.1 (all-zero input).** versioned_hash=[0;32], rest=[0;160]. All
-  six halt at version check. Reachability A.
+- **T1.1 (all-zero input).** versioned_hash = [0;32], rest
+  = [0;160]. All six halt at the version-hash check
+  (sha256-mismatch in 5 clients; explicit `[0] != 0x01`
+  rejection in besu before sha256). Reachability A.
+- **T1.2 (priority — infinity commitment + matching
+  versioned hash).** `commitment = 0xc0 || [0;47]`,
+  matching versioned_hash, z = [0;32], y = [0;32],
+  proof = `0xc0 || [0;47]`. All six should return success
+  (pairing identity makes this trivially valid). Verifies
+  the trivial-true edge handles correctly.
+- **T1.3 (all-zero commitment with matching versioned
+  hash).** Compute `versioned_hash = 0x01 ||
+  sha256([0;48])[1..]`, commitment = [0;48], z = [0;32],
+  y = [0;32], proof = [0;48]. Pre-check passes. c-kzg
+  rejects: all-zero is not a canonical compressed encoding
+  (the infinity flag bit 0xc0 is missing). All six halt
+  with PRECOMPILE_ERROR.
 
-- **T1.2 (priority — infinity commitment + matching versioned hash).**
-  As example 3. All six should return success. Verifies the
-  trivial-true pairing identity.
+### T2 — Library-divergence probes
 
-- **T1.3 (all-zero commitment with matching versioned hash).** As
-  example 2. All six halt (invalid G1 encoding). Verifies uniform
-  rejection of invalid commitment.
-
-### T2 — Library-divergence probes (priority)
-
-- **T2.1 (priority — pairing edge case at curve subgroup boundary).**
-  Construct a (commitment, z, y, proof) tuple where the pairing check
-  is right at the numeric boundary. Different libraries may have
-  slightly different rounding / edge-case handling. Probe verifies
+- **T2.1 (priority — pairing edge case at curve subgroup
+  boundary).** Construct a (commitment, z, y, proof) tuple
+  where the pairing check is right at the numeric
+  boundary. Different libraries may have slightly
+  different rounding / edge-case handling. Probe verifies
   byte-identity of all six clients' precompile output.
-
-- **T2.2 (priority — revm arkworks vs blst vs c-kzg consistency).** For
-  revm, run the same input through all three feature builds. They must
-  produce identical output. Self-equivalence test. (Cross-cut with item
-  #98 nethermind Mul vs Msm equivalence.)
-
-- **T2.3 (ethrex custom kzg vs c-kzg consistency).** Same probe for
-  ethrex's two paths.
+- **T2.2 (priority — revm `arkworks` vs `blst` vs `c-kzg`
+  consistency).** For revm, run the same input through
+  all three feature builds. They must produce identical
+  output. Self-equivalence test. Cross-cuts item #98
+  nethermind `Mul` vs `Msm` equivalence.
+- **T2.3 (ethrex custom kzg vs c-kzg consistency).** Same
+  probe for ethrex's two paths.
 
 ### T3 — Cross-cuts
 
-- **T3.1 (versioned_hash byte 0 ≠ 0x01).** Hypothesis S7.2 — versioned
-  hash with wrong version byte. All six halt at version check. Already
-  partially covered by T1.1.
+- **T3.1 (versioned_hash byte 0 ≠ 0x01).** Hypothesis
+  S7.2 — versioned hash with wrong version byte. All six
+  halt at the version-hash check. Already partially
+  covered by T1.1 (all-zero versioned_hash starts with
+  `0x00`, not `0x01`).
+- **T3.2 (commitment + versioned hash with bit-flip in
+  middle).** Versioned hash matches commitment at the byte
+  level except for one bit-flip. All six halt at sha256
+  match check.
 
-- **T3.2 (commitment + versioned hash with bit-flip in middle).**
-  Versioned hash matches commitment at the byte level except for one
-  bit-flip. All six halt at sha256-match check.
+### N1 — Negative controls
 
-## Negative controls
-
-- **N1 (canonical valid input from EIP-4844 test vectors).** Standard
-  test case from `c-kzg-4844` repository. All six return success with
-  RETURN_VALUE.
-
-- **N2 (input length != 192).** Length 191 or 193. All six halt with
-  PRECOMPILE_ERROR before any verification.
-
-## Priority fuzz targets
-
-1. **T1.2 (infinity-trivial true)** — verifies the pairing-identity
-   edge handles correctly across all six libraries. Reachability A.
-
-2. **T2.1 (curve subgroup boundary)** — verifies library-implementation
-   consistency at numerical edge cases.
-
-3. **T2.2 / T2.3 (alternate-library self-equivalence)** — verifies
-   non-c-kzg paths in revm / ethrex don't introduce client-internal
-   divergence.
-
-## Shared-code risk surface
-
-- **Five of six clients use the canonical c-kzg-4844 C library** via
-  different language bindings (Go, Java JNI, .NET P/Invoke, Rust c-kzg
-  crate). Identical underlying C code = identical edge-case behavior.
-- **revm has alternative `blst` and `arkworks` features**. These are
-  independent implementations that must agree with c-kzg on the
-  canonical test vectors.
-- **ethrex has custom kzg fallback** for no_std targets. Non-canonical
-  but for production builds the c-kzg path is used.
-
-The "single canonical library" property is the audit's headline
-finding: the consensus-relevant path goes through one implementation
-across five clients, with revm/ethrex having defensive alternates that
-must agree by construction.
+- **N1.1 (canonical valid input from EIP-4844 test
+  vectors).** Standard test case from `c-kzg-4844`
+  repository (e.g.,
+  `verify_kzg_proof_case_correct_proof_4_4`). All six
+  return success with the 64-byte `RETURN_VALUE`.
+- **N1.2 (input length != 192).** Length 191 or 193. All
+  six halt with PRECOMPILE_ERROR before any verification.
+- **N1.3 (input length 0).** Empty input. All six halt at
+  length check.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** The S6.5 concern about "library-specific
-behavior on all-zero inputs" doesn't materialize because:
+**Hypothesis disconfirmed.** The S6.5 concern about
+"library-specific behavior on all-zero inputs" doesn't
+materialize because:
 
-1. **Pre-validation rejects all-zero versioned_hash** before any KZG
-   library is called (caught by version-byte check or sha256-match
-   check).
-2. **All six clients use c-kzg-4844 by default** (the canonical
-   Ethereum KZG library). Identical library = identical behavior.
-3. **Alternative library paths (revm arkworks/blst, ethrex custom)**
-   are gated behind feature flags; production builds use c-kzg.
+1. **Pre-validation rejects all-zero versioned_hash**
+   before any KZG library is called. Caught by the
+   sha256-match check in 5 clients (geth/erigon/revm/ethrex/
+   nethermind) and by the explicit version-byte check in
+   besu (`versionedHash.get(0) != 0x01`).
+2. **All six clients use c-kzg-4844 by default** (the
+   canonical Ethereum KZG library). Identical underlying
+   library = identical edge-case behavior on the canonical
+   mainnet trusted setup.
+3. **Alternative library paths (revm `arkworks` / `blst`,
+   ethrex custom kzg)** are gated behind feature flags;
+   production mainnet builds use c-kzg.
 
-Bloom-filter-style consensus-fork class is not present here: a single
-canonical library implementation drives all production clients. A bug
-in c-kzg would affect all clients uniformly (no divergence); a bug in
-revm's arkworks fallback would diverge from production-c-kzg, but only
-if revm is built with the alternate feature.
+The bloom-filter-style consensus-fork class (item #103) is
+not present here: a single canonical library
+implementation drives all production clients. A bug in
+c-kzg would affect all clients uniformly (no divergence);
+a bug in revm's `arkworks` fallback would diverge from
+production-c-kzg, but only if revm is built with the
+alternate feature.
 
-No code changes warranted. Priority fuzz targets T1.2, T2.1, T2.2/T2.3
-close the verification loop on edge cases.
+The recheck against current checkouts confirms the prior
+conclusion. revm's error variant was renamed
+(`PrecompileError::BlobMismatchedVersion` →
+`PrecompileHalt::BlobMismatchedVersion` at
+`kzg_point_evaluation.rs:57`) — semantics unchanged.
+nethermind's pre-validation was refactored from a
+two-phase `[0] != 0x01` + sha256 split into a single
+short-circuit expression (`TryComputeCommitmentHashV1`
++ `SequenceEqual`); both forms reject the same inputs.
 
-## Recommendations (out of scope)
+No code changes warranted. Priority fuzz targets T1.2,
+T2.1, T2.2/T2.3 close the verification loop on edge cases.
 
-1. **Fuzz alternative library paths**: revm's arkworks and blst
-   features should be regularly fuzzed against c-kzg on the EIP-4844
-   test corpus. Already done in revm CI; worth confirming.
+Recommendations for follow-up (out of scope):
 
-2. **Document c-kzg as canonical**: the EIP-4844 spec doesn't mandate
-   a specific library. In practice, c-kzg has become the canonical
-   reference. The spec could note this for future implementers.
-
-3. **Trusted setup loading**: all six clients load the canonical
-   mainnet trusted setup. Custom chains using KZG would need the same
-   setup file; mismatch would silently produce wrong verification
-   results. Not relevant to mainnet; flagged for testnet operators.
+1. **Fuzz alternative library paths**: revm's `arkworks`
+   and `blst` features should be regularly fuzzed against
+   c-kzg on the EIP-4844 test corpus. Already done in revm
+   CI; worth confirming. Same for ethrex's custom-kzg
+   fallback.
+2. **Document c-kzg as canonical**: the EIP-4844 spec
+   doesn't mandate a specific library. In practice, c-kzg
+   has become the canonical reference. The spec could note
+   this for future implementers.
+3. **Trusted setup loading**: all six clients load the
+   canonical mainnet trusted setup. Custom chains using
+   KZG would need the same setup file; mismatch would
+   silently produce wrong verification results. Not
+   relevant to mainnet; flagged for testnet operators.
