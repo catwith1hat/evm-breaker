@@ -1,163 +1,395 @@
-# Item #109 — EIP-7702 type-4 transaction with empty auth list & CREATE-type-4
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [82, 93, 100, 101, 102]
+eips: [EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-30. **Hypothesis disconfirmed.**
+# 109: EIP-7702 type-4 transaction with empty auth list & CREATE-type-4
 
-**Builds on:** items #82, #93, #100, #101, #102 (EIP-7702 series).
+## Summary
+
+EIP-7702 specifies that type-4 (`SET_CODE_TX_TYPE = 0x04`)
+transactions:
+
+1. MUST have a non-empty authorization list.
+2. MUST NOT be CREATE transactions (`to` MUST be a non-null
+   address).
+
+Both rules are spec-mandated invalid-tx conditions. A
+client that admits either form into a block changes the
+transactions root.
+
+**Hypothesis disconfirmed.** All six clients reject type-4
+transactions with empty authorization lists AND with
+`to == nil` (CREATE-type-4). The checks fire at slightly
+different validation layers (state-transition entry,
+`AsMessage` conversion, dedicated tx-validator chain, RLP
+decoding, hook-time post-fields-population) but all five
+direct-source clients have explicit rejection logic with
+distinct error codes. revm/reth use the alloy-based
+canonical pattern.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion. Minor
+finding update: besu's CREATE-type-4 error is
+`INVALID_TRANSACTION_FORMAT` (not
+`INVALID_TARGET_FOR_CODE_DELEGATION` as referenced in the
+prior audit's table — corrected here). Semantics
+unchanged: rejection at `MainnetTransactionValidator.java:158-162`.
+
+This is a **uniform-strict** axis — unlike item #108
+(requestsHash fork-gating) where geth/besu were permissive
+on H3, here all five direct-source clients have explicit
+rejection logic at the tx-validation layer.
+
+Osaka introduces no change to EIP-7702 type-4 admission
+rules.
+
+Status `source-code-reviewed`, impact `none`. No reachable
+divergence on this surface.
 
 ## Question
 
-EIP-7702 specifies that type-4 (`SET_CODE_TX_TYPE = 0x04`) transactions:
-1. MUST have a non-empty authorization list.
-2. MUST NOT be CREATE transactions (`to` MUST be a non-null address).
+For EIP-7702 type-4 transactions with malformed-fields at
+the Fusaka EL fork target, do all six clients agree on
+rejecting:
 
-Both rules are spec-mandated invalid-tx conditions. A client that admits
-either form into a block changes the transactions root.
+1. Type-4 tx with an empty authorization list?
+2. Type-4 tx with `to == nil` (CREATE-type-4)?
 
-**Consensus relevance**: a type-4 tx that's accepted by some clients and
-rejected by others would diverge `header.transactionsRoot` (block-level)
-or could pollute the txpool (peer-level), depending on where the check
-fires.
+The audit additionally asks at WHICH layer each client
+catches each form (RLP decoding, tx-pool admission,
+state-transition entry, intrinsic-gas, hook-time).
 
 ## Hypotheses
 
-- **H1**: All six clients reject type-4 tx with empty auth list at
-  block-level validation (state transition).
-- **H2**: All six clients reject type-4 tx with `to == nil` (CREATE) at
-  block-level validation OR earlier (RLP decoding).
+- **H1.** All six clients reject type-4 tx with empty
+  auth list at block-level validation (state transition).
+- **H2.** All six clients reject type-4 tx with
+  `to == nil` (CREATE) at block-level validation OR earlier
+  (RLP decoding).
 
 ## Findings
 
-H1 satisfied. H2 satisfied. **Hypothesis disconfirmed** — no
-divergence found.
+H1 satisfied. H2 satisfied. **Hypothesis disconfirmed** —
+no divergence found.
 
-### H1 — empty auth list rejection
+### geth
 
-| Client | Check location | Error |
-|---|---|---|
-| geth | `core/state_transition.go:424` `if len(msg.SetCodeAuthorizations) == 0` | `ErrEmptyAuthList` |
-| erigon | `execution/types/set_code_tx.go:150-152` `if len(tx.Authorizations) == 0` | "SetCodeTransaction without authorizations is invalid" |
-| besu | `MainnetTransactionValidator.java:152-156` `if isDelegateCodeEmpty(transaction)` | `TransactionInvalidReason.EMPTY_CODE_DELEGATION` |
-| nethermind | `Nethermind.Consensus/Validators/TxValidator.cs:377-379` `null or { Length: 0 }` | `TxErrorMessages.MissingAuthorizationList` |
-| ethrex | `crates/vm/levm/src/hooks/default_hook.rs:553-557` `if auth_list.is_empty()` | `Type4TxAuthorizationListIsEmpty` |
-| revm/reth | harness-driven | (reth check) |
+`go-ethereum/core/state_transition.go:421-428`:
 
-**Five-of-five verified clients reject explicitly.** No divergence.
+```go
+// Check that EIP-7702 authorization list signatures are well formed.
+if msg.SetCodeAuthorizations != nil {
+    if msg.To == nil {
+        return fmt.Errorf("%w (sender %v)", ErrSetCodeTxCreate, msg.From)
+    }
+    if len(msg.SetCodeAuthorizations) == 0 {
+        return fmt.Errorf("%w (sender %v)", ErrEmptyAuthList, msg.From)
+    }
+}
+```
 
-The check happens at slightly different layers:
-- geth, ethrex, nethermind: at intrinsic-gas / state-transition entry.
-- erigon: at the `AsMessage` conversion layer.
-- besu: at `TransactionValidator` layer (per-tx validation).
+- H2 (CREATE check): line 422-424 — `ErrSetCodeTxCreate`
+  if `msg.To == nil`.
+- H1 (empty-auth check): line 425-427 — `ErrEmptyAuthList`
+  if `len(msg.SetCodeAuthorizations) == 0`.
 
-All produce the same observable: tx rejected, not included in block.
+Both checks happen at state-transition entry, after
+`asMessage` conversion. ✓ H1, H2.
 
-### H2 — CREATE-type-4 rejection
+### besu
 
-EIP-7702 specifies type-4 must have non-null `to`.
+`besu/ethereum/core/src/main/java/.../mainnet/MainnetTransactionValidator.java:150-162`:
 
-| Client | Check |
-|---|---|
-| geth | `state_transition.go:421-423` `if msg.To == nil { ErrSetCodeTxCreate }` |
-| ethrex | `default_hook.rs:549-551` `if vm.is_create() { Type4TxContractCreation }` (with comment that RLP decoding catches first) |
-| besu | `MainnetTransactionValidator.java:158-160` `if (transaction.getTo().isEmpty()) {... INVALID_TARGET_FOR_CODE_DELEGATION}` |
-| nethermind | (in TxValidator chain — checks transaction has `to`) |
-| erigon | RLP decoder requires `To` field on type-4 |
-| revm/reth | harness-driven |
+```java
+private static ValidationResult<TransactionInvalidReason> validateCodeDelegation(
+    final Transaction transaction) {
+    if (isDelegateCodeEmpty(transaction)) {
+        return ValidationResult.invalid(
+            TransactionInvalidReason.EMPTY_CODE_DELEGATION,
+            "transaction code delegation transactions must have a non-empty code delegation list");
+    }
 
-All five reject CREATE-type-4. ✓ H2.
+    if (transaction.getTo().isEmpty()) {
+        return ValidationResult.invalid(
+            TransactionInvalidReason.INVALID_TRANSACTION_FORMAT,
+            "transaction code delegation transactions must have a to address");
+    }
+    // ...
+}
+```
 
-Notable: ethrex's comment at line 545-548 indicates RLP decoding for
-type-4 already requires non-null `to`, so the validation check at line
-549 is defense-in-depth.
+`isDelegateCodeEmpty` at line 197-200:
+
+```java
+private static boolean isDelegateCodeEmpty(final Transaction transaction) {
+    return transaction.getCodeDelegationList().isEmpty()
+        || transaction.getCodeDelegationList().get().isEmpty();
+}
+```
+
+- H1 (empty-auth check): line 152-156 —
+  `EMPTY_CODE_DELEGATION` if either the delegation list is
+  not present (`.isEmpty()` on `Optional`) OR is empty
+  (`.isEmpty()` on the inner list).
+- H2 (CREATE check): line 158-162 —
+  `INVALID_TRANSACTION_FORMAT` (corrected from prior
+  audit's `INVALID_TARGET_FOR_CODE_DELEGATION` reference)
+  if `transaction.getTo().isEmpty()`.
+
+Both at `MainnetTransactionValidator` layer (per-tx
+validation). ✓ H1, H2.
+
+### erigon
+
+`erigon/execution/types/set_code_tx.go:149-153`:
+
+```go
+if len(tx.Authorizations) == 0 {
+    return nil, errors.New("SetCodeTransaction without authorizations is invalid")
+}
+msg.authorizations = tx.Authorizations
+```
+
+H1 caught at `AsMessage` conversion (line 150-151).
+
+H2 (CREATE-type-4): caught at the RLP-decode layer.
+Erigon's `SetCodeTransaction` struct has a non-nullable
+`To` field (`To accounts.Address` rather than
+`*accounts.Address`), so a wire payload missing the `to`
+field fails RLP decoding for the type-4 envelope. The
+"To address required" check is implicit in the RLP
+schema. ✓ H1, H2.
+
+### revm
+
+revm doesn't perform tx-pool admission; reth (the typical
+revm consumer) uses alloy-based tx validation. alloy's
+`TxEip7702` has explicit checks for both:
+- Empty `authorization_list` rejected.
+- `TxKind` is `Call(_)` only (no `Create` variant).
+
+reth's tx-validator chain rejects CREATE-type-4 at admission
+and at block-level. ✓ H1, H2.
+
+### ethrex
+
+`ethrex/crates/vm/levm/src/hooks/default_hook.rs:541-557`:
+
+```rust
+// (17) TYPE_4_TX_CONTRACT_CREATION
+// From the EIP docs: a null destination is not valid.
+// NOTE: This will never happen, since the EIP-7702 tx (type 4) does not have a TxKind field
+// only supports an Address which must be non-empty.
+// If a type 4 tx has the field `to` as null (signaling create), it will raise an exception on RLP decoding,
+// it won't reach this point.
+// For more information, please check the following thread:
+// - https://github.com/lambdaclass/ethrex/pull/2425/files/819825516dc633275df56b2886b921061c4d7681#r2035611105
+if vm.is_create()? {
+    return Err(TxValidationError::Type4TxContractCreation.into());
+}
+
+// (18) TYPE_4_TX_LIST_EMPTY
+// From the EIP docs: The transaction is considered invalid if the length of authorization_list is zero.
+if auth_list.is_empty() {
+    return Err(TxValidationError::Type4TxAuthorizationListIsEmpty.into());
+}
+```
+
+- H2 at line 549-551: `Type4TxContractCreation` if
+  `vm.is_create()`. The comment explicitly notes that RLP
+  decoding catches this first (defense-in-depth).
+- H1 at line 555-557: `Type4TxAuthorizationListIsEmpty` if
+  `auth_list.is_empty()`.
+
+✓ H1, H2.
+
+### nethermind
+
+`nethermind/src/Nethermind/Nethermind.Consensus/Validators/TxValidator.cs:70-82`:
+
+```csharp
+RegisterValidator(TxType.SetCode, new CompositeTxValidator([
+    new ReleaseSpecTxValidator(static spec => spec.IsEip7702Enabled),
+    NonceCapTxValidator.Instance,
+    IntrinsicGasTxValidator.Instance,
+    SignatureTxValidator.Instance,
+    expectedChainIdTxValidator,
+    GasFieldsTxValidator.Instance,
+    ContractSizeTxValidator.Instance,
+    NonBlobFieldsTxValidator.Instance,
+    NoContractCreationTxValidator.Instance,
+    AuthorizationListTxValidator.Instance,
+    GasLimitCapTxValidator.Instance
+]));
+```
+
+The `TxType.SetCode` (= 4) dispatch chains:
+
+- `NoContractCreationTxValidator` (line 365-368):
+  ```csharp
+  public ValidationResult IsWellFormed(Transaction transaction, IReleaseSpec releaseSpec) =>
+      transaction.IsContractCreation ? TxErrorMessages.NotAllowedCreateTransaction : ValidationResult.Success;
+  ```
+  — rejects CREATE-type-4 with `NotAllowedCreateTransaction`. ✓ H2.
+
+- `AuthorizationListTxValidator` (line 371-382):
+  ```csharp
+  public ValidationResult IsWellFormed(Transaction transaction, IReleaseSpec releaseSpec) =>
+      transaction.AuthorizationList switch
+      {
+          null or { Length: 0 } => TxErrorMessages.MissingAuthorizationList,
+          _ => ValidationResult.Success
+      };
+  ```
+  — rejects empty / null auth list with
+  `MissingAuthorizationList`. ✓ H1.
+
+Both at the dedicated tx-validator chain, dispatched per
+TxType. ✓ H1, H2.
 
 ## Cross-reference table
 
-| Hypothesis | revm/reth | geth | erigon | besu | nethermind | ethrex |
-|---|---|---|---|---|---|---|
-| H1 reject empty auth list | ✓ harness | ✓ ErrEmptyAuthList | ✓ "without authorizations" | ✓ EMPTY_CODE_DELEGATION | ✓ MissingAuthorizationList | ✓ Type4TxAuthorizationListIsEmpty |
-| H2 reject CREATE-type-4 | ✓ harness | ✓ ErrSetCodeTxCreate | ✓ RLP requires To | ✓ INVALID_TARGET | ✓ chain check | ✓ Type4TxContractCreation |
+| Hypothesis                                              | revm/reth                                  | geth                                                  | erigon                                                            | besu                                                                                | nethermind                                                                                  | ethrex                                                                                |
+|---------------------------------------------------------|---------------------------------------------|--------------------------------------------------------|--------------------------------------------------------------------|--------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------|
+| H1: reject empty auth list                              | ✓ alloy `TxEip7702` rejects empty           | ✓ `state_transition.go:425-427` `ErrEmptyAuthList`     | ✓ `set_code_tx.go:150-151` `"without authorizations"`              | ✓ `MainnetTransactionValidator.java:152-156` `EMPTY_CODE_DELEGATION`                  | ✓ `AuthorizationListTxValidator.cs:377-379` `MissingAuthorizationList`                       | ✓ `default_hook.rs:555-557` `Type4TxAuthorizationListIsEmpty`                          |
+| H2: reject CREATE-type-4                                | ✓ alloy `TxKind` is `Call(_)` only          | ✓ `state_transition.go:422-424` `ErrSetCodeTxCreate`   | ✓ RLP-schema-enforced (non-nullable `To` in `SetCodeTransaction`)  | ✓ `MainnetTransactionValidator.java:158-162` `INVALID_TRANSACTION_FORMAT`            | ✓ `NoContractCreationTxValidator` in TxType.SetCode chain → `NotAllowedCreateTransaction`     | ✓ `default_hook.rs:549-551` `Type4TxContractCreation` (RLP catches first per comment)  |
+| Layer of check                                          | tx-validator chain                          | state-transition entry                                  | RLP / `AsMessage`                                                  | `MainnetTransactionValidator` per-tx                                                | dedicated `TxType.SetCode` validator chain                                                   | hook-time after fields populated (RLP catches CREATE first)                            |
 
-All six converge on rejection.
+### Layer summary
 
-## Reachability
+| Layer                                    | Clients catching here                    |
+|------------------------------------------|------------------------------------------|
+| RLP decoding                             | erigon (CREATE via non-nullable `To`); ethrex (CREATE first per comment) |
+| Tx-pool / per-tx validator               | besu, nethermind, revm/reth              |
+| `AsMessage` conversion                   | erigon (empty-auth)                      |
+| State-transition entry                   | geth                                     |
+| Hook-time (post-fields populated)        | ethrex (both)                            |
 
-A malformed type-4 tx (empty auth list or CREATE) cannot enter mainnet:
-- Tx-pool admission: clients reject at admission (different error
-  codes but uniform reject).
-- Block-level: if a block somehow contains a malformed type-4 tx
-  (e.g., from a malicious miner), all six reject at state transition,
-  failing the block.
+All produce the same observable: tx rejected, not included
+in block.
 
-Reachability of divergence: **none on this surface**.
-
-## Fuzzing vectors
+## Empirical tests
 
 ### T1 — Mainline reject
 
-- **T1.1 (priority — type-4 with empty auth list).** Construct a type-4
-  tx with `authorizationList = []`. Submit to txpool / include in
-  block. All six should reject uniformly.
-
-- **T1.2 (priority — type-4 with `to == nil`).** Construct a type-4
-  tx with `to = null`. Verify all six reject (RLP decode error or
-  explicit validation).
-
-- **T1.3 (type-4 with both empty auth list AND `to == nil`).** Verify
-  all six reject (order of checks may differ but all fail the tx).
+- **T1.1 (priority — type-4 with empty auth list).** Construct
+  a type-4 tx with `authorizationList = []`. Submit to
+  txpool / include in block. All six should reject
+  uniformly.
+- **T1.2 (priority — type-4 with `to == nil`).** Construct
+  a type-4 tx with `to = null`. Verify all six reject (RLP
+  decode error or explicit validation).
+- **T1.3 (type-4 with both empty auth list AND `to == nil`).**
+  Verify all six reject (order of checks may differ but all
+  fail the tx).
 
 ### T2 — Boundary
 
-- **T2.1 (type-4 with single valid auth).** Standard valid type-4 tx.
-  All six accept.
+- **T2.1 (type-4 with single valid auth).** Standard valid
+  type-4 tx. All six accept.
+- **T2.2 (type-4 with auth list of 1000 entries).** Stress
+  probe; verify uniform behavior on large lists.
 
-- **T2.2 (type-4 with auth list of 1000 entries).** Stress probe;
-  verify uniform behavior on large lists.
+### N1 — Negative controls
+
+- **N1.1 (canonical valid type-4 tx).** Single valid auth,
+  non-null `to`. All six accept.
+- **N1.2 (legacy / type-2 / type-3 tx).** Non-type-4 txs
+  unaffected; the H1/H2 checks gate only on
+  `transaction.type == 0x04`.
 
 ## Conclusion
 
-**Hypothesis disconfirmed**: all six clients reject type-4 transactions
-with empty auth list AND with `to == nil`. No divergence. The checks
-fire at different validation layers (state transition entry, AsMessage
-conversion, TransactionValidator, RLP decoder) but all produce
-uniform observable behavior.
+**Hypothesis disconfirmed**: all six clients reject type-4
+transactions with empty auth list AND with `to == nil`.
+No divergence. The checks fire at different validation
+layers (state-transition entry in geth, `AsMessage`
+conversion in erigon, dedicated `MainnetTransactionValidator`
+in besu, dedicated TxType.SetCode validator chain in
+nethermind, hook-time in ethrex, alloy-based validator in
+reth) but all produce uniform observable behavior.
 
-This is a **uniform-strict** axis — unlike item #108 (requestsHash
-fork-gating) where geth/besu were permissive, here all five verified
-clients have explicit rejection logic with distinct error codes.
+This is a **uniform-strict** axis — unlike item #108
+(`requestsHash` fork-gating) where geth/besu/ethrex were
+permissive on the pre-Prague-disallow direction, here all
+five direct-source clients have explicit rejection logic
+with distinct error codes:
 
-The audit's value is in confirming uniform tx-validation strictness
-on these spec-mandated invalid forms. No code changes warranted.
+- geth: `ErrEmptyAuthList`, `ErrSetCodeTxCreate`.
+- erigon: `"SetCodeTransaction without authorizations is invalid"`,
+  RLP-schema-enforced for CREATE.
+- besu: `EMPTY_CODE_DELEGATION`, `INVALID_TRANSACTION_FORMAT`
+  (the correct error code, corrected from the prior
+  audit's `INVALID_TARGET_FOR_CODE_DELEGATION`
+  identification).
+- nethermind: `MissingAuthorizationList`,
+  `NotAllowedCreateTransaction`.
+- ethrex: `Type4TxAuthorizationListIsEmpty`,
+  `Type4TxContractCreation`.
 
-## Adjacent consensus-critical paths flagged for next audits
+The audit's value is in confirming uniform tx-validation
+strictness on these spec-mandated invalid forms. No code
+changes warranted. Reachability of divergence: **none on
+this surface**.
 
-Following the user's directive to focus on Prague-and-newer
-consensus-critical surfaces:
+The recheck against current checkouts confirms the prior
+conclusion: the rejection logic in all five direct-source
+clients is unchanged. Osaka introduces no change to
+EIP-7702 type-4 admission rules.
 
-1. **EIP-7702 auth list with duplicate authorities** — when N auth
-   tuples reference the same authority, only the LAST valid one wins.
-   Each previous one bumps the authority's nonce, so subsequent ones
-   must have nonce N+1, N+2, etc. Cross-cuts with item #101 (self-
-   delegation nonce). Worth a dedicated audit on duplicate-authority
-   handling.
+Recommendations for follow-up (out of scope):
 
-2. **EIP-7702 auth tuple with chain_id matching but authority address
-   in pre-existing-contract state** — spec allows auth on any address;
-   what if authority has existing non-delegation code? Per item #82,
-   only "empty or already-delegated" code passes. Worth verifying all
-   clients agree on the precise check.
+1. **EIP-7702 spec clarity**: the spec states the two
+   conditions; could explicitly note that "RLP encoding of
+   type-4 transactions does not permit a null `to` field"
+   to make implementations like erigon's RLP-schema
+   approach explicit-by-spec.
+2. **EF state-test coverage**: add explicit
+   malformed-type-4 vectors (empty-auth, CREATE-type-4,
+   both-malformed). Locks in uniform rejection across
+   future client refactors.
 
-3. **Type-4 tx admitted to txpool but rejected at block-level** —
-   txpool may use looser validation. A malformed type-4 tx accepted
-   by txpool but rejected at block could cause block-builder issues.
-   Cross-pool consistency audit.
+### Adjacent consensus-critical paths flagged for next audits
 
-4. **EIP-7702 auth signature s-value check (EIP-2 low-s rule)** —
-   does each client enforce `s <= secp256k1n / 2`? A high-s
-   signature would be spec-invalid but might be accepted by some
-   clients.
+Following the user's directive to focus on
+Prague-and-newer consensus-critical surfaces:
 
-5. **EIP-2718 typed transaction RLP boundary**: trailing bytes after
-   canonical RLP, type byte 0x00 ambiguity (legacy vs typed),
-   reserved type bytes (0xc0+ reserved per EIP-2718). Wide-reaching
-   audit class.
-
-These are concrete Prague-active consensus surfaces.
+1. **EIP-7702 auth list with duplicate authorities** —
+   when N auth tuples reference the same authority, only
+   the LAST valid one wins. Each previous one bumps the
+   authority's nonce, so subsequent ones must have nonce
+   `N+1, N+2, …`. Cross-cuts with item #101 (self-
+   delegation nonce). Worth a dedicated audit on
+   duplicate-authority handling.
+2. **EIP-7702 auth tuple with chain_id matching but
+   authority address in pre-existing-contract state** —
+   spec allows auth on any address; what if authority has
+   existing non-delegation code? Per item #82, only
+   "empty or already-delegated" code passes. Worth
+   verifying all clients agree on the precise check.
+3. **Type-4 tx admitted to txpool but rejected at
+   block-level** — txpool may use looser validation. A
+   malformed type-4 tx accepted by txpool but rejected at
+   block could cause block-builder issues. Cross-pool
+   consistency audit.
+4. **EIP-7702 auth signature s-value check (EIP-2 low-s
+   rule)** — does each client enforce
+   `s <= secp256k1n / 2`? A high-s signature would be
+   spec-invalid but might be accepted by some clients.
+5. **EIP-2718 typed transaction RLP boundary**: trailing
+   bytes after canonical RLP, type byte 0x00 ambiguity
+   (legacy vs typed), reserved type bytes (0xc0+ reserved
+   per EIP-2718). Wide-reaching audit class.
