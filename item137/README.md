@@ -1,63 +1,98 @@
-# Item #137 — EIP-2930 access list intrinsic gas cost at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [93, 133, 135]
+eips: [EIP-2929, EIP-2930]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.**
+# 137: EIP-2930 access list intrinsic gas cost at Prague
 
-**Builds on:** items #133 (EIP-7702 gas constants), #135
-(EIP-7702 authority warming).
+## Summary
 
-**Prague-active.** Direct intrinsic gas accounting impact on type-1
-(access-list), type-2 (dynamic-fee), type-3 (blob), and type-4
-(set-code) transactions.
+EIP-2930 adds two intrinsic-gas constants for access-list entries:
+
+- `ACCESS_LIST_ADDRESS_COST = 2400` per address.
+- `ACCESS_LIST_STORAGE_KEY_COST = 1900` per storage key.
+
+Each typed transaction (type-1 / 2 / 3 / 4) carrying an access list
+adds `2400 · num_addresses + 1900 · num_storage_keys` to its
+intrinsic gas charge, in exchange for pre-warming those entries
+under the EIP-2929 access-tracking rules. Any divergence in the
+two constants — or in the iteration that flattens
+addresses-with-storage-keys into the cost formula — produces
+different intrinsic gas across clients on the same tx, splitting
+the chain on every typed tx with an access list.
+
+All six audited clients (Fusaka checkouts) carry byte-identical
+constants and apply the formula identically at the intrinsic-gas
+step. Hypothesis disconfirmed.
 
 ## Question
 
-Per EIP-2930:
-- `ACCESS_LIST_ADDRESS_COST = 2400` gas per address.
-- `ACCESS_LIST_STORAGE_KEY_COST = 1900` gas per storage key.
+Per EIP-2930 (Berlin):
 
-Each typed tx (1/2/3/4) with an access list adds:
 ```
-tx_access_list_gas = 2400 * num_addresses + 1900 * num_storage_keys
+tx_access_list_gas =
+    ACCESS_LIST_ADDRESS_COST     · num_addresses
+  + ACCESS_LIST_STORAGE_KEY_COST · num_storage_keys
 ```
 
-This is added to intrinsic gas. The access list pre-warms the
-addresses and storage slots for EIP-2929 access tracking.
+with `ACCESS_LIST_ADDRESS_COST = 2400` and
+`ACCESS_LIST_STORAGE_KEY_COST = 1900`. The cost is added to the
+transaction's intrinsic gas; the access-list entries pre-warm the
+addresses and storage slots so subsequent EIP-2929 cold-access
+charges (2600 / 2100) are avoided in execution.
 
-The S37 hypothesis: *Implementations may differ in (1) the
-constants, (2) when the cost applies (intrinsic vs first-touch), or
-(3) whether nested storage keys per address are charged correctly.*
+EIP-2930 access lists are admissible in **every** typed tx variant:
 
-**Consensus relevance**: a divergence in either constant causes tx
-intrinsic gas to differ → state divergence on every typed tx with
-an access list.
+- **Type-1 (EIP-2930)** — the original access-list type; carries
+  only an access list.
+- **Type-2 (EIP-1559)** — adds dynamic-fee fields plus the access
+  list.
+- **Type-3 (EIP-4844)** — blob tx with access list.
+- **Type-4 (EIP-7702)** — set-code tx with access list **and**
+  authorization list (gas-charged separately per #133).
+
+The research question covers (a) the two constant values, (b)
+when the cost applies (intrinsic vs first-touch), (c) whether the
+nested `(address → keys[])` iteration counts each storage key
+once, and (d) overflow handling for very large access lists.
+
+Consensus relevance: a divergence in either constant produces
+different intrinsic gas → different gas refund (or out-of-gas)
+post-tx → state-root divergence on every typed tx with an access
+list.
 
 ## Hypotheses
 
 - **H1.** All six have `ACCESS_LIST_ADDRESS_COST = 2400`.
 - **H2.** All six have `ACCESS_LIST_STORAGE_KEY_COST = 1900`.
-- **H3.** All six charge cost at intrinsic gas time (not at first
-  touch).
-- **H4.** All six iterate per-address × per-storage-key correctly
-  (the cost is `2400 + 1900 * keys` per address entry).
+- **H3.** All six charge the cost at intrinsic-gas time (not at
+  first touch).
+- **H4.** All six iterate the access list's nested
+  `(address, [keys])` structure correctly: `2400 + 1900 · len(keys)`
+  per address entry, summed across all entries.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence.**
+### geth
 
-### Constants verification (H1, H2)
+Constants at `params/protocol_params.go:100-101`:
 
-| Client | ACCESS_LIST_ADDRESS_COST | ACCESS_LIST_STORAGE_KEY_COST |
-|---|---|---|
-| revm/reth | 2400 (`gas.rs:88 ACCESS_LIST_ADDRESS`) | 1900 (`gas.rs:90 ACCESS_LIST_STORAGE_KEY`) |
-| geth | 2400 (`protocol_params.go:100 TxAccessListAddressGas`) | 1900 (`protocol_params.go:101 TxAccessListStorageKeyGas`) |
-| erigon | 2400 (`protocol.go:99 TxAccessListAddressGas`) | 1900 (`protocol.go:100 TxAccessListStorageKeyGas`) |
-| besu | 2400 (`BerlinGasCalculator.java:44 ACCESS_LIST_ADDRESS_COST`) | 1900 (`ACCESS_LIST_STORAGE_COST`) |
-| nethermind | 2400 (`GasCostOf.cs:65 AccessAccountListEntry`) | 1900 (`GasCostOf.cs:66 AccessStorageListEntry`) |
-| ethrex | 2400 (`gas_cost.rs:186 ACCESS_LIST_ADDRESS_COST`) | 1900 (`gas_cost.rs:185 ACCESS_LIST_STORAGE_KEY_COST`) |
+```go
+TxAccessListAddressGas    uint64 = 2400  // Per address specified in EIP 2930 access list
+TxAccessListStorageKeyGas uint64 = 1900  // Per storage key specified in EIP 2930 access list
+```
 
-All six byte-equivalent.
-
-### geth (`core/state_transition.go:109-111`)
+Intrinsic gas at `core/state_transition.go:109-112` (in
+`IntrinsicGas`):
 
 ```go
 if accessList != nil {
@@ -66,15 +101,24 @@ if accessList != nil {
 }
 ```
 
-`accessList.StorageKeys()` sums storage keys across all addresses. ✓
-H1, H2, H3, H4.
+`accessList.StorageKeys()` is the helper that flattens nested
+`(address, [keys])` entries into a single storage-key total. Plain
+`uint64` multiplication; overflow at this width is not reachable
+under canonical inputs (the access list is bounded by tx-size
+limits long before `2^64 / 2400` addresses fit). ✓ H1, H2, H3, H4.
 
-### erigon (`mdgas/intrinsic_gas.go`)
+### besu
 
-Same pattern. Counts addresses and total storage keys, multiplies by
-constants. ✓
+Constants at
+`evm/.../gascalculator/BerlinGasCalculator.java:44, 47`:
 
-### besu (`BerlinGasCalculator.java:88-90`)
+```java
+private static final long ACCESS_LIST_ADDRESS_COST = 2400L;
+// …
+protected static final long ACCESS_LIST_STORAGE_COST = 1900L;
+```
+
+Formula at `BerlinGasCalculator.java:87-90`:
 
 ```java
 @Override
@@ -83,87 +127,254 @@ public long accessListGasCost(final int addresses, final int storageSlots) {
 }
 ```
 
-Direct formula. ✓ H1, H2.
+Inherited unchanged through every later fork's `GasCalculator`
+(Cancun, Prague, Amsterdam) — the constants and formula don't
+change post-Berlin. ✓ H1, H2, H3, H4.
 
-### nethermind
+### erigon
 
-Per `IntrinsicGasCalculator` (or equivalent), iterates access list
-entries summing per-address + per-key costs. Same formula. ✓
+Constants at `execution/protocol/params/protocol.go:99-100`:
 
-### ethrex (`crates/vm/levm/src/utils.rs:485-502`)
+```go
+TxAccessListAddressGas    uint64 = 2400 // Per address specified in EIP 2930 access list
+TxAccessListStorageKeyGas uint64 = 1900 // Per storage key specified in EIP 2930 access list
+```
 
-```rust
-let mut access_lists_cost: u64 = 0;
-for (_, keys) in self.tx.access_list() {
-    access_lists_cost = access_lists_cost.checked_add(ACCESS_LIST_ADDRESS_COST)?;
-    for _ in keys {
-        access_lists_cost = access_lists_cost.checked_add(ACCESS_LIST_STORAGE_KEY_COST)?;
+Intrinsic gas at `execution/protocol/mdgas/intrinsic_gas.go:129-147`:
+
+```go
+if args.AccessListLen > 0 {
+    product, overflow := math.SafeMul(args.AccessListLen, params.TxAccessListAddressGas)
+    if overflow {
+        return IntrinsicGasCalcResult{}, true
+    }
+    result.RegularGas, overflow = math.SafeAdd(result.RegularGas, product)
+    if overflow {
+        return IntrinsicGasCalcResult{}, true
+    }
+
+    product, overflow = math.SafeMul(args.StorageKeysLen, params.TxAccessListStorageKeyGas)
+    if overflow {
+        return IntrinsicGasCalcResult{}, true
+    }
+    result.RegularGas, overflow = math.SafeAdd(result.RegularGas, product)
+    if overflow {
+        return IntrinsicGasCalcResult{}, true
     }
 }
 ```
 
-Iterates per-address and per-key. Same total. ✓ H1, H2, H3, H4.
+Unlike geth, erigon uses explicit `math.SafeMul` /
+`math.SafeAdd` overflow checks at every step. ✓ H1, H2, H3, H4.
 
-### revm (`crates/context/interface/src/cfg/gas_params.rs:286-288`)
+### revm
 
-Constants registered in gas params table; access list cost computed
-at intrinsic time.
+Constants at `crates/context/interface/src/cfg/gas.rs:244, 246`:
 
 ```rust
-table[GasId::tx_access_list_address_cost().as_usize()] = gas::ACCESS_LIST_ADDRESS;  // 2400
-table[GasId::tx_access_list_storage_key_cost().as_usize()] = gas::ACCESS_LIST_STORAGE_KEY;  // 1900
+pub const ACCESS_LIST_ADDRESS:     u64 = 2400;
+// …
+pub const ACCESS_LIST_STORAGE_KEY: u64 = 1900;
 ```
 
-Same formula. ✓
+Wired into the gas-params table at
+`crates/context/interface/src/cfg/gas_params.rs:277-279`:
 
-## Cross-cuts
+```rust
+table[GasId::tx_access_list_address_cost().as_usize()] = gas::ACCESS_LIST_ADDRESS;
+table[GasId::tx_access_list_storage_key_cost().as_usize()] =
+    gas::ACCESS_LIST_STORAGE_KEY;
+```
 
-### with #135 (EIP-7702 authority warming)
+Doc-comment example at `gas_params.rs:804`:
 
-EIP-7702 type-4 txs can have BOTH an access list AND an auth list:
-- Access list: pays `2400 * addresses + 1900 * keys` intrinsic.
-- Auth list: pays `25000 * len(authList)` intrinsic (per #133).
+```rust
+// assert_eq!(cost, 2 * 2400 + 5 * 1900); // 2 * ACCESS_LIST_ADDRESS + 5 * ACCESS_LIST_STORAGE_KEY
+```
 
-These are summed independently. No interaction effect.
+The access-list iteration sums `2400 · addresses + 1900 · keys`
+through the gas-params table accessor. ✓ H1, H2, H3, H4.
 
-### with #93 (EIP-7623 floor cost on type-4)
+### ethrex
 
-EIP-7623 floor cost is independent of access list cost. The floor
-applies post-execution as a maximum-of-(spent, floor). Access list
-cost contributes to "spent" but not to "floor".
+Constants at `crates/vm/levm/src/gas_cost.rs:185-186`:
 
-Per #93 audit: all six clients use calldata tokens only for floor
-(not access list addresses).
+```rust
+pub const ACCESS_LIST_STORAGE_KEY_COST: u64 = 1900;
+pub const ACCESS_LIST_ADDRESS_COST:     u64 = 2400;
+```
 
-## Fuzzing vectors
+Iteration at `crates/vm/levm/src/utils.rs:489-502`:
 
-### T1 — Mainline canonical
+```rust
+// Access List Cost
+let mut access_lists_cost: u64 = 0;
+for (_, keys) in self.tx.access_list() {
+    access_lists_cost = access_lists_cost
+        .checked_add(ACCESS_LIST_ADDRESS_COST)
+        .ok_or(OutOfGas)?;
+    for _ in keys {
+        access_lists_cost = access_lists_cost
+            .checked_add(ACCESS_LIST_STORAGE_KEY_COST)
+            .ok_or(OutOfGas)?;
+    }
+}
 
-- **T1.1 (priority — type-2 tx with 1 address + 5 keys access list).**
-  Cost = 2400 + 5 × 1900 = 11900. All six match.
+regular_gas = regular_gas.checked_add(access_lists_cost).ok_or(OutOfGas)?;
+```
 
-- **T1.2 (type-3 tx with 10 addresses + 50 keys).** Cost = 24000 +
-  95000 = 119000. All six.
+Unrolled per-address and per-key with `checked_add` overflow
+checks. Functionally equivalent to `2400 · addresses + 1900 · keys`
+but iteration-based. ✓ H1, H2, H3, H4.
 
-### T2 — Adversarial probes
+### nethermind
 
-- **T2.1 (large access list).** 1000 addresses × 100 keys each.
-  Cost = 2.4M + 190M = 192.4M gas. Verify no overflow (within u64).
+Constants at `Nethermind.Core/GasCostOf.cs:65-66`:
+
+```csharp
+public const long AccessAccountListEntry = 2400; // eip-2930
+public const long AccessStorageListEntry = 1900; // eip-2930
+```
+
+Formula at `Nethermind.Evm/GasPolicy/IGasPolicy.cs:396-410`
+(`AccessListCost`):
+
+```csharp
+public static long AccessListCost(Transaction transaction, IReleaseSpec spec, long floorTokensInAccessList)
+{
+    AccessList? accessList = transaction.AccessList;
+    if (accessList is null) return 0;
+
+    if (!spec.UseTxAccessLists)
+    {
+        ThrowInvalidDataException(spec);
+    }
+
+    (int addressesCount, int storageKeysCount) = accessList.Count;
+    return addressesCount * GasCostOf.AccessAccountListEntry
+        + storageKeysCount * GasCostOf.AccessStorageListEntry
+        + spec.GasCosts.TotalCostFloorPerToken * floorTokensInAccessList;
+}
+```
+
+Note nethermind's API folds the **EIP-7623 floor token
+contribution from the access-list bytes** (`floorTokensInAccessList ·
+TotalCostFloorPerToken`) into the same return value. This is a
+nethermind-specific convenience — the EIP-2930 charge proper is
+still `addresses · 2400 + storageKeys · 1900`; the EIP-7623 floor
+contribution is computed independently from the access-list RLP
+bytes (cross-cut with item #93). The arithmetic is correct: the
+two charges sum into the intrinsic gas, just inside one helper
+rather than two. ✓ H1, H2, H3, H4.
+
+## Cross-reference table
+
+| Client | `ACCESS_LIST_ADDRESS_COST` | `ACCESS_LIST_STORAGE_KEY_COST` | Where charged | Iteration | Overflow check |
+|---|---|---|---|---|---|
+| geth       | 2400 (`TxAccessListAddressGas`)         | 1900 (`TxAccessListStorageKeyGas`)         | intrinsic at `state_transition.go:109-112` | flat: `len * 2400 + StorageKeys() * 1900` | none (uint64 wide enough for canonical inputs) |
+| besu       | 2400 (`ACCESS_LIST_ADDRESS_COST`)       | 1900 (`ACCESS_LIST_STORAGE_COST`)          | intrinsic via `accessListGasCost` (`BerlinGasCalculator.java:87-90`) | helper takes pre-counted `(addresses, storageSlots)` | type-checked `long` arithmetic |
+| erigon     | 2400 (`TxAccessListAddressGas`)         | 1900 (`TxAccessListStorageKeyGas`)         | intrinsic at `intrinsic_gas.go:129-147` | flat: pre-counted lengths × constants | explicit `math.SafeMul` / `SafeAdd` |
+| revm       | 2400 (`ACCESS_LIST_ADDRESS`)            | 1900 (`ACCESS_LIST_STORAGE_KEY`)           | intrinsic via gas-params table | gas-params table sum | U64 with checked arithmetic |
+| ethrex     | 2400 (`ACCESS_LIST_ADDRESS_COST`)       | 1900 (`ACCESS_LIST_STORAGE_KEY_COST`)      | intrinsic at `utils.rs:489-502` | nested per-address/per-key loop | `checked_add` returning `OutOfGas` |
+| nethermind | 2400 (`AccessAccountListEntry`)         | 1900 (`AccessStorageListEntry`)            | intrinsic via `IGasPolicy.AccessListCost` | flat: pre-counted `(addresses, storageKeys)` (folds EIP-7623 floor) | `long` arithmetic |
+
+All six byte-equivalent on the constants and the per-address +
+per-key formula. The iteration pattern varies (flat
+pre-count × constant vs nested loop) but produces the same total.
+
+### Cross-cuts
+
+- **Item #93 (EIP-7623 floor cost on type-4 calldata)**: the
+  EIP-7623 floor is computed from calldata tokens; access-list
+  bytes contribute *as RLP-encoded tx data* to the floor token
+  count, not via the EIP-2930 address+storage charges. nethermind
+  folds both into one `AccessListCost` helper (line 409); the
+  other five compute them separately. Algebraic outcome is
+  identical — both audits independently confirmed.
+- **Item #133 (EIP-7702 PER_AUTH_BASE_COST / PER_EMPTY_ACCOUNT_COST)**:
+  type-4 txs charge access-list intrinsic (this audit) **plus**
+  `PER_EMPTY_ACCOUNT_COST · len(authList)` (item #133). The two
+  charges are independent; the access list pre-warms addresses
+  via EIP-2929, the auth list pre-warms authorities via EIP-7702
+  step 4 (item #135). No interaction.
+- **Item #135 (EIP-7702 authority warming)**: type-4 txs warm
+  access-list addresses **at intrinsic-gas time** (via this
+  audit's mechanism) **and** warm auth-list authorities **at
+  step-4 of auth-list processing** (via item #135's mechanism).
+  Independent paths.
+
+## Empirical tests
+
+### F1 — Mainline canonical
+
+- **F1.1** *(priority — type-2 tx with 1 address + 5 keys)*.
+  - **Pre-state:** Sender with sufficient balance; type-2 tx
+    skeleton.
+  - **Trigger:** Tx access list `[(addr, [k1, k2, k3, k4, k5])]`.
+  - **Per-client expected outcome:** Intrinsic adder = `2400 + 5 ·
+    1900 = 11 900`. All six clients produce identical intrinsic
+    gas.
+  - **Divergence claim:** none expected.
+
+- **F1.2** *(type-3 tx with 10 addresses × 50 keys total)*.
+  Intrinsic adder = `10 · 2400 + 50 · 1900 = 24 000 + 95 000 =
+  119 000`. All six.
+
+- **F1.3** *(type-1 tx with empty access list `[]`)*. Intrinsic
+  adder = 0. All six.
+
+### F2 — Adversarial / edge cases
+
+- **F2.1** *(priority — large access list)*.
+  - **Pre-state:** Sender with large balance.
+  - **Trigger:** Type-2 tx with 1000 addresses × 100 storage
+    keys each (= 100 000 total keys).
+  - **Per-client expected outcome:** Intrinsic adder = `1000 ·
+    2400 + 100 000 · 1900 = 2 400 000 + 190 000 000 = 192 400 000`
+    gas — well within u64 / `long`. All six accept.
+  - **Divergence claim:** none expected.
+
+- **F2.2** *(type-1 tx with one address, zero keys)*. Adder =
+  `2400 + 0 = 2400`. All six. Edge case: an address with no keys
+  still costs the per-address constant.
+
+- **F2.3** *(type-1 tx with same address listed twice with
+  different keys)*. Per spec, both entries count — there's no
+  deduplication at intrinsic-gas time. Each `(address, keys)`
+  tuple pays `2400 + 1900 · len(keys)`. The duplicated address
+  is double-warmed (idempotent in the EIP-2929 access set, so the
+  second warming is a no-op for execution-time gas).
+
+### F3 — Cross-tx-type parity
+
+- **F3.1** *(same access list across type-1 / 2 / 3 / 4)*. Build
+  an identical access list and submit it in each typed tx
+  variant. The EIP-2930 intrinsic adder is identical across all
+  four types — the type byte changes but the access-list cost
+  does not. All six clients produce the same EIP-2930 charge for
+  the same access list across all four typed variants.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients implement EIP-2930
-access list intrinsic gas costs uniformly with constants 2400 / 1900.
+**Hypothesis disconfirmed across H1–H4.** All six clients carry
+byte-identical EIP-2930 constants (2400 / 1900) and apply the
+formula `2400 · addresses + 1900 · storage_keys` at the
+intrinsic-gas step. The iteration shape varies (flat pre-counted
+lengths × constants vs nested loop with `checked_add`) but the
+total is identical.
 
-This is mature Berlin-introduced functionality (~3 years live by
-Prague timing). No divergences detected. Cross-cuts with EIP-7702
-type-4 access list (#135) and EIP-7623 floor (#93) confirm
-independence.
+EIP-2930 has been mainnet-active since Berlin (April 2021, ~4
+years before the Prague target), so this is a mature subsystem
+with widely-shared test vectors. nethermind folds the EIP-7623
+floor-token contribution from access-list bytes into the same
+`AccessListCost` helper — a cosmetic packaging difference, not a
+divergence; the underlying EIP-2930 and EIP-7623 charges remain
+algebraically separate.
 
-No code changes warranted.
-
-## Adjacent untouched Prague-active consensus paths
-
-1. **Tx-pool blob admission cap** — proposer-side.
-2. **secp256k1 curve edge cases** — out of pure consensus.
-3. **EIP-7928 (Amsterdam) Block Access List** — future audit.
+Cross-cuts with #93 (EIP-7623 floor), #133 (EIP-7702 auth-list
+gas), and #135 (authority warming) confirm that the EIP-2930
+access-list cost composes cleanly with the other Prague-active
+intrinsic-gas additions. No code changes warranted. F1.1 (1
+address + 5 keys, 11 900 gas) gives the simplest cross-client
+verification target; F2.3 (duplicate address with different keys)
+exercises the no-deduplication-at-intrinsic-time rule.
