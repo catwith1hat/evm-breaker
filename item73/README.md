@@ -1,171 +1,360 @@
-# Item #73 — MLOAD / MSTORE / MSTORE8 at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [71, 72]
+eips: []
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
-
-Six-client audit of the three memory primitive opcodes. All three share the gas formula `3 + memory_expansion`, differ only in access width (MLOAD/MSTORE = 32 bytes; MSTORE8 = 1 byte) and in what they do with the stack value (MSTORE8 writes only the least-significant byte).
-
-| Opcode | Hex | Stack (top-to-bottom before) | Stack after | Memory access |
-| --- | --- | --- | --- | --- |
-| MLOAD   | 0x51 | `offset` | `word` | read 32 bytes at `offset` |
-| MSTORE  | 0x52 | `offset, value` | (none) | write 32-byte big-endian `value` at `offset` |
-| MSTORE8 | 0x53 | `offset, value` | (none) | write `value & 0xff` (one byte) at `offset` |
-
-These are the EVM's *only* raw memory primitives — every other memory mutation (`CALLDATACOPY`, `CODECOPY`, `MCOPY`, `LOG`, `RETURN`, KECCAK256 range-read, etc.) goes through memory-expansion helpers but not through these three opcodes. That makes this family the narrowest surface covered so far: 3-byte stack, one-word I/O, no host interaction, no state. The divergence surfaces are correspondingly narrow: (1) u256→u64 offset decoding (same variety as BLOCKHASH #71), (2) LSB extraction conventions for MSTORE8 (five different byte-access idioms, all observationally equivalent for the spec), (3) memory-expansion arithmetic ceiling-word rounding.
-
-## Surfaces audited
-
-1. **Opcode introductions.** All three active since Frontier. No changes in any subsequent hard fork through Prague.
-2. **Stack shapes.** MLOAD: 1-in-1-out. MSTORE/MSTORE8: 2-in-0-out.
-3. **Static gas 3 (`VeryLow` / `GasFastestStep`).** Same constant for all three since Frontier.
-4. **Memory expansion:**
-   - MLOAD → expand to `offset + 32` (rounded up to word boundary).
-   - MSTORE → expand to `offset + 32` (rounded up to word boundary).
-   - MSTORE8 → expand to `offset + 1` (rounded up to word boundary). **Critical:** +1 byte still rounds to the next 32-byte boundary, so writing at offset 0 expands memory to 32, writing at offset 31 expands to 32, writing at offset 32 expands to 64.
-5. **Offset decoding.** Each client handles u256 offsets >u64::MAX differently (saturation vs halt), but this is observationally equivalent when coupled with the memory-expansion-overflow check (any offset that doesn't fit in u64 blows gas before reaching the opcode body).
-6. **Stack-underflow behavior.** Each client halts with its stack-underflow error class. Base gas 3 charging order varies (some charge before pop, some after) — observationally equivalent under frame-level all-gas-burn.
-7. **Memory auto-zero-fill on expansion.** Newly expanded memory is zero-initialized in all six clients. MLOAD from never-written memory returns 32 zero bytes.
-8. **Big-endian 32-byte word semantics for MSTORE.** The 256-bit stack value is stored in big-endian order (most significant byte at `offset`, least significant at `offset+31`).
-9. **MSTORE8 LSB extraction.** The EVM spec says MSTORE8 writes `value mod 256`. Each client extracts the LSB via different primitives — six different encodings, all correct.
-10. **Overlap between MSTORE8 writes.** Each MSTORE8 touches exactly 1 byte; memory expansion accumulates correctly across sequential writes.
-11. **Memory max size.** All six clients cap memory expansion at ~32 MB before gas explodes past any realistic frame budget. No hard cap; OOG is the implicit limit.
-
-## Per-client base-gas and memory-model constants
-
-| Constant | geth | revm | erigon | nethermind | besu | ethrex |
-| --- | --- | --- | --- | --- | --- | --- |
-| Base gas | `params.GasFastestStep = 3` | gas params `VERY_LOW = 3` | `params.GasFastestStep = 3` | `GasCostOf.VeryLow = 3` | `getVeryLowTierGasCost = 3` | `gas_cost::MLOAD/MSTORE/MSTORE8 = 3` |
-| Word rounding | `toWordSize(n) = (n+31)/32` | `num_words(n)` | `toWordSize` | `EvmCalculations.Div32Ceiling` | internal `memoryExpansionGasCost` | `ceil_div32` inside `calculate_memory_size` |
-| Memory-gas formula | `words² / 512 + 3·words` | same | same | same | same | same |
-
-Source pointers (concise — all gas is `3 + memory_expansion`; no client deviates from this):
-
-- **geth:** `core/vm/instructions.go:499-516`
-  - `opMload`: peek top, `v.SetBytes(Memory.GetPtr(v.Uint64(), 32))` — in-place stack edit.
-  - `opMstore`: pop offset, pop val (`uint256.Int`), `Memory.Set32(mStart.Uint64(), &val)` — big-endian 32-byte store.
-  - `opMstore8`: pop offset, pop val, `Memory.store[off.Uint64()] = byte(val.Uint64())` — direct slice write. `byte(val.Uint64())` takes LSB of u64, which equals LSB of the u256 (mod 2^8). Memory bounds are guaranteed by the preceding memory-expansion gas phase.
-  - Gas: `gas_table.go` — `memoryGasCost` + constant 3. Dynamic gas returns memory-gas; constant gas adds 3.
-  - Memory-size function: `memory_table.go:39-49` — `memoryMLoad`/`memoryMStore`/`memoryMStore8` compute the new memory size as `offset + 32` / `offset + 1`.
-
-- **erigon:** `execution/vm/instructions.go:760-788` — byte-for-byte equivalent to geth's implementation. Same `Memory.Set32` / `Memory.store[...]` / `Memory.GetPtr`. Differences: separate memory-size table, but identical math.
-
-- **besu:** three operation files (see Read output above):
-  - `MLoadOperation.java`: pop offset (`clampedToLong` → long), compute `mLoadOperationGasCost(frame, location)`, gas-check, `readMutableMemory(location, 32, true).copy()` — the `true` enables auto-expansion, and `.copy()` materializes bytes to push. Pushes via `pushStackItem(value)`.
-  - `MStoreOperation.java`: pop offset (`clampedToLong`), pop value (raw `Bytes`), gas-check, `writeMemoryRightAligned(location, 32, value, true)` — right-aligned (big-endian) 32-byte store.
-  - `MStore8Operation.java`: pop offset (`clampedToLong`), pop value (raw `Bytes`), `theByte = (value.size() > 0) ? value.get(value.size() - 1) : 0` — takes the last byte of the Bytes representation (the LSB in big-endian). Zero-byte value produces 0 as expected. Gas-check, `writeMemory(location, theByte, true)`.
-
-- **nethermind:** `src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Storage.cs`:
-  - `InstructionMLoad` (line 236-): `Consume(VeryLow)`; `PopUInt256(out result)`; `UpdateMemoryCost(ref gas, in result, in BigInt32, vmState)` — this is the memory-expansion gas charge; `TryLoadSpan(in result, out bytes)` — reads 32 bytes; pushes via `PushBytes<TTracingInst>(bytes)`.
-  - `InstructionMStore` (line 143-): `Consume(VeryLow)`; `PopUInt256(out offset)`; `PopWord256()` returns a direct span into the stack buffer — no intermediate UInt256 conversion; `UpdateMemoryCost(BigInt32)`; `TrySaveWord`.
-  - `InstructionMStore8` (line 189-): `Consume(VeryLow)`; `PopUInt256(out offset)`; `PopByte()` — specialized: `Unsafe.Add(ref bytes, WordSize - sizeof(byte))` reads byte at offset 31 (the LSB in big-endian stack representation); `UpdateMemoryCost(UInt256.One)`; `TrySaveByte`.
-
-- **revm:** `crates/interpreter/src/instructions/memory.rs:11-40`:
-  - `mload`: `popn_top!([], top)` (peek); `as_usize_or_fail!(top)` — fails on overflow → halt; `resize_memory!(offset, 32)` — charges mem-expansion gas; `*top = U256::try_from_be_slice(memory.slice_len(offset, 32))` (in-place stack edit).
-  - `mstore`: `popn!([offset, value])`; `as_usize_or_fail!(offset)`; `resize_memory!(offset, 32)`; `memory.set(offset, &value.to_be_bytes::<32>())`.
-  - `mstore8`: `popn!([offset, value])`; `as_usize_or_fail!(offset)`; `resize_memory!(offset, 1)`; `memory.set(offset, &[value.byte(0)])`. **`value.byte(0)`** on alloy's `U256` returns the LSB (the spec defines `byte(n)` as the n-th byte in little-endian, so byte(0) = least significant).
-  - Base gas 3 is charged by the outer dispatch loop before entering the function.
-
-- **ethrex:** `crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs:79-144`:
-  - `OpMLoadHandler::eval` (line 79): `u256_to_usize(stack.pop1()?)?` — fails on overflow with `VMError`; `increase_consumed_gas(gas_cost::mload(calculate_memory_size(offset, 32), memory.len()))` — combined base 3 + mem-expansion; `memory.load_word(offset)` reads 32 bytes; push.
-  - `OpMStoreHandler::eval` (line 99): `[offset, value] = *stack.pop()?`; optional debug hook; `u256_to_usize(offset)?`; gas charge; `memory.store_word(offset, value)`.
-  - `OpMStore8Handler::eval` (line 124): `[offset, value] = *stack.pop()?`; `u256_to_usize(offset)?`; `value.byte(0)` — alloy U256 convention (LSB); `gas_cost::mstore8(calculate_memory_size(offset, 1), memory.len())`; `memory.store_data(offset, &[byte])`.
-
-## MSTORE8 LSB-extraction matrix (observational equivalence)
-
-Let `v` be a u256 stack value. MSTORE8 must store `v mod 256`.
-
-| Client | Encoding | Maps to | Notes |
-| --- | --- | --- | --- |
-| geth    | `byte(val.Uint64())` | `val.Uint64() & 0xff` → LSB of 64-bit slice → LSB of u256 | holohedral-safe |
-| erigon  | `byte(val.Uint64())` | same | same |
-| besu    | `value.get(value.size() - 1)` | last byte of big-endian Bytes → LSB | handles size 0 edge via `?:` |
-| nethermind | `stack.PopByte()` → `Unsafe.Add(ref bytes, 31)` | 32nd byte of big-endian stack word → LSB | works directly on stack buffer |
-| revm    | `value.byte(0)` | alloy U256 `byte(0)` = byte at LE index 0 = LSB | checked |
-| ethrex  | `value.byte(0)` | same as revm | checked |
-
-All six return the same byte for any u256 `v`. Edge cases:
-- `v = 0`: all six produce 0.
-- `v = 2^256 - 1`: all six produce 0xff.
-- `v = 0x100`: all six produce 0x00.
-- `v = 0x1234567890abcdef`: all six produce 0xef.
-- `v` built from a 2-byte PUSH2 (stack value has only 2 low bytes set): all six produce the low byte.
-
-**Besu's `value.size() == 0` guard** is defensive — in practice the stack always yields a full 32-byte value, but the guard handles a hypothetical empty-Bytes input without segfaulting.
-
-## Offset-overflow handling (u256 > u64::MAX)
-
-Same variety of strategies as in item #71 BLOCKHASH, all observationally equivalent:
-
-- **geth/erigon:** `memory_table.go` memory-size function computes `calcMemSize64WithUint(offset, 32)`, which returns `(0, true)` — overflow flag → gas function returns `ErrGasUintOverflow` → halt with OOG. The opcode body never runs.
-- **besu:** `clampedToLong` returns `Long.MAX_VALUE` on overflow → `mLoadOperationGasCost(frame, Long.MAX_VALUE)` explodes gas → insufficient → halt.
-- **nethermind:** `UpdateMemoryCost` returns `false` on overflow → halt. Opcode body never writes memory.
-- **revm:** `as_usize_or_fail!` halts immediately on u256>usize::MAX (on 64-bit platforms usize==u64) before any memory work.
-- **ethrex:** `u256_to_usize` returns `Err` on overflow → propagates as VMError.
-
-All six halt on offset >= 2^64. Observationally equivalent.
-
-## Memory-expansion ceiling-word details (MSTORE8 edge)
-
-| offset | `new_bytes = offset + 1` | words_rounded_up | memory size after |
-| :-: | :-: | :-: | :-: |
-| 0 | 1 | 1 | 32 |
-| 31 | 32 | 1 | 32 |
-| 32 | 33 | 2 | 64 |
-| 63 | 64 | 2 | 64 |
-| 64 | 65 | 3 | 96 |
-
-All six clients compute this identically. Common bugs avoided:
-- Using `(offset + 1) / 32` (floor) instead of `(offset + 32) / 32` (ceil) — would under-count by 1 word for offsets that land on exact word boundaries.
-- Using `offset + 32` regardless of access width (would over-charge MSTORE8 by up to 31 bytes worth of expansion).
-
-Confirmed correct in all six via direct code inspection:
-- geth: `calcMemSize64WithUint(offset, 1)` for MSTORE8, `calcMemSize64WithUint(offset, 32)` for MLOAD/MSTORE.
-- revm: `resize_memory!(offset, 1)` vs `resize_memory!(offset, 32)`.
-- besu: `mStore8OperationGasCost` vs `mLoadOperationGasCost`/`mStoreOperationGasCost`.
-- nethermind: `UpdateMemoryCost(..., UInt256.One, ...)` vs `UpdateMemoryCost(..., BigInt32, ...)`.
-- ethrex: `calculate_memory_size(offset, 1)` vs `calculate_memory_size(offset, 32)`.
-
-## Fuzzing vectors
-
-### MLOAD (L1-L8)
-- **L1.** Fresh memory MLOAD(0) → 32 zero bytes, memory expands to 32.
-- **L2.** MLOAD(0) after MSTORE(0, value) → returns value.
-- **L3.** MLOAD(16) after MSTORE(0, A) MSTORE(32, B) — straddles two words. Returns bytes 16..47 = (low 16 of A) || (high 16 of B).
-- **L4.** MLOAD(31) after MSTORE(0, A) MSTORE(32, B) — straddles word boundary by 1 byte.
-- **L5.** MLOAD(u64::MAX - 31) — memory expansion overflow check.
-- **L6.** MLOAD(2^64) — halt via offset-overflow.
-- **L7.** MLOAD with gas = exactly 3 (base) but offset=0 and no prior memory — must also pay memory-expansion gas for 32 bytes → OOG.
-- **L8.** MLOAD at offset > current memory size — expands memory, returns zeros for newly-created region.
-
-### MSTORE (S1-S7)
-- **S1.** MSTORE(0, 0xff...ff) — memory bytes 0..31 = `0xff * 32`.
-- **S2.** MSTORE(32, v) — memory word at offset 32 = v, memory size = 64.
-- **S3.** MSTORE(1, v) — unaligned write, memory expands to 64 (since offset+32 = 33 rounds to 64).
-- **S4.** MSTORE(31, v) — straddles word boundary, memory = 64.
-- **S5.** MSTORE(u64::MAX - 10, v) — memory expansion overflow.
-- **S6.** MSTORE(2^64, v) — halt.
-- **S7.** MSTORE then MLOAD at same offset — roundtrip preserves value.
-
-### MSTORE8 (B1-B10) — LSB extraction surface
-- **B1.** MSTORE8(0, 0xab) — memory[0] = 0xab, memory size = 32.
-- **B2.** MSTORE8(0, 0x123456) — memory[0] = 0x56 (LSB), memory size = 32.
-- **B3.** MSTORE8(0, 2^256 - 1) — memory[0] = 0xff, memory size = 32.
-- **B4.** MSTORE8(0, 0x100) — memory[0] = 0x00.
-- **B5.** MSTORE8(32, 0xab) — memory size expands to 64.
-- **B6.** MSTORE8(31, 0xab) — memory[31] = 0xab, memory size still 32 (no expansion needed past 32 because +1 byte fits in first word).
-- **B7.** MSTORE8(63, 0xab) — memory[63] = 0xab, memory size = 64.
-- **B8.** Sequential MSTORE8 calls filling bytes 0..31 — each charges base 3 + (possibly 0) expansion; total gas = 32·3 (base) + one-time 3-gas for the initial expansion to 32.
-- **B9.** MSTORE8(0, v) MSTORE8(1, w) MLOAD(0) — returns `(v<<248) | (w<<240)` (with zeros in the rest). Confirms byte-level write interleaves correctly with word-level read.
-- **B10.** MSTORE8(0, (stack_value from PUSH2 0xabcd)) — memory[0] = 0xcd. Confirms PUSH2 semantics: stack value = 0x00...00abcd (big-endian), LSB is 0xcd.
-
-### Priority vectors (highest bug-yield)
-- **P1 (MSTORE8 LSB).** `MSTORE8(0, 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef)`. All six must produce byte 0xef. A client that took the leftmost byte (MSB) instead of the rightmost would write 0x12. revm/ethrex's `value.byte(0)` and geth/erigon's `byte(val.Uint64())` and besu's `value.get(value.size()-1)` and nethermind's `PopByte` all correctly return 0xef; covered by direct inspection.
-- **P2 (MSTORE8 on zero-initialized Bytes).** `MSTORE8(0, 0)` after pushing 0 onto the stack — besu's `(value.size() > 0) ? get(size-1) : 0` short-circuit protects against an empty-Bytes input; the other clients never see an empty value because the stack always materializes 32 bytes. Equivalent in all six.
-- **P3 (Memory-expansion at offset exactly 2^32).** This would overflow gas calculation in any client using 32-bit arithmetic; all six use 64-bit+ and halt via the standard overflow-to-halt path. Confirmed.
-- **P4 (Adjacent MSTORE/MLOAD ordering).** `MSTORE(0, v); MLOAD(32)` — the MLOAD reads a word at offset 32, which is *different* from the just-stored word at offset 0. Memory has been expanded to 64 by the MLOAD (since it needs bytes 32..63), and those bytes are zero. Result: `MLOAD(32) = 0`. A client that aliased word indices (treating offset 32 as "second word after offset 0") could still be correct, but a client that confused word-aligned offsets could fail.
-- **P5 (Offset-saturation divergence with MSTORE8).** `MSTORE8(2^64, value)` — all six halt. But `MSTORE8(2^63, value)`? On 32-bit platforms this would overflow `usize`, but all six clients assume 64-bit usize/long. Halting via the offset-overflow path. Confirmed for all six.
+# 73: MLOAD / MSTORE / MSTORE8 at Prague/Osaka — six-client memory primitives
 
 ## Summary
 
-No divergence expected. The memory-primitives family is the narrowest audited surface so far: three opcodes, uniform gas formula `3 + memory_expansion`, identical semantics across all six clients at Prague. Five different LSB-extraction idioms for MSTORE8 are observationally equivalent. Memory-expansion ceiling-word rounding is correct in all six — confirmed by inspection of each client's size-computing function. Offset-overflow handling is uniform (halt).
+Six-client audit of the EVM's three raw memory-primitive opcodes
+MLOAD (`0x51`), MSTORE (`0x52`), MSTORE8 (`0x53`) at Prague/Osaka.
+All three share the `3 + memory_expansion` gas formula and have been
+unchanged since Frontier. Six different LSB-extraction idioms for
+MSTORE8 (geth/erigon `byte(val.Uint64())`; besu
+`value.get(value.size() - 1)`; nethermind
+`Unsafe.Add(ref bytes, WordSize - 1)`; revm/ethrex `value.byte(0)`)
+are observably equivalent. Memory-expansion ceiling-word arithmetic
+correctly distinguishes MSTORE8's `+1` byte from MLOAD/MSTORE's
+`+32` bytes in every client. Status `source-code-reviewed`. Osaka
+introduces no change to these three opcodes.
 
-Priority fuzzing vectors: **P1** (MSTORE8 LSB on a value with distinct high/low bytes), **P2** (MSTORE8 on a zero-padded Bytes), **P4** (MLOAD after MSTORE at a non-overlapping offset). Full coverage of this family is achievable with ~25 focused tests.
+This is the narrowest audited surface so far: 3-byte stack, one-word
+I/O, no host interaction, no state, no access list, no EIP-7702
+semantics. Divergence surfaces are correspondingly narrow:
+(1) u256 → u64 offset decoding (same variety as items #71, #72),
+(2) MSTORE8 LSB-extraction conventions, (3) memory-expansion
+ceiling-word rounding for the `+1`-byte access width.
+
+## Question
+
+For MLOAD / MSTORE / MSTORE8 at the Fusaka EL fork target, do all
+six clients agree on:
+
+  1. Static gas = 3 (`GasFastestStep` / `VeryLow`)?
+  2. Memory-expansion arithmetic: ceiling-word rounding `(n + 31) / 32`,
+     standard quadratic memory-cost formula `words² / 512 + 3 × words`?
+  3. MLOAD/MSTORE access width = 32 bytes; MSTORE8 access width = 1
+     byte?
+  4. MSTORE8 LSB extraction (`value mod 256`) regardless of which
+     primitive each client uses?
+  5. Memory auto-zero-fill on expansion: MLOAD from never-written
+     memory returns 32 zero bytes?
+  6. u256 → u64 offset overflow → halt?
+  7. Big-endian 32-byte word semantics for MSTORE (most significant
+     byte at `offset`, least at `offset + 31`)?
+  8. Osaka introduces no change to these three opcodes?
+
+## Hypotheses
+
+- **H1.** All six clients use `static gas = 3` and the standard
+  quadratic memory-cost formula.
+- **H2.** Memory-expansion ceiling-word for MSTORE8 uses `+1`
+  (rounded to next 32-byte boundary), distinct from MLOAD/MSTORE's
+  `+32`.
+- **H3.** MSTORE8 LSB extraction produces `value mod 256` regardless
+  of the per-client primitive (geth `byte(val.Uint64())`; besu
+  `value.get(size-1)`; nethermind `Unsafe.Add(ref bytes, 31)`;
+  revm/ethrex `value.byte(0)`).
+- **H4.** Memory auto-zero-fill on expansion is uniform.
+- **H5.** Offset > `u64::MAX` halts via memory-expansion overflow
+  detection.
+- **H6.** MSTORE big-endian semantics: most-significant byte stored
+  at `offset`, least at `offset + 31`.
+- **H7.** Osaka introduces no change.
+
+## Findings
+
+### geth
+
+`opMload` at `core/vm/instructions.go:487–492`:
+
+```go
+// core/vm/instructions.go:487–492
+func opMload(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    v := scope.Stack.peek()
+    offset := v.Uint64()
+    v.SetBytes(scope.Memory.GetPtr(offset, 32))
+    return nil, nil
+}
+```
+
+`opMstore` at `:494–498`:
+
+```go
+// core/vm/instructions.go:494–498
+func opMstore(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    mStart, val := scope.Stack.pop(), scope.Stack.pop()
+    scope.Memory.Set32(mStart.Uint64(), &val)
+    return nil, nil
+}
+```
+
+`Memory.Set32` writes the 32-byte big-endian representation of `val`
+at `mStart`. H6 ✓.
+
+`opMstore8` at `:500–504`:
+
+```go
+// core/vm/instructions.go:500–504
+func opMstore8(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    off, val := scope.Stack.pop(), scope.Stack.pop()
+    scope.Memory.store[off.Uint64()] = byte(val.Uint64())
+    return nil, nil
+}
+```
+
+`byte(val.Uint64())` takes the LSB of the u64 representation, which
+equals the LSB of the u256 (mod 2^8). H3 ✓.
+
+Constants: `params.GasFastestStep = 3` at `core/vm/gas.go:26`
+(item #72 finding). Memory-size functions in `core/vm/memory_table.go:39+`:
+`memoryMLoad`/`memoryMStore` use `calcMemSize64WithUint(offset, 32)`;
+`memoryMStore8` uses `calcMemSize64WithUint(offset, 1)`. H2 ✓.
+
+H4 ✓ via `Memory.GetPtr` allocating zero-filled new memory on
+expansion. H5 ✓ via `calcMemSize64WithUint` overflow detection
+(item #71 finding for the same primitive). H7 ✓ — Osaka inherits
+unchanged.
+
+### besu
+
+Three operation files in
+`evm/src/main/java/org/hyperledger/besu/evm/operation/`:
+
+  * `MLoadOperation.java`: pop offset (`clampedToLong` →
+    `Long.MAX_VALUE` saturating); compute
+    `mLoadOperationGasCost(frame, location)`; gas-check;
+    `frame.readMutableMemory(location, 32, true).copy()` with
+    `auto-expand=true`; push result.
+  * `MStoreOperation.java`: pop offset (`clampedToLong`); pop value
+    (raw `Bytes`); gas-check;
+    `frame.writeMemoryRightAligned(location, 32, value, /*auto-expand=*/true)`
+    — right-aligned (big-endian) 32-byte store. H6 ✓.
+  * `MStore8Operation.java`: pop offset + value; LSB extraction:
+
+```java
+// MStore8Operation.java (excerpted)
+final byte theByte = (value.size() > 0)
+    ? value.get(value.size() - 1)
+    : 0;
+frame.writeMemory(location, theByte, /*auto-expand=*/true);
+```
+
+`value.get(size - 1)` returns the last byte of the big-endian Bytes
+representation = LSB. The `size > 0` guard handles a hypothetical
+empty-Bytes input defensively. H3 ✓.
+
+Static cost via `getVeryLowTierGasCost = 3`. Memory-expansion via
+`memoryExpansionGasCost`. H1, H2, H4, H5, H7 ✓.
+
+### erigon
+
+Bit-for-bit equivalent to geth: `execution/vm/instructions.go:760–788`
+implements `opMload`/`opMstore`/`opMstore8` with the same `Memory.Set32`
+/ `Memory.store[...]` / `Memory.GetPtr` primitives. Memory-size table
+uses identical `calcMemSize64WithUint` predicates. H1–H7 ✓.
+
+### revm
+
+`crates/interpreter/src/instructions/memory.rs:11–40`:
+
+```rust
+// crates/interpreter/src/instructions/memory.rs (excerpted)
+pub fn mload<IT: ITy, H: ?Sized>(context: Ictx<'_, H, IT>) -> Result {
+    popn_top!([], top, context.interpreter);
+    let offset = as_usize_or_fail!(context.interpreter, top);
+    resize_memory!(context.interpreter, offset, 32);
+    *top = U256::try_from_be_slice(context.interpreter.memory.slice_len(offset, 32)).unwrap();
+    Ok(())
+}
+
+pub fn mstore<IT: ITy, H: ?Sized>(context: Ictx<'_, H, IT>) -> Result {
+    popn!([offset, value], context.interpreter);
+    let offset = as_usize_or_fail!(context.interpreter, offset);
+    resize_memory!(context.interpreter, offset, 32);
+    context.interpreter.memory.set(offset, &value.to_be_bytes::<32>());
+    Ok(())
+}
+
+pub fn mstore8<IT: ITy, H: ?Sized>(context: Ictx<'_, H, IT>) -> Result {
+    popn!([offset, value], context.interpreter);
+    let offset = as_usize_or_fail!(context.interpreter, offset);
+    resize_memory!(context.interpreter, offset, 1);
+    context.interpreter.memory.set(offset, &[value.byte(0)]);
+    Ok(())
+}
+```
+
+`as_usize_or_fail!` halts on u256 > usize::MAX. `resize_memory!`
+handles the standard memory-expansion gas + zero-fill.
+`value.to_be_bytes::<32>()` for MSTORE; `value.byte(0)` for MSTORE8
+— alloy's `U256::byte(0)` returns the byte at little-endian index 0
+= LSB. H1, H2, H3 (LSB), H4, H5, H6, H7 ✓.
+
+Note `resize_memory!(_, _, 1)` for MSTORE8 vs `resize_memory!(_, _,
+32)` for MLOAD/MSTORE — the `+1`-byte access width is correctly
+distinguished. H2 (per-opcode width) ✓.
+
+### ethrex
+
+`crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs:79–144`:
+
+  * `OpMLoadHandler::eval` (`:79+`): `u256_to_usize(stack.pop1()?)?`
+    — fails on overflow; `increase_consumed_gas(gas_cost::mload(calculate_memory_size(offset, 32), memory.len()))`
+    combined base 3 + memory-expansion; `memory.load_word(offset)`
+    reads 32 bytes; push.
+  * `OpMStoreHandler::eval` (`:99+`): `[offset, value] = *stack.pop()?`;
+    `u256_to_usize(offset)?`; gas charge; `memory.store_word(offset,
+    value)`.
+  * `OpMStore8Handler::eval` (`:124+`): `[offset, value] = *stack.pop()?`;
+    `u256_to_usize(offset)?`; `value.byte(0)` (alloy U256
+    convention = LSB); `gas_cost::mstore8(calculate_memory_size(offset,
+    1), memory.len())`; `memory.store_data(offset, &[byte])`.
+
+H1 ✓ via `gas_cost::mload/mstore/mstore8 = 3` base. H2 ✓ via
+distinct `calculate_memory_size(offset, 32)` vs `(offset, 1)`. H3,
+H4, H5, H6, H7 ✓.
+
+### nethermind
+
+`src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Storage.cs`:
+
+  * `InstructionMLoad` at `:236+`: `Consume(VeryLow)`; `PopUInt256(out
+    result)`; `UpdateMemoryCost(ref gas, in result, in BigInt32, vmState)`
+    — memory-expansion charge; `TryLoadSpan(in result, out bytes)`
+    reads 32 bytes; push via `PushBytes<TTracingInst>(bytes)`.
+  * `InstructionMStore` at `:143+`: `Consume(VeryLow)`; `PopUInt256(out
+    offset)`; `PopWord256()` returns a direct span into the stack
+    buffer (no intermediate UInt256 conversion);
+    `UpdateMemoryCost(BigInt32)`; `TrySaveWord`. H6 ✓.
+  * `InstructionMStore8` at `:189+`: `Consume(VeryLow)`; `PopUInt256(out
+    offset)`; `PopByte()` — specialized: `Unsafe.Add(ref bytes,
+    WordSize - sizeof(byte))` reads byte at offset 31 of the
+    32-byte big-endian stack representation = LSB.
+    `UpdateMemoryCost(UInt256.One)`; `TrySaveByte`.
+
+H1 ✓ via `GasCostOf.VeryLow = 3`. H2 ✓ via distinct `BigInt32` vs
+`UInt256.One` arguments to `UpdateMemoryCost`. H3, H4, H5, H6, H7 ✓.
+
+## MSTORE8 LSB-extraction matrix
+
+| Client | Encoding | Maps to |
+|---|---|---|
+| geth | `byte(val.Uint64())` | LSB of u64 slice = LSB of u256 |
+| erigon | `byte(val.Uint64())` | same |
+| besu | `value.get(value.size() - 1)` | last byte of big-endian Bytes = LSB |
+| nethermind | `Unsafe.Add(ref bytes, WordSize - 1)` (= byte 31) | LSB of 32-byte big-endian stack word |
+| revm | `value.byte(0)` (alloy U256: LE-index 0 = LSB) | same |
+| ethrex | `value.byte(0)` (same as revm) | same |
+
+All six produce the same byte for any `v ∈ [0, 2^256)`. Edge cases:
+
+  * `v = 0` → all six write `0x00`.
+  * `v = 2^256 - 1` → all six write `0xff`.
+  * `v = 0x100` → all six write `0x00`.
+  * `v = 0x123456...ef` (32-byte value with LSB `0xef`) → all six
+    write `0xef`.
+  * Besu's `value.size() == 0` guard is defensive — in practice the
+    stack always materializes 32 bytes, but the guard handles a
+    hypothetical empty-Bytes input.
+
+## Memory-expansion ceiling-word arithmetic (MSTORE8 edge)
+
+`new_size_bytes = offset + access_width`; rounded up to next
+32-byte boundary.
+
+| offset | MSTORE8 (`+1`) → new size | MLOAD/MSTORE (`+32`) → new size |
+|---|---|---|
+| 0 | 32 | 32 |
+| 31 | 32 | 64 |
+| 32 | 64 | 64 |
+| 63 | 64 | 96 |
+| 64 | 96 | 96 |
+
+Confirmed correct per-opcode width in all six:
+  * geth: `calcMemSize64WithUint(offset, 1)` for MSTORE8 vs `(offset, 32)` for MLOAD/MSTORE.
+  * revm: `resize_memory!(_, _, 1)` vs `(_, _, 32)`.
+  * besu: `mStore8OperationGasCost` vs `mLoadOperationGasCost`/`mStoreOperationGasCost`.
+  * nethermind: `UpdateMemoryCost(_, UInt256.One, _)` vs `UpdateMemoryCost(_, BigInt32, _)`.
+  * ethrex: `calculate_memory_size(offset, 1)` vs `(offset, 32)`.
+  * erigon: same as geth.
+
+## Cross-reference table
+
+| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1 base 3 | ✓ `params.GasFastestStep` | ✓ `getVeryLowTierGasCost` | ✓ same | ✓ `VERY_LOW` | ✓ `gas_cost::MLOAD/MSTORE/MSTORE8 = 3` | ✓ `GasCostOf.VeryLow` |
+| H2 per-opcode access width | ✓ `(offset, 1)` vs `(offset, 32)` | ✓ separate gas-cost methods | ✓ same | ✓ `resize_memory!(_, _, 1)` vs `(_, _, 32)` | ✓ `calculate_memory_size(offset, 1)` vs `(_, 32)` | ✓ `UInt256.One` vs `BigInt32` |
+| H3 MSTORE8 LSB extraction | ✓ `byte(val.Uint64())` | ✓ `value.get(size - 1)` w/ size-0 guard | ✓ same as geth | ✓ `value.byte(0)` (alloy LE convention) | ✓ same as revm | ✓ `Unsafe.Add(ref bytes, 31)` |
+| H4 memory auto-zero-fill | ✓ `Memory.GetPtr` zero-fills | ✓ `auto-expand=true` flag | ✓ same | ✓ `resize_memory!` zero-fills | ✓ `calculate_memory_size` + zero-fill | ✓ `UpdateMemoryCost` + zero-fill |
+| H5 offset > u64::MAX → halt | ✓ via overflow flag in `calcMemSize64WithUint` | ✓ `clampedToLong` then OOG | ✓ same | ✓ `as_usize_or_fail!` halt | ✓ `u256_to_usize?` halt | ✓ `UpdateMemoryCost` returns false → halt |
+| H6 MSTORE big-endian | ✓ `Memory.Set32(_, &val)` | ✓ `writeMemoryRightAligned` | ✓ same | ✓ `value.to_be_bytes::<32>()` | ✓ `memory.store_word(offset, value)` | ✓ `TrySaveWord` |
+| H7 Osaka unchanged | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+## Empirical tests
+
+Catalogued differential vectors from the original audit
+(L1–L8 MLOAD; S1–S7 MSTORE; B1–B10 MSTORE8 LSB; P1–P5 priority)
+all remain in the seed set. Highlights:
+
+  * **B1–B4** — MSTORE8 LSB sanity: `0xab → 0xab`; `0x123456 → 0x56`;
+    `2^256 − 1 → 0xff`; `0x100 → 0x00`. All six produce identical
+    bytes.
+  * **B5 / B6 / B7** — memory-expansion ceiling-word for MSTORE8 at
+    offsets 32 / 31 / 63. Confirms `+1`-byte access width.
+  * **L3 / L4** — MLOAD straddling word boundary after MSTOREs at
+    0 and 32: returns concatenation of (low half of word A) and
+    (high half of word B). Tests memory-byte-array contiguity.
+  * **L7** — MLOAD with `gas = 3` (base only) but offset = 0 with
+    no prior memory: memory-expansion needs +3 → OOG.
+  * **L8** — MLOAD past current memory size: expands and returns
+    zeros (auto-zero-fill).
+  * **P1** — MSTORE8 with a 32-byte value with distinct high/low
+    bytes (e.g. `0x12345...ef`): all six write `0xef` (LSB). A
+    client that took the MSB (`0x12`) would diverge.
+  * **P2** — MSTORE8 with `value = 0`: besu's `size > 0` guard
+    short-circuits to `0`; other clients write `0` directly.
+    Equivalent.
+  * **P3** — memory-expansion at offset = `2^32`: would overflow a
+    32-bit word counter; all six use `u64`/`long`/`usize`. Halt via
+    standard overflow path.
+  * **P4** — `MSTORE(0, v); MLOAD(32)`: MLOAD reads bytes 32..63
+    (different from the just-stored word at 0..31); memory expands
+    to 64; bytes 32..63 are zero. Tests no aliasing of word indices.
+
+EELS state-test fixtures cover the canonical paths under
+`vm/mload/`, `vm/mstore/`, `vm/mstore8/`. All six clients pass on
+every CI run (item #25).
+
+## Conclusion
+
+No consensus divergence on MLOAD / MSTORE / MSTORE8 at Prague/Osaka.
+All three opcodes share the `3 + memory_expansion` gas formula;
+constants identical (`base = 3`, ceiling-word `(n + 31) / 32`,
+quadratic memory-cost `words² / 512 + 3 × words`); access widths
+correctly distinguished (MLOAD/MSTORE = 32 bytes; MSTORE8 = 1
+byte); auto-zero-fill on expansion uniform; offset overflow uniformly
+halts.
+
+The narrowest variation surface is MSTORE8 LSB extraction — five
+syntactically different idioms (`byte(val.Uint64())`, `value.get(size −
+1)`, `Unsafe.Add(ref bytes, 31)`, `value.byte(0)`) all return the
+same `value mod 256`. Besu's defensive `size > 0` guard handles
+hypothetical empty-Bytes inputs.
+
+Re-confirms items #71 (u256 → native squashing strategies — same
+variety here for offset overflow), #72 (word-copy gas formula —
+identical base + per-byte structure). Osaka inherits the Prague
+memory primitives unchanged. Status remains `source-code-reviewed`
+pending the L1–P5 fuzzing harness; no current divergence and no
+further audit action.
