@@ -1,12 +1,30 @@
-# Item #84 — EIP-1153 transient storage nested-revert replay (S3.1)
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [81, 83]
+eips: [EIP-1153]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-found-pending-fuzzing — audited 2026-04-22.
+# 84: EIP-1153 transient storage nested-revert replay at Prague/Osaka
 
-## Question
+## Summary
 
-EIP-1153 defines transient storage: a `(address, slot) → value` map that lives for the duration of a transaction and is **reverted together with its frame** (so writes by a reverted sub-call become invisible to subsequent siblings at the same depth). The write-and-revert behaviour must be consistent with SSTORE's revert semantics — any divergence produces a deep consensus fork visible only in TLOAD return values, never in storage roots.
-
-The probe from WORKLOG.md:711 is:
+Six-client audit of EIP-1153 transient storage (TLOAD `0x5C` /
+TSTORE `0x5D`) under nested-revert conditions at the
+Prague/Osaka (Fusaka EL) target. EIP-1153 defines transient
+storage as a `(address, slot) → value` map that lives for the
+duration of a transaction and reverts together with its frame:
+writes by a sub-call that REVERTs (or halts exceptionally) must
+become invisible to subsequent siblings at the same depth. The
+canonical probe is:
 
 ```
 parent() {
@@ -15,162 +33,228 @@ parent() {
 }
 ```
 
-If any client retains the `k → 1` write after the first sub-call reverts, its second sub-call observes `1` instead of `0` — a semantic divergence between that client and the rest of the network.
+A client that retains the `k → 1` write past the first
+sub-call's revert observes 1 instead of 0 in the second
+sub-call — a deep consensus fork visible only in TLOAD return
+values, never in storage roots.
 
-Each client uses a *structurally distinct* mechanism to implement revert semantics:
+Each client uses a structurally distinct revert-replay
+mechanism. All five mechanisms produce identical observable
+behaviour:
 
-- **revm** — journal with `JournalEntry::TransientStorageChange { address, key, had_value }`; single global `TransientStorage` map; revert replays entries in reverse.
-- **go-ethereum** — journal with `transientStorageChange{account, key, prevalue}`; single global `transientStorage` map; revert replays entries.
-- **erigon** — journal with `transientStorageChange{account, key, prevalue}`; single global `transientStorage` map (`map[Address]Storage` instead of flat `map[{Address,Key}]` but functionally identical); revert replays entries.
-- **besu** — `UndoTable<Address, Bytes32, Bytes32>` — every `put` appends an `UndoEntry(row, col, oldValue)` to a log. Each `MessageFrame` captures `undoMark = transientStorage.mark()` at construction. `frame.rollback()` calls `undoChanges(undoMark)` which walks the undo log in reverse, `put`-ting or `remove`-ing keys back to their pre-mark state.
-- **nethermind** — `TransientStorageProvider : PartialStorageProviderBase` shares the exact same change-list + per-cell index stack mechanism as `PersistentStorageProvider`. Snapshot = position in a `List<Change> _changes`; Restore = unwind changes past that position, pop each entry off the per-cell `_intraBlockCache` stack.
-- **ethrex LEVM** — `Substate` with `parent: Option<Box<Self>>`. `push_backup()` replaces current with empty and stashes prior as parent. `commit_backup()` merges current into parent via `self.transient_storage.extend(delta.transient_storage)`. `revert_backup()` discards current and adopts parent as self. Reads fall back through the parent chain via `get_transient` recursion.
+| Client      | Mechanism                                                                                         | Storage layout                                              |
+|-------------|---------------------------------------------------------------------------------------------------|-------------------------------------------------------------|
+| revm/reth   | `JournalEntry::TransientStorageChange { address, key, had_value }` replayed in reverse on revert  | flat `HashMap<(Address, StorageKey), StorageValue>`         |
+| geth        | `transientStorageChange{account, key, prevalue}` journal entry; revert calls `setTransientState`  | flat `map[transientStorageKey]common.Hash`                  |
+| erigon      | `transientStorageChange{account, key, prevalue}` journal entry; revert calls `setTransientState`  | nested `map[Address]Storage`                                |
+| besu        | `UndoTable<Address, Bytes32, Bytes32>` with per-mutation undo log; per-frame `undoMark`           | Guava Table wrapped in besu's in-tree `UndoTable`           |
+| nethermind  | `TransientStorageProvider : PartialStorageProviderBase` shares change-list + per-cell index stack with `PersistentStorageProvider` | `List<Change>` + `Dictionary<StorageCell, StackList<int>>` |
+| ethrex      | `Substate` parent-chain stack — `push_backup`/`commit_backup`/`revert_backup`                     | per-frame `transient_storage: TransientStorage`             |
 
-Five separate architectures — journal/replay (3 clients), undo-log (1), position-based unwind (1), parent-chain stack (1). Any structural defect on the cross-frame boundary would fork.
+Status `source-code-reviewed`, impact `none`. Osaka introduces
+no change to EIP-1153 semantics.
+
+Two of the six clients use the *exact same* snapshot/restore
+machinery for both SSTORE and TSTORE (nethermind explicitly via
+`PartialStorageProviderBase`, revm implicitly via shared
+`JournalEntry` enum) — a refactoring-safety property that makes
+TSTORE bugs visible in SSTORE consensus tests. The other four
+use closely parallel mechanisms.
+
+## Question
+
+For EIP-1153 transient storage at the Fusaka EL fork target, do
+all six clients agree on:
+
+  1. TSTORE writes go through a journaled / undo-tracked path
+     — no "direct" writes that bypass the revert mechanism?
+  2. CALL/CALLCODE/DELEGATECALL/STATICCALL frame entry captures
+     a snapshot/mark/checkpoint that covers transient storage?
+  3. REVERT and exceptional-halt paths invoke the same restore?
+  4. Snapshot/restore covers full key-level granularity (not
+     just per-account)?
+  5. TLOAD reads the *current* (post-revert) map — observing
+     revert state correctly?
+  6. Cross-frame successful-child writes survive into the
+     parent (H5)?
+  7. Cross-frame reverted-child writes vanish in the parent
+     (H6)?
+  8. Cross-frame reverted-parent rollback also undoes
+     committed-but-nested child writes (H7)?
+  9. TSTORE(k, 0) — explicit zero-write — still takes a
+     snapshot so revert restores the prior value (H8)?
+  10. TSTORE keys on `executing_account` (per item #83 — for
+      7702-delegated authorities, the storage namespace is the
+      authority `A`, not the delegation target `B`)?
+  11. Osaka introduces no change?
 
 ## Hypotheses
 
-- H1: Every client's TSTORE goes through a journaled/undo-tracked write — no "direct" writes that bypass revert.
-- H2: Every client's CALL entry captures a snapshot / mark / checkpoint that covers transient storage, and the snapshot is wired up to a REVERT/exceptional-halt handler that performs the restore.
-- H3: Every client's snapshot/restore covers the complete set of transient keys, not just "recent" or "per-account" subsets. A client that snapshotted only account-level changes and missed key-level changes would fork on the parent-nested-write case (parent writes k=1, child writes k=2, child reverts → k should be 1).
-- H4: Every client's TLOAD reads the *current* map — correctly observing post-revert state after any prior sibling reverts.
-- H5: Cross-frame successful-child case: child writes TSTORE(k, v); child commits; parent TLOADs k — must see `v`. Writes by successful children must survive.
-- H6: Cross-frame reverted-child case: child writes TSTORE(k, v); child REVERTs; parent TLOADs k — must see prior value (0 if no prior write). Writes by reverted children must vanish.
-- H7: Cross-frame reverted-parent case: parent writes TSTORE(k, v1); parent calls child; child writes TSTORE(k, v2); child *commits*; parent reverts — must see pre-parent value, i.e. k goes back to its pre-parent-frame value (not v1, not v2). Parent-revert must also undo committed-but-nested child's writes.
-- H8: TSTORE(k, 0) — explicit zero write — still takes a snapshot so that revert restores the prior value. A client that optimized zero-writes by "not bothering to journal" would fork on probe `TSTORE(k, 5); CALL(→ TSTORE(k, 0); REVERT); TLOAD(k) == ?` where the answer must be 5.
+- **H1.** Every client's TSTORE goes through a journaled /
+  undo-tracked write — no bypass.
+- **H2.** Every client's CALL entry captures a snapshot / mark
+  / checkpoint that covers transient storage; the snapshot is
+  wired up to the REVERT / exceptional-halt restore handler.
+- **H3.** Snapshot/restore covers the complete set of transient
+  keys with key-level granularity. A per-account-only mechanism
+  would fork on T6.2 (interleaved keys in the same account).
+- **H4.** TLOAD reads the current map, observing post-revert
+  state correctly.
+- **H5.** Cross-frame successful-child case: child writes
+  survive into the parent.
+- **H6.** Cross-frame reverted-child case: child writes vanish
+  on revert.
+- **H7.** Cross-frame reverted-parent case: parent's revert
+  undoes committed-but-nested child's writes too. The journal
+  / undo-mark / parent chain captures the entire frame's
+  descendant writes.
+- **H8.** TSTORE(k, 0) — explicit zero-write — still takes a
+  snapshot so revert restores the prior value.
+- **H9.** TSTORE keys on `executing_account` (item #83).
+- **H10.** Osaka introduces no change to EIP-1153 semantics.
 
 ## Findings
 
-All six clients satisfy H1–H8 by source inspection. No divergence found.
+### geth
 
-### revm
+geth's transient storage is a flat map on `StateDB`, journaled
+via `transientStorageChange`:
 
-**Data structure.** `JournalInner.transient_storage: TransientStorage = HashMap<(Address, StorageKey), StorageValue>` — one global map on the journal (`revm/crates/context/src/journal/inner.rs:65`). Created once at journal init, cleared between transactions (`:154`, `:188`, `:246`).
-
-**TSTORE** (`inner.rs:1046-1073`):
-```rust
-pub fn tstore(&mut self, address: Address, key: StorageKey, new: StorageValue) {
-    let had_value = if new.is_zero() {
-        self.transient_storage.remove(&(address, key))
-    } else {
-        let previous_value = self.transient_storage.insert((address, key), new).unwrap_or_default();
-        if previous_value != new { Some(previous_value) } else { None }
-    };
-    if let Some(had_value) = had_value {
-        self.journal.push(ENTRY::transient_storage_changed(address, key, had_value));
-    }
-}
-```
-
-Three notable traits:
-- H8 satisfied: even zero-writes that displace a non-zero prior value DO journal (`remove` returns `Some(prev)` when there was a prior, which triggers the journal push).
-- Redundant write optimization (prev == new) skips the journal push — safe because revert-to-equal-value is idempotent.
-- New value == prev (value unchanged) doesn't journal.
-
-**TLOAD** (`inner.rs:1032-1037`): direct map read; `unwrap_or_default()` returns zero if absent. Never journals.
-
-**Revert path** (`inner.rs:593-613`):
-```rust
-pub fn checkpoint_revert(&mut self, checkpoint: JournalCheckpoint) {
-    let transient_storage = &mut self.transient_storage;
-    ...
-    if checkpoint.journal_i < self.journal.len() {
-        self.journal.drain(checkpoint.journal_i..).rev().for_each(|entry| {
-            entry.revert(state, Some(transient_storage), is_spurious_dragon_enabled);
-        });
-    }
-}
-```
-
-And `JournalEntry::TransientStorageChange.revert` (`entry.rs:413-429`):
-```rust
-JournalEntry::TransientStorageChange { address, key, had_value } => {
-    let Some(transient_storage) = transient_storage else { return; };
-    let tkey = (address, key);
-    if had_value.is_zero() {
-        transient_storage.remove(&tkey);
-    } else {
-        transient_storage.insert(tkey, had_value);
-    }
-}
-```
-
-Symmetric write/revert handling — zero `had_value` restores "key absent" by removing; non-zero `had_value` restores the prior value.
-
-**Opcode plumbing** (`interpreter/src/instructions/host.rs:292-312`): `tstore` calls `context.host.tstore(target_address, index, value)`; `tload` calls `context.host.tload(target_address, *index)`. Both key on `target_address()` (the executing-account; confirmed correct under 7702 in item #83).
-
-### go-ethereum
-
-**Data structure.** `StateDB.transientStorage: transientStorage = map[transientStorageKey]common.Hash` (`core/state/transient_storage.go:34`, `statedb.go:134`) — single map on StateDB. Reset in `finalise` (`statedb.go:1432`) and cloned deeply for copy (`statedb.go:707`).
-
-**Set semantics** (`transient_storage.go:42-49`):
 ```go
+// core/state/transient_storage.go:42-49 (the underlying map's Set)
 func (t transientStorage) Set(addr common.Address, key, value common.Hash) {
     tsKey := transientStorageKey{addr: addr, key: key}
-    if value == (common.Hash{}) { delete(t, tsKey) }
-    else { t[tsKey] = value }
+    if value == (common.Hash{}) {
+        delete(t, tsKey)
+    } else {
+        t[tsKey] = value
+    }
 }
-```
 
-Zero-set is treated as delete (canonical-form optimization).
-
-**TSTORE path** (`statedb.go:543-553`):
-```go
+// core/state/statedb.go:543-559 (StateDB SetTransientState wrapper)
+// SetTransientState sets transient storage for a given account. It
+// adds the change to the journal so that it can be rolled back
+// to its previous value if there is a revert.
 func (s *StateDB) SetTransientState(addr common.Address, key, value common.Hash) {
     prev := s.GetTransientState(addr, key)
-    if prev == value { return }
+    if prev == value {
+        return
+    }
     s.journal.transientStateChange(addr, key, prev)
     s.setTransientState(addr, key, value)
 }
+
+// setTransientState is a lower level setter for transient storage. It
+// is called during a revert to prevent modifications to the journal.
+func (s *StateDB) setTransientState(addr common.Address, key, value common.Hash) {
+    s.transientStorage.Set(addr, key, value)
+}
 ```
 
-`prev == value` guard (H1 satisfied; idempotent writes skip journal). Otherwise journals the change.
+Two notable properties:
 
-**Revert path** (`journal.go:416-418`):
+1. `prev == value` short-circuit (line 548-550): idempotent
+   writes don't journal — safe because revert-to-equal-value is
+   a no-op anyway.
+2. `journal.transientStateChange(addr, key, prev)` is called
+   before `setTransientState` — the journal records the
+   pre-write value, so revert restores it.
+
+Revert handler at `core/state/journal.go:416-418`:
+
 ```go
 func (ch transientStorageChange) revert(s *StateDB) {
     s.setTransientState(ch.account, ch.key, ch.prevalue)
 }
 ```
 
-Calls `setTransientState` (lowercase) which bypasses journaling (`statedb.go:557-559`) and writes directly via `transientStorage.Set`. If `prevalue == 0`, `Set` deletes; if non-zero, `Set` writes. H8 satisfied implicitly because the journaled `prev` is exactly what's restored.
+Calls the lowercase `setTransientState` to bypass journaling —
+preventing infinite recursion on revert. If `prevalue` is zero,
+the inner `transientStorage.Set` deletes the key; if non-zero,
+it writes. **H8 is satisfied:** the journaled `prev` is exactly
+what's restored, regardless of whether the new value was zero
+or not.
 
-**Snapshot/revert** (journal slice length + replay in reverse, shared with SSTORE; framework at `journal.go` and `statedb.go::Snapshot/RevertToSnapshot`).
+Opcode plumbing at `core/vm/eips.go:200-218`:
 
-**Opcode plumbing** (`core/vm/eips.go:204-220`): `opTload` reads `evm.StateDB.GetTransientState(scope.Contract.Address(), hash)`; `opTstore` writes `evm.StateDB.SetTransientState(scope.Contract.Address(), loc.Bytes32(), val.Bytes32())`. Both key on `scope.Contract.Address()` (confirmed executing-account under 7702 in item #83).
-
-### erigon v3.0.0-beta1-3506
-
-**Data structure.** `IntraBlockState.transientStorage: transientStorage = map[accounts.Address]Storage` (`execution/state/intra_block_state.go:176`, `transient_storage.go:28`) — nested map with per-address Storage sub-maps. Reset in `Reset` (`intra_block_state.go:367`) and `Finalise` (`:2230`).
-
-**Set semantics** (`transient_storage.go:36-51`):
 ```go
-func (t transientStorage) Set(addr accounts.Address, key accounts.StorageKey, value uint256.Int) {
-    slots, ok := t[addr]
-    if value.IsZero() {
-        if !ok { return }
-        slots[key] = value
-        return
+// opTload implements TLOAD opcode
+func opTload(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    loc := scope.Stack.peek()
+    hash := common.Hash(loc.Bytes32())
+    val := evm.StateDB.GetTransientState(scope.Contract.Address(), hash)
+    loc.SetBytes(val.Bytes())
+    return nil, nil
+}
+
+// opTstore implements TSTORE opcode
+func opTstore(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    if evm.readOnly {
+        return nil, ErrWriteProtection
     }
-    if !ok { slots = make(Storage); t[addr] = slots }
-    slots[key] = value
+    loc := scope.Stack.pop()
+    val := scope.Stack.pop()
+    evm.StateDB.SetTransientState(scope.Contract.Address(), loc.Bytes32(), val.Bytes32())
+    return nil, nil
 }
 ```
 
-**Minor semantic difference from geth**: erigon does NOT delete zero-valued entries — it writes zero into the slot map. This is observationally equivalent at the TLOAD level because `Get` returns `uint256.Int{}` (zero) for both absent and zero-valued entries, but it's a memory-retention difference, not a consensus one. Flagged here because readers who notice the asymmetry shouldn't chase it as a bug.
-
-**TSTORE path** (`intra_block_state.go:1440-1456`): matches geth exactly — `prev == value` short-circuit, `journal.append(transientStorageChange{...})`, then `setTransientState` (lowercase, bypasses journaling).
-
-**Revert path** (`journal.go:502-505`): `s.setTransientState(ch.account, ch.key, ch.prevalue)` — same as geth.
-
-**Opcode plumbing** (`execution/vm/instructions.go`): uses `scope.Contract.Address()` for executing-account identity (from item #83 audit).
+Both opcodes key on `scope.Contract.Address()` — the executing
+account (item #83 confirms this is `A` for 7702-delegated
+calls, not `B`). TSTORE has the static-context guard
+`evm.readOnly`. Snapshot/revert is shared with SSTORE through
+the StateDB framework.
 
 ### besu
 
-**Data structure.** `TxValues.transientStorage: UndoTable<Address, Bytes32, Bytes32>` (`evm/src/main/java/org/hyperledger/besu/evm/frame/TxValues.java:72`). Single Guava Table wrapped in Besu's in-tree `UndoTable` that records every mutation in a linear `undoLog`.
+besu's transient storage uses an `UndoTable` — a Guava Table
+wrapper that records every mutation in a linear undo log. The
+storage lives on per-tx `TxValues`:
 
-**`UndoTable.put`** (`collections/undo/UndoTable.java:139-143`):
 ```java
+// TxValues.java (per-tx-shared transient storage)
+record TxValues(
+    UndoSet<Address> warmedUpAddresses,
+    UndoMap<Address, StorageSlotKey, UInt256> warmedUpStorage,
+    // ...
+    UndoTable<Address, Bytes32, Bytes32> transientStorage,
+    // ...
+)
+```
+
+Each `MessageFrame` captures `undoMark = txValues.transientStorage().mark()`
+at construction (`MessageFrame.java:294`, also covering all
+other UndoSets/UndoMaps in TxValues). Rollback calls
+`txValues.undoChanges(undoMark)` which walks `transientStorage.undo(mark)`.
+
+TSTORE handler at
+`evm/.../operation/TStoreOperation.java:35-52`:
+
+```java
+public OperationResult execute(final MessageFrame frame, final EVM evm) {
+    final UInt256 key = UInt256.fromBytes(frame.popStackItem());
+    final UInt256 value = UInt256.fromBytes(frame.popStackItem());
+
+    final long cost = gasCalculator().getTransientStoreOperationGasCost();
+
+    final long remainingGas = frame.getRemainingGas();
+    if (frame.isStatic()) {
+        return new OperationResult(remainingGas, ExceptionalHaltReason.ILLEGAL_STATE_CHANGE);
+    } else if (remainingGas < cost) {
+        return new OperationResult(cost, ExceptionalHaltReason.INSUFFICIENT_GAS);
+    } else {
+        frame.setTransientStorageValue(frame.getRecipientAddress(), key, value);
+        return new OperationResult(cost, null);
+    }
+}
+```
+
+Calls `frame.setTransientStorageValue(...)` which in turn calls
+`txValues.transientStorage().put(addr, key, value)`. The
+`UndoTable.put` implementation:
+
+```java
+// collections/undo/UndoTable.java:139-143
 public V put(final R rowKey, final C columnKey, final V value) {
     V oldV = delegate.put(rowKey, columnKey, value);
     undoLog.add(new UndoEntry<>(rowKey, columnKey, oldV));
@@ -178,37 +262,316 @@ public V put(final R rowKey, final C columnKey, final V value) {
 }
 ```
 
-Every write appends an undo entry, unconditionally — no `if oldV == value` guard. This means idempotent writes still add entries. Harmless under revert (replay just re-puts the same value), but increases undo-log length compared to geth/revm/erigon.
+Every write **unconditionally** appends an undo entry — no
+`if oldV == value` guard. Idempotent writes still add entries
+(harmless under revert; just bloats the log).
 
-**`UndoTable.undo`** (`UndoTable.java:76-88`):
+`UndoTable.undo(mark)`:
+
 ```java
+// UndoTable.java:76-88
 public void undo(final long mark) {
     int pos = undoLog.size() - 1;
     while (pos >= 0 && undoLog.get(pos).level > mark) {
         final var entry = undoLog.get(pos);
         undoLog.remove(pos);
-        if (entry.value() == null) { delegate.remove(entry.row(), entry.column()); }
-        else { delegate.put(entry.row(), entry.column(), entry.value()); }
+        if (entry.value() == null) {
+            delegate.remove(entry.row(), entry.column());
+        } else {
+            delegate.put(entry.row(), entry.column(), entry.value());
+        }
         pos--;
     }
 }
 ```
 
-Walks entries with `level > mark` in reverse. If the stored `oldV` was `null` (absent key), remove; otherwise, restore the prior value. H8 is satisfied: zero writes that displaced non-null still journal and the undo re-puts the non-null prior value.
+Walks entries with `level > mark` in reverse. Stored `oldV ==
+null` (key was absent) → remove; non-null → restore prior
+value. **H8 is satisfied:** zero writes that displaced a
+non-null prior still journal, and the undo re-puts the
+non-null prior.
 
-**Frame entry**: each `MessageFrame` captures `undoMark = txValues.transientStorage().mark()` at construction (`MessageFrame.java:294`).
+Frame lifecycle: `frame.rollback()` is called from
+`AbstractMessageProcessor.handleStateGasSpill`, which is
+invoked from `exceptionalHalt` and `revert`. Successful
+completion does NOT call rollback — committed children's undo
+entries remain in the log and roll back only if the parent
+later reverts (parent's earlier `undoMark` covers them). H5
+and H7 both satisfied.
 
-**Revert path**: `AbstractMessageProcessor.clearAccumulatedStateBesidesGasAndOutput` calls `frame.rollback()` at line 134, which calls `txValues.undoChanges(undoMark)` (`MessageFrame.java:1408-1410`), which in turn calls `transientStorage.undo(mark)` (`TxValues.java:134`). `clearAccumulatedStateBesidesGasAndOutput` is invoked from `handleStateGasSpill`, which is invoked from `exceptionalHalt` and `revert` (`:195`, `:207`) — both REVERT opcode and exceptional halts roll back.
+TSTORE keys on `frame.getRecipientAddress()` (the executing
+account, item #83).
 
-**Successful completion**: `completedSuccess` (`:217-221`) commits `WorldUpdater` but does NOT call `frame.rollback()`. Successful children's undo entries remain in the log and will be rolled back only if the parent later reverts (parent's earlier `undoMark` covers them). H5 and H7 both satisfied.
+### erigon
 
-**Opcode plumbing** (`operation/TStoreOperation.java:49`, `TLoadOperation.java:46`): `frame.setTransientStorageValue(frame.getRecipientAddress(), key, value)` / `frame.getTransientStorageValue(frame.getRecipientAddress(), slot)`. Keys on `getRecipientAddress()` (executing-account; confirmed under 7702 in item #83).
+erigon's transient storage is a nested map and the journal/revert
+plumbing mirrors geth's:
+
+```go
+// execution/state/transient_storage.go:27-51
+type transientStorage map[accounts.Address]Storage
+
+func (t transientStorage) Set(addr accounts.Address, key accounts.StorageKey, value uint256.Int) {
+    slots, ok := t[addr]
+    if value.IsZero() {
+        if !ok {
+            return
+        }
+        slots[key] = value
+        return
+    }
+    if !ok {
+        slots = make(Storage)
+        t[addr] = slots
+    }
+    slots[key] = value
+}
+```
+
+**Minor semantic difference from geth:** erigon does NOT delete
+the slot map entry on zero-write; it writes zero into the
+existing slot map. This is observationally equivalent at the
+TLOAD level (`Get` returns `uint256.Int{}` for both absent and
+zero-valued entries) but is a memory-retention difference, not
+a consensus one.
+
+```go
+// execution/state/intra_block_state.go:1444-1456 (SetTransientState)
+func (sdb *IntraBlockState) SetTransientState(addr accounts.Address, key accounts.StorageKey, value uint256.Int) {
+    prev := sdb.GetTransientState(addr, key)
+    if prev == value {
+        return
+    }
+    sdb.journal.append(transientStorageChange{
+        account:  addr,
+        key:      key,
+        prevalue: prev,
+    })
+    sdb.setTransientState(addr, key, value)
+}
+```
+
+Same `prev == value` short-circuit and same journal-append
+pattern as geth. Revert handler at
+`execution/state/journal.go:502-505`:
+
+```go
+func (ch transientStorageChange) revert(s *IntraBlockState) error {
+    s.setTransientState(ch.account, ch.key, ch.prevalue)
+    return nil
+}
+```
+
+Same as geth's. Snapshot/revert shares the journal slice
+length + replay-in-reverse mechanism with SSTORE.
+
+Opcode plumbing at `execution/vm/instructions.go` keys on
+`scope.Contract.Address()` (item #83).
+
+### revm
+
+revm uses a flat global `TransientStorage = HashMap<(Address,
+StorageKey), StorageValue>` on the journal:
+
+```rust
+// crates/context/src/journal/inner.rs:1027-1072
+/// Read transient storage tied to the account.
+///
+/// EIP-1153: Transient storage opcodes
+#[inline]
+pub fn tload(&mut self, address: Address, key: StorageKey) -> StorageValue {
+    self.transient_storage
+        .get(&(address, key))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Store transient storage tied to the account.
+///
+/// If values is different add entry to the journal
+/// so that old state can be reverted if that action is needed.
+///
+/// EIP-1153: Transient storage opcodes
+#[inline]
+pub fn tstore(&mut self, address: Address, key: StorageKey, new: StorageValue) {
+    let had_value = if new.is_zero() {
+        // if new values is zero, remove entry from transient storage.
+        // if previous values was some insert it inside journal.
+        // If it is none nothing should be inserted.
+        self.transient_storage.remove(&(address, key))
+    } else {
+        // insert values
+        let previous_value = self
+            .transient_storage
+            .insert((address, key), new)
+            .unwrap_or_default();
+
+        // check if previous value is same
+        if previous_value != new {
+            // if it is different, insert previous values inside journal.
+            Some(previous_value)
+        } else {
+            None
+        }
+    };
+
+    if let Some(had_value) = had_value {
+        // insert in journal only if value was changed.
+        self.journal
+            .push(ENTRY::transient_storage_changed(address, key, had_value));
+    }
+}
+```
+
+Three properties:
+
+1. **H8 satisfied:** zero-writes that displace a non-zero prior
+   still journal — the `remove` returns `Some(prev)` when there
+   was a prior value, which triggers the `if let Some(had_value)`
+   journal push.
+2. Idempotent writes (prev == new) skip journal — same
+   optimization as geth/erigon.
+3. Zero-write removes the key from the map, mirroring geth's
+   `delete` (but unlike erigon's "store zero in slot map").
+
+Revert handler at
+`crates/context/interface/src/journaled_state/entry.rs:413-429`:
+
+```rust
+JournalEntry::TransientStorageChange {
+    address,
+    key,
+    had_value,
+} => {
+    let Some(transient_storage) = transient_storage else {
+        return;
+    };
+    let tkey = (address, key);
+    if had_value.is_zero() {
+        // if previous value is zero, remove it
+        transient_storage.remove(&tkey);
+    } else {
+        // if not zero, reinsert old value to transient storage.
+        transient_storage.insert(tkey, had_value);
+    }
+}
+```
+
+Symmetric write/revert. Zero `had_value` restores "key absent"
+via remove; non-zero `had_value` restores the prior value via
+insert.
+
+Opcode plumbing at
+`crates/interpreter/src/instructions/host.rs` calls
+`context.host.tstore(target_address, index, value)` and
+`context.host.tload(target_address, *index)` — both key on
+`target_address()` (item #83).
+
+reth wires this revm via standard reuse pattern; no overrides.
+
+### ethrex
+
+ethrex uses a parent-chain `Substate` stack with per-frame
+local maps:
+
+```rust
+// crates/vm/levm/src/vm.rs:69-87
+pub struct Substate {
+    parent: Option<Box<Self>>,
+    selfdestruct_set: FxHashSet<Address>,
+    accessed_addresses: FxHashSet<Address>,
+    accessed_storage_slots: FxHashMap<Address, FxHashSet<H256>>,
+    created_accounts: FxHashSet<Address>,
+    pub refunded_gas: u64,
+    transient_storage: TransientStorage,
+    logs: Vec<Log>,
+}
+```
+
+`push_backup`/`commit_backup`/`revert_backup` lifecycle is
+covered in item #81 (the same machinery is used for
+`created_accounts` per EIP-6780). For transient storage:
+
+```rust
+// vm.rs:343-359
+/// Return the data associated with a transient storage entry, or zero if not present.
+pub fn get_transient(&self, to: &Address, key: &U256) -> U256 {
+    self.transient_storage
+        .get(&(*to, *key))
+        .copied()
+        .unwrap_or_else(|| {
+            self.parent
+                .as_ref()
+                .map(|parent| parent.get_transient(to, key))
+                .unwrap_or_default()
+        })
+}
+
+/// Return the data associated with a transient storage entry, or zero if not present.
+pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
+    self.transient_storage.insert((*to, *key), value);
+}
+```
+
+Two structural observations:
+
+1. **`set_transient` writes ONLY into the current
+   (top-of-stack) substate's local map.** It never touches the
+   parent. Per-frame isolation is automatic — the moment a
+   parent calls a child, `push_backup` clones the substate
+   pointer, and any child writes land in the child's local map.
+2. **`get_transient` recursively walks the parent chain on
+   miss.** Reads see any value written in the current frame OR
+   in any ancestor. H5/H6/H7 all satisfied:
+   - **Successful child:** `commit_backup` calls
+     `self.transient_storage.extend(delta.transient_storage)` —
+     child's writes flow up.
+   - **Reverted child:** `revert_backup` discards the current
+     substate; child's writes vanish; reads from then on fall
+     through to the parent.
+   - **Reverted parent:** the parent's substate is itself a
+     child of *its* parent; when the parent reverts, the
+     parent's substate (including any committed grandchild
+     writes that flowed up) is discarded as a unit.
+
+`TSTORE` semantics: zero-writes *do* insert a zero entry rather
+than removing — observationally equivalent because
+`get_transient` returns zero for absent keys too.
+
+Opcode plumbing at
+`crates/vm/levm/src/opcode_handlers/stack_memory_storage_flow.rs`:
+TLOAD uses `vm.substate.get_transient(&vm.current_call_frame.to, &key)`;
+TSTORE uses `vm.substate.set_transient(&vm.current_call_frame.to, &key, value)`.
+Both key on `current_call_frame.to` (item #83).
 
 ### nethermind
 
-**Data structure.** `TransientStorageProvider : PartialStorageProviderBase` (`Nethermind.State/TransientStorageProvider.cs:14`) shares the base class's `_changes: List<Change>` + `_intraBlockCache: Dictionary<StorageCell, StackList<int>>` mechanism with `PersistentStorageProvider` (for regular SSTORE). The ONLY override is `GetCurrentValue` (returns zero if no cached value rather than hitting disk).
+nethermind's `TransientStorageProvider` shares its entire
+revert mechanism with `PersistentStorageProvider` via a common
+base class:
 
-**Snapshot** (`PartialStorageProviderBase.cs:59-69`):
+```csharp
+// Nethermind.State/TransientStorageProvider.cs
+internal sealed class TransientStorageProvider(ILogManager? logManager) : PartialStorageProviderBase(logManager)
+{
+    /// <summary>
+    /// Get the storage value at the specified storage cell
+    /// </summary>
+    /// <param name="storageCell">Storage location</param>
+    /// <returns>Value at cell</returns>
+    protected override ReadOnlySpan<byte> GetCurrentValue(in StorageCell storageCell) =>
+        TryGetCachedValue(storageCell, out byte[]? bytes) ? bytes! : StorageTree.ZeroBytes;
+}
+```
+
+The ONLY override is `GetCurrentValue` — and it differs from
+the persistent provider only in returning `ZeroBytes` instead
+of hitting disk on cache miss. Snapshot/restore, change-list
+management, and per-cell index stack are all inherited from
+`PartialStorageProviderBase`.
+
+`PartialStorageProviderBase.TakeSnapshot`:
+
 ```csharp
 public int TakeSnapshot(bool newTransactionStart)
 {
@@ -219,13 +582,18 @@ public int TakeSnapshot(bool newTransactionStart)
 }
 ```
 
-Snapshot = current position in `_changes`.
+Snapshot = current position in `_changes`. `Restore(snapshot)`
+walks `_changes` from current position back to `snapshot`,
+popping the per-cell `_intraBlockCache` index stack for each
+undone change and truncating `_changes`. Post-restore
+`GetCurrentValue` returns the pre-change value (because the
+per-cell index stack now points at the prior write, or is
+empty → `ZeroBytes`).
 
-**Restore** (`PartialStorageProviderBase.cs:76-142`): walks `_changes` from current position back to `snapshot`, popping the per-cell index stack in `_intraBlockCache` for each undone change, and truncating `_changes`. Post-restore the next `GetCurrentValue` returns the pre-change value because the index stack now points at the prior write (or is empty → zero).
+Composite snapshot: `WorldState.TakeSnapshot` takes three
+snapshots simultaneously (persistent, transient, state);
+`WorldState.Restore` restores all three:
 
-**TSTORE/TLOAD plumbing** (`Evm/Instructions/EvmInstructions.Storage.cs:85-116`, `:35-61`): use `vm.VmState.Env.ExecutingAccount` as the storage-cell address (consistent with item #83).
-
-**Snapshot composition**. `WorldState.TakeSnapshot` (`WorldState.cs:345-350`) takes three snapshots simultaneously: persistent storage, transient storage, state. `WorldState.Restore` (`:355-360`) restores all three:
 ```csharp
 public void Restore(Snapshot snapshot)
 {
@@ -235,119 +603,318 @@ public void Restore(Snapshot snapshot)
 }
 ```
 
-`Snapshot.cs:31-36` defines the composite struct. CALL-entry and REVERT pathways (EvmInstructions.Call.cs, verified in item #81) use `state.TakeSnapshot()` / `state.Restore(snapshot)` — same mechanism as SSTORE, no divergent code path.
+CALL-entry and REVERT pathways
+(`Nethermind.Evm/Instructions/EvmInstructions.Call.cs`) use
+`state.TakeSnapshot()` / `state.Restore(snapshot)` — same
+mechanism as SSTORE.
 
-### ethrex LEVM
+Opcode handlers at
+`Nethermind.Evm/Instructions/EvmInstructions.Storage.cs:36-71`
+(TLOAD) and `:86-`(TSTORE):
 
-**Data structure.** `Substate` is a *linked list* of per-frame substates, each holding its own `transient_storage: TransientStorage` (`crates/vm/levm/src/vm.rs:70-87`):
-```rust
-pub struct Substate {
-    parent: Option<Box<Self>>,
-    ...
-    transient_storage: TransientStorage,  // FxHashMap<(Address, U256), U256>
-    logs: Vec<Log>,
+```csharp
+[SkipLocalsInit]
+public static EvmExceptionType InstructionTLoad<TGasPolicy, TTracingInst>(...)
+{
+    Metrics.TloadOpcode++;
+    TGasPolicy.Consume(ref gas, GasCostOf.TLoad);
+
+    if (!stack.PopUInt256(out UInt256 result)) goto StackUnderflow;
+
+    StorageCell storageCell = new(vm.VmState.Env.ExecutingAccount, in result);
+    ReadOnlySpan<byte> value = vm.WorldState.GetTransientState(in storageCell);
+
+    EvmExceptionType pushResult = stack.PushBytes<TTracingInst>(value);
+    // ...
+}
+
+[SkipLocalsInit]
+public static EvmExceptionType InstructionTStore<TGasPolicy>(...)
+{
+    Metrics.TstoreOpcode++;
+
+    VmState<TGasPolicy> vmState = vm.VmState;
+
+    // Disallow storage modification during static calls.
+    if (vmState.IsStatic) goto StaticCallViolation;
+
+    TGasPolicy.Consume(ref gas, GasCostOf.TStore);
+
+    if (!stack.PopUInt256(out UInt256 result)) goto StackUnderflow;
+
+    StorageCell storageCell = new(vmState.Env.ExecutingAccount, in result);
+    Span<byte> bytes = stack.PopWord256();
+
+    vm.WorldState.SetTransientState(in storageCell, !bytes.IsZero() ? bytes.ToArray() : BytesZero32);
+    // ...
 }
 ```
 
-**`push_backup`** (`vm.rs:109-113`): stashes current state as parent, starts fresh.
-**`commit_backup`** (`vm.rs:118-136`): merges current into parent via `self.transient_storage.extend(delta.transient_storage)`. Child's writes flow up to parent.
-**`revert_backup`** (`vm.rs:141-145`): discards current, adopts parent as self. Child's writes vanish.
+Both key on `vm.VmState.Env.ExecutingAccount` (item #83).
+TSTORE has the static-context guard. Notable: storage cells
+constructed for both opcodes use `Env.ExecutingAccount` (NOT
+`Env.CodeSource`) — so 7702 delegation correctly namespaces
+TSLoad/TStore on the authority `A`, not the target `B`.
 
-**`set_transient`** (`vm.rs:357-359`):
-```rust
-pub fn set_transient(&mut self, to: &Address, key: &U256, value: U256) {
-    self.transient_storage.insert((*to, *key), value);
+## Cross-reference table
+
+Hypotheses on rows; clients on columns. Cell shows the verified-equivalent finding.
+
+| Hypothesis                                | geth                                             | besu                                            | erigon                                          | revm                                                  | ethrex                                            | nethermind                                                            |
+|-------------------------------------------|--------------------------------------------------|-------------------------------------------------|--------------------------------------------------|--------------------------------------------------------|----------------------------------------------------|-----------------------------------------------------------------------|
+| H1: TSTORE journaled                      | `journal.transientStateChange(addr, key, prev)`  | `UndoTable.put` always appends `UndoEntry`     | same as geth                                    | `journal.push(transient_storage_changed(...))`         | per-frame substate is itself the journal           | `_changes.Add(...)` + `_intraBlockCache` stack push                   |
+| H2: snapshot/mark covers transient        | journal slice length (shared with SSTORE)        | `undoMark` covers all UndoTables in TxValues   | same                                            | `JournalCheckpoint { journal_i }` (shared with SSTORE) | `push_backup` covers entire substate               | `Snapshot.TransientStorageSnapshot` (shared with SSTORE in `WorldState.Restore`) |
+| H3: revert on REVERT opcode               | `RevertToSnapshot` replays journal              | `frame.rollback()` from `handleStateGasSpill` | same as geth                                    | `checkpoint_revert` replays journal                    | `revert_backup` discards substate                  | `WorldState.Restore(snapshot)` walks change list back                 |
+| H3: revert on exceptional halt            | yes                                              | yes                                              | yes                                             | yes                                                    | yes                                                | yes                                                                   |
+| H4: TLOAD reads current map               | `transientStorage.Get(addr, key)`               | `txValues.transientStorage().get(addr, key)`   | same as geth                                    | `transient_storage.get(&(addr, key))`                  | `get_transient` walks parent chain                 | `TryGetCachedValue(storageCell)`                                      |
+| H5: successful child writes survive       | parent journal contains child entries            | child's undo entries remain in log              | same as geth                                    | parent journal contains child entries                  | `commit_backup` extends parent's transient_storage | parent's `_changes` includes child's writes                            |
+| H6: reverted child writes vanish          | journal-replay restores prev                     | `undo(mark)` restores prev                       | same as geth                                    | journal-replay restores prev                            | `revert_backup` discards substate                  | `Restore(snapshot)` walks back                                          |
+| H7: reverted parent undoes nested         | journal-replay covers all descendants            | `undoMark` is hierarchical                       | same as geth                                    | journal-replay covers all descendants                   | parent-chain stack covers all descendants          | `_changes` covers all descendants                                      |
+| H8: TSTORE(k, 0) journals prior           | yes (via prev != value guard)                    | yes (UndoTable always logs)                      | yes                                              | yes (`remove` returns Some(prev) → journal push)        | yes (writes zero, prior captured by `push_backup`) | yes                                                                   |
+| H9: keys on `executing_account`           | `scope.Contract.Address()`                       | `frame.getRecipientAddress()`                    | same as geth                                    | `target_address()`                                     | `current_call_frame.to`                            | `Env.ExecutingAccount`                                                 |
+| H10: Osaka delta                          | none                                             | none                                              | none                                            | none                                                   | none                                               | none                                                                   |
+
+## Empirical tests
+
+### Test T1.1 (priority): canonical sibling-revert replay
+
+Pre-state: contract `X` has runtime code:
+
+```
+PUSH1 0x42
+PUSH1 0x05
+TSTORE
+PUSH1 0
+PUSH1 0
+REVERT
+```
+
+(Writes `0x42` to slot 5, then REVERTs.)
+
+Contract `Y` has runtime code:
+
+```
+PUSH1 0x05
+TLOAD
+PUSH1 0
+MSTORE
+PUSH1 32
+PUSH1 0
+RETURN
+```
+
+(Reads slot 5 and returns it.)
+
+Tx: parent contract `P` does
+`CALL(X, 0, 0, 0, 0, 0); CALL(Y, 0, 0, 0, 0, 32); RETURNDATACOPY; RETURN`.
+
+Expected (all six clients): returned word = `0`. Y's TLOAD on
+slot 5 of Y's executing-account namespace returns 0 because:
+- X's TSTORE wrote slot 5 in X's namespace.
+- X's REVERT rolled back the TSTORE.
+- Y's TLOAD reads from Y's namespace anyway (different
+  account), so even if X's revert had failed, the namespace
+  separation would mask it.
+
+To make the probe sharper, use a SINGLE contract for both
+calls and have the parent invoke it twice:
+
+```solidity
+function probe() external {
+    address X = ...;  // a contract with code: TSTORE(5, 1); REVERT;
+    address Y = ...;  // same contract with code: TLOAD(5); RETURN;
+    // ... parent calls X first, then Y, both from the same parent address
 }
 ```
 
-Writes ONLY into the current (top-of-stack) substate's local map — never touches parent. So the per-frame isolation is automatic by construction. Zero-writes *do* insert a zero entry (rather than removing) — observationally equivalent because `get_transient` returns zero for absent keys too.
+Or, simpler: parent contract calls itself twice. The first
+self-call (with input flag `revert=true`) does
+`TSTORE(5, 1); REVERT`. The second self-call (with input flag
+`revert=false`) does `TLOAD(5)`. Both calls execute the same
+parent contract code, so the executing-account namespace is the
+same (`parent`). The first call's revert must vanish.
 
-**`get_transient`** (`vm.rs:344-354`):
-```rust
-pub fn get_transient(&self, to: &Address, key: &U256) -> U256 {
-    self.transient_storage.get(&(*to, *key)).copied().unwrap_or_else(|| {
-        self.parent.as_ref().map(|parent| parent.get_transient(to, key)).unwrap_or_default()
-    })
-}
+### Test T1.2: parent IS X (self-sibling)
+
+Same as T1.1 but the parent IS the contract being self-called.
+Parent: `CALL(self, ... → TSTORE(5, 1); REVERT;); TLOAD(5)`.
+
+Expected: TLOAD returns 0.
+
+### Test T2.1: parent-write survives reverted child
+
+Parent contract: `TSTORE(5, 0x11); CALL(self, ... → TSTORE(5, 0x22); REVERT;); TLOAD(5);`.
+
+Expected: TLOAD returns `0x11`. Child's revert undoes the
+child's `0x22` write but NOT the parent's earlier `0x11`
+write.
+
+### Test T3.1 (H5): successful child's writes reach parent
+
+Parent contract: `CALL(self, ... → TSTORE(5, 0x77); STOP;); TLOAD(5);`.
+
+Expected: TLOAD returns `0x77`. Child committed; child's
+write flows up to the parent.
+
+### Test T3.2 (priority, H7): parent revert cascades through committed children
+
+Outer contract:
+```
+CALL(self, callType=A, ...)
+TLOAD(5)
+... (parent reverts via REVERT or runs out of gas)
 ```
 
-Recursively walks the parent chain on miss — reads see any value written in the current frame OR any ancestor. H5/H6/H7 all satisfied by construction: reverted frames have their substate discarded (reads fall through to parent); committed frames have their map merged into parent via `extend`.
+Where callType=A means: `CALL(self, callType=B, ...); REVERT`.
 
-**Frame lifecycle** (`opcode_handlers/system.rs:1042-1067`):
-```rust
-self.substate.push_backup();
-...
-pub fn handle_state_backup(&mut self, ctx_result: &ContextResult) -> Result<(), VMError> {
-    if ctx_result.is_success() {
-        self.substate.commit_backup();
-    } else {
-        self.substate.revert_backup();
-        self.restore_cache_state()?;
-    }
-    ...
-}
+Where callType=B means: `TSTORE(5, 0x44); STOP`.
+
+So: outer calls self (frame A); A calls self (frame B);
+B writes `TSTORE(5, 0x44)` and STOPs (commits); A reverts.
+Then outer would TLOAD slot 5.
+
+Expected (in a wrapper test that calls outer and checks the
+returndata): TLOAD returns `0`. B's `0x44` write was committed
+to A's substate; A's revert rolls back A's substate (including
+B's committed write); outer's TLOAD sees the pre-A state (`0`).
+
+### Test T4.1 (priority, H8): zero-write displaces prior
+
+Parent: `TSTORE(5, 0x55); CALL(self, ... → TSTORE(5, 0); REVERT;); TLOAD(5);`.
+
+Expected: TLOAD returns `0x55`. The child's TSTORE(5, 0)
+displaced 0x55 (temporarily); the child's REVERT must restore
+the prior `0x55`.
+
+A client that treated TSTORE(k, 0) as "no-op when prev == 0"
+would still pass T4.1 because prev = 0x55 ≠ 0. But a client
+that *failed to journal* zero-writes would fail T4.1 — the
+revert wouldn't have anything to restore.
+
+### Test T5.1: cross-contract namespace isolation
+
+Parent calls a different contract `A` (different address); `A`
+does `TSTORE(5, 0x99); STOP`. Parent then `TLOAD(5)`.
+
+Expected: parent's TLOAD returns 0. `A`'s TSTORE wrote slot 5
+of `A`'s namespace; parent's TLOAD reads slot 5 of *parent*'s
+namespace.
+
+### Test T6.1 (priority): deep nested stack with per-layer writes-and-reverts
+
+5-deep call chain where each layer writes a different slot,
+all but layer 0 revert:
+
+- Layer 0: `TSTORE(1, 0x01); CALL(layer 1); STOP`.
+- Layer 1: `TSTORE(2, 0x02); CALL(layer 2); REVERT`.
+- Layer 2: `TSTORE(3, 0x03); CALL(layer 3); REVERT`.
+- Layer 3: `TSTORE(4, 0x04); CALL(layer 4); REVERT`.
+- Layer 4: `TSTORE(5, 0x05); REVERT`.
+
+Then layer 0 reads each of slots 1..5.
+
+Expected: TLOAD(1) = 0x01, TLOAD(2..5) = 0.
+
+Each revert at depth d undoes exactly depth d's writes plus any
+committed descendants. Layer 0's `0x01` write at slot 1 stays.
+
+This probes besu's `UndoTable` mark nesting, nethermind's
+`_intraBlockCache` stack integrity, ethrex's parent-chain
+unwinding, and revm's journal `JournalCheckpoint` discipline.
+
+### Test T6.2 (priority): interleaved write/call/revert
+
+Parent:
+```
+TSTORE(1, 0xAA);
+CALL(self, ... → TSTORE(2, 0xBB); STOP;);
+TSTORE(1, 0xCC);
+CALL(self, ... → TSTORE(2, 0xDD); REVERT;);
+TLOAD(1);   // expected 0xCC
+TLOAD(2);   // expected 0xBB
 ```
 
-`push_backup` at every CALL entry (lines 826, 1042 — CREATE and CALL family both hit it); `commit_backup` on success, `revert_backup` on failure.
+Exercises that the journal/undo mechanism correctly handles
+interleaved commits and reverts in the same parent frame.
 
-**Opcode plumbing** (`opcode_handlers/stack_memory_storage_flow.rs:186-221`): TLOAD uses `vm.substate.get_transient(&vm.current_call_frame.to, &key)`; TSTORE uses `vm.substate.set_transient(&vm.current_call_frame.to, &key, value)`. Keys on `current_call_frame.to` (executing-account; confirmed under 7702 in item #83).
+### Test T6.5: gas exhaustion during TSTORE write
 
-### Cross-client cross-reference
+Parent: `TSTORE(5, 0x66); CALL(self, gas_limit=insufficient, ... → TSTORE(5, 0x77); ... runs out of gas); TLOAD(5);`.
 
-| behaviour | revm | geth | erigon | besu | nethermind | ethrex LEVM |
-|-----------|------|------|--------|------|------------|-------------|
-| mechanism | journal replay | journal replay | journal replay | undo log | position-unwind | parent-chain stack |
-| backing map | single flat HashMap | single flat map | nested addr→(key→val) map | Guava Table (undo-tracked) | change-list + per-cell idx stack | per-frame local map, parent chain |
-| mark/snapshot | `JournalCheckpoint { journal_i }` | journal slice length | journal slice length | `undoMark = transientStorage.mark()` | `_changes.Count - 1` | implicit (`push_backup`) |
-| TSTORE skip if unchanged? | yes (L1060) | yes (L548) | yes (L1445) | no (always journals) | — (provider-level dedupe elsewhere) | no (always writes) |
-| zero-TSTORE stores vs deletes? | deletes (L1051) | deletes (L44) | stores zero (L42) | stores zero (UndoTable) | stores zero | stores zero |
-| restore hook | `entry.revert(state, Some(tstorage), ...)` | `transientStorageChange.revert` | `transientStorageChange.revert` | `transientStorage.undo(mark)` | `TransientStorageProvider.Restore` | `revert_backup` pops parent |
-| called on REVERT? | yes (`checkpoint_revert`) | yes (`RevertToSnapshot`) | yes (`RevertToSnapshot`) | yes (`frame.rollback()` from `handleStateGasSpill`) | yes (`WorldState.Restore` from CALL handler) | yes (`handle_state_backup`) |
-| called on exceptional halt? | yes | yes | yes | yes | yes | yes |
+Expected: TLOAD returns `0x66`. The exceptional-halt path
+(out-of-gas) must invoke the same rollback as the explicit
+REVERT path.
 
-All six clients: yes / yes / yes on the three bottom rows. The storage-vs-deletes variation on zero-writes is observationally invisible (TLOAD returns zero regardless) and does not constitute divergence.
+### Test T7: TSTORE in 7702-delegated context (item #83 cross-check)
 
-## Fuzzing vectors
+Pre-state: A delegated to B (7702). B's code:
+`PUSH1 0x99; PUSH1 0x05; TSTORE; STOP`.
 
-Mainline positive controls (should ALL pass — client that diverges has a deep revert-replay bug):
+Tx: external EOA calls `A`.
 
-- **T1.1 — sibling-revert replay (the canonical probe).** Parent: `CALL(X, →{ TSTORE(5, 0x42); REVERT; })`; then `CALL(X, →{ TLOAD(5); MSTORE; RETURN; })`. Expected: returned word = 0. Target `X` must be a fixed contract so both sub-calls share the same executing-account namespace.
-- **T1.2 — self-sibling: parent IS X.** Parent writes TSTORE then CALLs itself → child TSTOREs & REVERTs → parent TLOADs. Same slot must read 0 (child's revert rolls back only the child's write, not the parent's).
-- **T2.1 — parent-write survives reverted child.** Parent: `TSTORE(5, 0x11); CALL(self, →{ TSTORE(5, 0x22); REVERT; }); TLOAD(5);` — expected `0x11`. Tests that child's revert undoes *only child's* write, not parent's prior write.
-- **T3.1 — successful child's writes reach parent (H5).** Parent: `CALL(self, →{ TSTORE(5, 0x77); STOP; }); TLOAD(5);` — expected `0x77`.
-- **T3.2 — parent reverts cascade even committed children (H7).** Outer: `CALL(self, →{ TSTORE(5, 0x33); CALL(self, →{ TSTORE(5, 0x44); STOP; }); REVERT; }); TLOAD(5);` — expected `0`. The inner child committed, but the middle frame reverted, so both inner's `0x44` and middle's `0x33` must vanish.
-- **T4.1 — zero-write displaces prior (H8).** Parent: `TSTORE(5, 0x55); CALL(self, →{ TSTORE(5, 0); REVERT; }); TLOAD(5);` — expected `0x55`. A client that treats TSTORE(k, 0) as a no-op (because value is zero) would fork: it would not journal, and the revert wouldn't restore the prior `0x55` (which would already be overwritten if the zero-write actually happened without journaling; *but* it was journaled, so the zero was temporarily in effect, and revert restores `0x55`).
-- **T4.2 — zero-overwriting-zero (idempotent).** Parent: `TSTORE(5, 0); TLOAD(5);` — expected 0. Trivial but catches off-by-one snapshot bugs.
-- **T5.1 — cross-contract namespace isolation.** Parent calls child A (different address); child A: `TSTORE(5, 0x99); STOP`. Parent: `TLOAD(5);` — expected `0`. Child's TSTORE is namespaced to `A`, not to parent. A client that failed the item #83 separation (executing-account vs bytecode-source) would also fail this, but the detection mode is TLOAD-level and different from item #83's LOG-level mode.
+Expected: `transient_storage[A, 5] = 0x99`. NOT
+`transient_storage[B, 5]`. The TSTORE keys on the executing
+account, which is `A` (per item #83), even though the bytecode
+came from `B`.
 
-Priority adversarial vectors (higher chance of catching a real bug):
+A subsequent TLOAD from B's code would read `transient_storage[A, 5]`
+(also keyed on A) and return `0x99`.
 
-- **T6.1 (priority) — deep nested stack: A→B→A→B→A where each layer writes-and-reverts a different slot.**
-  - Layer 0 (parent): TSTORE(1, 0x01); CALL → layer 1 (→ TSTORE(2, 0x02); CALL → layer 2 (→ TSTORE(3, 0x03); CALL → layer 3 (→ TSTORE(4, 0x04); CALL → layer 4 (→ TSTORE(5, 0x05); REVERT); REVERT); REVERT); STOP; ); TLOAD all of 1..5.
-  - Expected: TLOAD(1)=0x01, TLOAD(2)=0, TLOAD(3)=0, TLOAD(4)=0, TLOAD(5)=0.
-  - Each revert at depth d must undo exactly depth d's writes and the writes of any committed descendants at depth > d, without leaking to depth < d.
-  - Probes besu's `UndoTable` mark nesting, nethermind's `_intraBlockCache` stack integrity, and ethrex's parent-chain unwinding.
-- **T6.2 (priority) — interleaved write / call / revert pattern.**
-  - Parent: TSTORE(1, 0xAA); CALL(→{ TSTORE(2, 0xBB); STOP; }); TSTORE(1, 0xCC); CALL(→{ TSTORE(2, 0xDD); REVERT; }); TLOAD(1); TLOAD(2).
-  - Expected: TLOAD(1)=0xCC, TLOAD(2)=0xBB. Exercises that the journal/undo mechanism correctly handles interleaved commits and reverts in the same parent frame.
-- **T6.3 — TSTORE inside a STATICCALL frame.** Per EIP-1153 §semantics, TSTORE in static context must abort (`WRITEPROTECTION` or equivalent). But under 7702: `STATICCALL(A)` where `A` has a delegation designator to `B` — the static flag must propagate into B's execution. Probe: `STATICCALL(A, →{ TSTORE(5, 0x77); })` — expected TSTORE reverts with ILLEGAL_STATE_CHANGE and leaves transient storage unchanged. This overlaps with S3.2 (separate item) but is worth including here to sanity-check the propagation.
-- **T6.4 — SELFDESTRUCT interaction.** Parent (created-in-tx) writes TSTORE(5, 0xDEAD); SELFDESTRUCT; second call → TLOAD(5). EIP-6780 says the account is deleted; transient storage is transaction-scoped and survives the selfdestruct. Expected: TLOAD(5) = 0xDEAD. Tests that transient storage is NOT tied to account existence.
-- **T6.5 — gas exhaustion during TSTORE write.** Parent: TSTORE(5, 0x66); `CALL(self, gas_limit=INSUFFICIENT, →{ TSTORE(5, 0x77); /* runs out of gas */ }); TLOAD(5);` — expected `0x66`. Same as T4.1 but triggered by OOG rather than explicit REVERT. Exceptional-halt path must invoke the same rollback.
+## Conclusion
 
-## Negative controls (should fail catastrophically — guaranteed divergence if any client has a bug)
+No semantic divergence identified across EIP-1153 transient
+storage at the Prague/Osaka (Fusaka EL) target across all six
+audited clients. Every client journals/undo-tracks TSTORE
+writes, captures a snapshot/mark covering transient storage on
+CALL entry, and invokes the snapshot restore on REVERT and
+exceptional-halt paths. Five structurally distinct mechanisms
+all produce identical observable behaviour:
 
-- **N1 — "missed journaling on zero-write"**: a client that treated `TSTORE(k, 0)` as a no-op when prev == 0 (correct) but ALSO skipped journaling when prev != 0 (incorrect) would fail T4.1. Detection: T4.1's returned word is `0` instead of `0x55` — observable in a single tx receipt comparison.
-- **N2 — "forgot to wire transient to snapshot"**: a client where `TakeSnapshot()` did NOT capture transient storage would return `0x42` in T1.1 (child's TSTORE persisted). Detection: T1.1's returned word is `0x42` instead of `0`.
-- **N3 — "per-account journal bucket"**: a client that journaled per-account but missed per-key granularity would produce wrong values for T6.2 (interleaved writes in same account but different keys).
+- **revm/reth and geth**: classical journal-entry-replay,
+  shared with SSTORE.
+- **erigon**: journal-entry-replay with a nested
+  `map[Address]Storage` (zero-writes don't delete entries —
+  observationally equivalent at TLOAD level).
+- **besu**: per-mutation undo log on a Guava `UndoTable`, with
+  per-frame `undoMark` covering all UndoSets/UndoMaps in
+  `TxValues`. Idempotent writes always journal (no
+  short-circuit) — harmless under revert, slightly larger log.
+- **nethermind**: `TransientStorageProvider` shares the *exact*
+  change-list + per-cell index stack mechanism with
+  `PersistentStorageProvider` via `PartialStorageProviderBase`.
+  TSTORE bugs would be visible in SSTORE consensus tests.
+- **ethrex**: parent-chain `Substate` stack with per-frame
+  local maps. `revert_backup` discards the current substate;
+  `commit_backup` extends parent's map; reads recursively walk
+  parent chain on miss. Same machinery used for `created_accounts`
+  per EIP-6780 (item #81).
 
-## Notes on the SSTORE↔TSTORE mechanism sharing
+All six key TSTORE / TLOAD on the executing account (item #83
+property) — for 7702-delegated authorities, the storage
+namespace is the authority `A`, not the delegation target `B`.
 
-Two of the six clients (nethermind explicitly via `PartialStorageProviderBase`, revm implicitly via shared `JournalEntry` enum) use *the exact same* snapshot/restore machinery for both SSTORE and TSTORE. This is a refactoring-safety property: a bug in revert semantics would affect both, making it visible in SSTORE consensus tests, which are far more extensively tested than TSTORE.
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`, ethrex
+`v10.0.0-9`) confirms the source-only audit conclusion: status
+remains `source-code-reviewed`, impact `none`, and Osaka
+introduces no change.
 
-The other four clients (geth, erigon, besu, ethrex LEVM) use *closely parallel* mechanisms with shared top-level plumbing (same journal/undo framework, different entry kinds). Bugs specific to transient-only code paths could slip through SSTORE test suites.
+Two of the six clients use the *exact same* snapshot/restore
+machinery for both SSTORE and TSTORE (nethermind explicitly via
+`PartialStorageProviderBase`, revm implicitly via shared
+`JournalEntry` enum). This is a refactoring-safety property: a
+bug in revert semantics would affect both, making it visible
+in SSTORE consensus tests, which are extensively tested. The
+other four clients (geth, erigon, besu, ethrex) use closely
+parallel mechanisms with shared top-level plumbing, where bugs
+specific to transient-only code paths could in principle slip
+through SSTORE test suites.
 
-## Why fuzzing here is worth it
-
-The audit surface is narrow — five primary divergence modes, all identified — and the source consistency is high. But transient storage is only two forks old (Cancun, 2024) and EIP-1153 semantics at frame boundaries were never a source of real-world stress. The probe T1.1 is cheap (two sub-calls, ~30 bytes of bytecode per frame), produces a scalar output, and trivially differs in the negative case. T6.1 at depth 5 is only slightly more expensive and catches a strictly larger class of bugs.
-
-No code changes warranted by this audit.
+Priority fuzzing probes: `T1.1`/`T1.2` (canonical
+sibling-revert replay); `T2.1` (parent-write survives reverted
+child); `T3.2` (parent revert cascades through committed
+children — H7); `T4.1` (zero-write displaces prior — H8);
+`T6.1` (deep nested stack with per-layer writes-and-reverts);
+`T6.2` (interleaved write/call/revert); `T7` (TSTORE in
+7702-delegated context — item #83 cross-check).
