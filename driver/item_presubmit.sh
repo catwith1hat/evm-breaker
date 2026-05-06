@@ -19,6 +19,10 @@
 #       last_update: YYYY-MM-DD
 #       builds_on:   [<item-number>, ...]   (use [] if none)
 #       eips:        [EIP-<n>, ...]          (use [] if none)
+#       splits:      [<client>, ...]         required iff impact != none;
+#                                            forbidden when impact == none.
+#                                            Entries from {geth, besu, erigon,
+#                                            reth, ethrex, nethermind}.
 #       go_ethereum_version:
 #       ethrex_version:
 #       besu_version:
@@ -109,6 +113,7 @@ declare -A value_regex=(
     ["last_update:"]='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
     ["builds_on:"]='^\[([0-9]+[a-z]*([[:space:]]*,[[:space:]]*[0-9]+[a-z]*)*)?\]$'
     ["eips:"]='^\[(EIP-[0-9]+([[:space:]]*,[[:space:]]*EIP-[0-9]+)*)?\]$'
+    ["splits:"]='^\[((geth|besu|erigon|reth|ethrex|nethermind)([[:space:]]*,[[:space:]]*(geth|besu|erigon|reth|ethrex|nethermind))*)?\]$'
 )
 
 # Standard H2 sequence (excluding the conditional ## Mainnet reachability).
@@ -246,6 +251,41 @@ check_item() {
                 fi
             fi
         done
+    fi
+
+    # `splits:` is conditional: required when impact != none, forbidden
+    # when impact == none. Look it up directly in the front matter rather
+    # than via required_meta.
+    local splits_present=0 splits_value=""
+    if (( fm_close >= 0 )); then
+        local i
+        for ((i=1; i<fm_close; i++)); do
+            if [[ "${lines[$i]}" == "splits:"* ]]; then
+                splits_present=1
+                if [[ "${lines[$i]}" =~ ^[^:]+:[[:space:]]*(.*)$ ]]; then
+                    splits_value="${BASH_REMATCH[1]}"
+                    splits_value="${splits_value%"${splits_value##*[![:space:]]}"}"
+                fi
+                break
+            fi
+        done
+    fi
+    if [[ "$impact_value" == "none" ]]; then
+        if (( splits_present )); then
+            echo "$label: 'splits:' present but impact=none (only allowed when impact != none)" >&2
+            rc=1
+        fi
+    elif [[ -n "$impact_value" ]]; then
+        if (( ! splits_present )); then
+            echo "$label: 'splits:' field required when impact='$impact_value'" >&2
+            rc=1
+        else
+            local splits_re="${value_regex["splits:"]}"
+            if ! [[ "$splits_value" =~ $splits_re ]]; then
+                echo "$label: splits value '$splits_value' does not match expected format (e.g. [besu, reth])" >&2
+                rc=1
+            fi
+        fi
     fi
 
     # Build the required H2 sequence based on impact.

@@ -44,6 +44,7 @@ For each surface, read the corresponding code in **all six** clients and compare
      two `---` fences, before the H1) so GitHub renders it as a metadata
      table. Required keys: `status`, `impact`, `last_update` (ISO 8601),
      `builds_on` (list of item numbers), `eips` (list of `EIP-<n>`),
+     `splits` (list of clients — required iff `impact != none`),
      `go_ethereum_version`, `ethrex_version`, `besu_version`, `reth_version`,
      `erigon_version`, `nethermind_version`. Versions are sourced verbatim
      from `driver/get_versions.sh`, which encodes per-client quirks
@@ -103,6 +104,19 @@ When `impact ∈ {mainnet-proposer, mainnet-everyone}`, the README must
 include a `## Mainnet reachability` section justifying the classification;
 when not, the heading must be omitted entirely (presubmit enforces both
 directions).
+
+When `impact != none`, the front matter must include a `splits:` list
+naming the **clients** (use `reth`, not the codebase name `revm`) that
+would follow a divergent path away from correct mainnet behaviour. They
+don't all have to follow the same divergent path — just split off. So
+`splits: [besu, reth]` describes a 2-vs-4 split; `splits: [erigon]` is
+1-vs-5. Valid entries: `geth`, `besu`, `erigon`, `reth`, `ethrex`,
+`nethermind`. The field must be omitted when `impact: none`; for
+`impact: unknown` an empty list `[]` is acceptable when the splitters
+aren't yet identified. (Note that this is the only place where `reth`
+rather than `revm` is used: H3 client subsections under `## Findings`
+use `revm` because the EVM-level divergence lives in revm; `splits:`
+talks consensus, which is at the client level.)
 
 Cross-references to prior items live in `builds_on:` (front matter), not
 prose. The relevant EIPs go in `eips:`.
