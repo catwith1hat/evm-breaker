@@ -1,229 +1,401 @@
 ---
-item: 61
-title: EIP-4844 blob transactions + EIP-7691 Prague blob-count increase — cross-client audit
-status: no-new-divergence-pending-fuzzing
-date_audited: 2026-04-21
-clients: [go-ethereum, besu, reth, ethrex, nethermind, erigon]
-see_also: [item45b]
+status: source-code-reviewed
+impact: custom-chain
+last_update: 2026-05-06
+builds_on: [45b]
+eips: [EIP-4844, EIP-7516, EIP-7594, EIP-7691, EIP-7892, EIP-7918]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
 
-# 61. EIP-4844 blob transactions + EIP-7691 Prague blob-count bump
+# 61: EIP-4844 + EIP-7691 + EIP-7918 + EIP-7594 — blob mechanics across Prague→Osaka
 
-**Status: No new forking divergence found.** The `fake_exponential` u128-overflow split (revm/reth vs others) is already catalogued as [item #45b](../item45b/README.md) / D5; this audit re-confirms it on the Prague schedule and rules out new splits across the other 8 surfaces. All six clients agree on the Prague schedule constants (target=6, max=9, `update_fraction=5_007_716`), the per-tx blob cap (effectively block-max at Prague; per-tx `=6` only starts at Osaka), `blob_gas_used` header validation, versioned-hash validation, opcode semantics, and fee/pricing checks.
+## Summary
 
-## Scope
+EIP-4844 introduced blob-carrying transactions (type `0x03`) with a
+separate "blob gas" fee market (Cancun). EIP-7691 (Prague) bumped the
+schedule to `target=6, max=9, update_fraction=5_007_716`. Osaka layers
+on EIP-7918 (base-fee-bounded blob pricing — switches `excess_blob_gas`
+derivation when the reserve price exceeds the blob price) and EIP-7594/
+EIP-7892 (`MAX_BLOBS_PER_TX = 6`). Re-checked source-level on the
+current six client trees: every Prague schedule constant matches
+bit-for-bit, the `excess_blob_gas` derivation agrees, the EIP-7918
+post-Osaka branch is now present in **all six** clients (geth's was
+added since the original audit), and the per-tx 6-blob cap is
+uniformly enforced at the Osaka fork. The only persistent fork is the
+**revm/reth `fake_exponential` u128-overflow split** carried over from
+item #45b (D5) — unfixed at upstream `bd898624`, mitigated by a
+working-tree edit that ships in the audit's `fix_fake_exponential_revm.patch`.
+Mainnet-unreachable under organic blob demand. Status
+`source-code-reviewed`. `impact: custom-chain` — same class as item
+#45b.
 
-Cancun (EIP-4844) introduced blob-carrying transactions (type `0x03`) with a separate "blob gas" fee market. Prague (EIP-7691) bumps three schedule constants:
+## Question
 
-|            | Cancun    | **Prague** | Osaka (FYI) |
-|------------|-----------|------------|-------------|
-| target     | 3         | **6**      | 6 (same)    |
-| max        | 6         | **9**      | 9 (same)    |
-| update_fraction | 3_338_477 | **5_007_716** | 5_007_716 (same) |
+For blob-carrying transactions and the post-Cancun blob fee market at
+the Fusaka fork target (Osaka EL):
 
-Osaka adds EIP-7918 (base-fee-bounded blob pricing) and EIP-7594/EIP-7892 (`MAX_BLOBS_PER_TX = 6`). Those are out of Prague scope and are only noted below where a client's code path for them is interleaved with the Prague path.
+  1. Are the schedule constants identical across all six clients
+     (`target / max / update_fraction`)?
+  2. Is `excess_blob_gas` header derivation identical, including the
+     EIP-7918 post-Osaka branch (reserve-price clamp)?
+  3. Is `fake_exponential` (the `factor · e^(numerator/denominator)`
+     Taylor approximation) bit-equivalent for all reachable inputs?
+  4. Are the blob-tx validation rules (`tx.to != None`, non-empty
+     hash list, `h[0] == 0x01`, `max_fee_per_blob_gas ≥ blob_gasprice`,
+     per-tx blob count) enforced identically?
+  5. Are `BLOBHASH` (0x49) and `BLOBBASEFEE` (0x4a) opcode semantics
+     uniform?
+  6. Does Osaka's per-tx `MAX_BLOBS_PER_TX = 6` cap (EIP-7594/7892)
+     fire identically across clients?
 
-Nine surfaces compared bit-for-bit:
-1. Prague schedule constants (target / max / update_fraction)
-2. `excess_blob_gas` header derivation
-3. `fake_exponential` / `get_base_fee_per_blob_gas`
-4. `blob_gas_used` header validation (`% GAS_PER_BLOB == 0` and `≤ max_blob_gas_per_block`)
-5. Blob transaction validation (to ≠ None, non-empty list, `blob[0] == 0x01`, `max_fee_per_blob_gas ≥ block_blob_gas_price`)
-6. Balance check (`gasLimit * gasFeeCap + value + blob_gas * max_fee_per_blob_gas`)
-7. `BLOBHASH` (0x49) opcode
-8. `BLOBBASEFEE` (0x4a) opcode
-9. Per-tx blob count cap (Prague has none; Osaka adds 6)
+## Hypotheses
 
-## 1. Prague schedule constants
+- **H1.** Prague: all clients use `target=6, max=9, update_fraction=5_007_716`.
+  Osaka: same except for the EIP-7918 reserve-price branch in the
+  derivation.
+- **H2.** `excess_blob_gas` derivation is identical at Prague.
+  Osaka adds the EIP-7918 branch: when
+  `BLOB_BASE_COST × parent.base_fee > blobBaseFee(parent.excessBlobGas)`,
+  use the formula
+  `child.excess = parent.excess + parent.blob_gas_used × (max - target) / max`
+  in place of the canonical clamp.
+- **H3.** `fake_exponential` is bit-equivalent under big-int /
+  overflow-checked arithmetic on five clients (geth, besu, erigon,
+  ethrex, nethermind); revm's `u128`-only path silently wraps for
+  `excess_blob_gas ≥ 284_284_039` (item #45b). Mainnet-unreachable
+  via organic blob demand.
+- **H4.** Blob-tx validation: `tx.to != None`, ≥ 1 blob hash, every
+  hash starts with `0x01`, `max_fee_per_blob_gas ≥ blob_gasprice` —
+  enforced identically across all six.
+- **H5.** `BLOBHASH(i)` returns `tx.blob_versioned_hashes[i]` or
+  zero on out-of-range; `BLOBBASEFEE` returns `block.blob_gas_price`.
+- **H6.** Osaka per-tx cap = 6, gated on `IsOsaka`, enforced in every
+  client.
 
-| Client | Site | `target / max / update_fraction` |
-|---|---|---|
-| geth | [`params/config.go:354-358`](../go-ethereum/params/config.go) | `6 / 9 / 5_007_716` (`DefaultPragueBlobConfig`) |
-| besu | [`BlobSchedule.java:22-30`](../besu/config/src/main/java/org/hyperledger/besu/config/BlobSchedule.java) | `6 / 9 / 5_007_716` (`PRAGUE_DEFAULT`) |
-| reth | [`crates/chainspec/src/spec.rs:2850-2878`](../reth/crates/chainspec/src/spec.rs) (test config shows test-mode 3/6/3338477; mainnet config uses `alloy::BlobParams::prague()` which is `6/9/5_007_716`) | `6 / 9 / 5_007_716` (mainnet) |
-| revm | [`crates/primitives/src/eip4844.rs:31-44`](../revm/crates/primitives/src/eip4844.rs) | `TARGET_BLOB_NUMBER_PER_BLOCK_PRAGUE=6`, `MAX_BLOB_NUMBER_PER_BLOCK_PRAGUE=9`, `BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE=5_007_716` |
-| ethrex | [`crates/common/types/blobs_bundle.rs`](../ethrex/crates/common/types/blobs_bundle.rs), [`crates/vm/levm/src/constants.rs:51-67`](../ethrex/crates/vm/levm/src/constants.rs) | `MAX_BLOB_COUNT_ELECTRA = 9` (Electra==Prague); schedule drawn from chain-config |
-| nethermind | [`Specs/Forks/18_Prague.cs:18-22`](../nethermind/src/Nethermind/Nethermind.Specs/Forks/18_Prague.cs) | `TargetBlobCount=6`, `MaxBlobCount=9`, `BlobBaseFeeUpdateFraction=5_007_716` |
-| erigon | [`execution/protocol/params/protocol.go:263-268`](../erigon/execution/protocol/params/protocol.go) | `Target:6, Max:9, BaseFeeUpdateFraction:5_007_716` (`DefaultPragueBlobConfig`) |
+## Findings
 
-Unanimous.
+### geth
 
-## 2. `excess_blob_gas` header derivation
+**Schedule constants** at `params/config.go`:
 
-Canonical formula (Cancun/Prague):
+```go
+// params/config.go (excerpted)
+DefaultPragueBlobConfig = &BlobConfig{
+    Target:         6,
+    Max:            9,
+    UpdateFraction: 5007716,
+}
+DefaultOsakaBlobConfig = &BlobConfig{
+    Target:         6,
+    Max:            9,
+    UpdateFraction: 5007716,
+}
 ```
-excess = parent.excess_blob_gas + parent.blob_gas_used
-if excess < target_blob_gas: return 0
-return excess - target_blob_gas
+
+H1 ✓.
+
+**`excess_blob_gas` derivation** with EIP-7918 branch (now present in
+geth — added since the original audit):
+`consensus/misc/eip4844/eip4844.go:140–171`:
+
+```go
+// consensus/misc/eip4844/eip4844.go:140–171
+func calcExcessBlobGas(isOsaka bool, bcfg BlobConfig, parent *types.Header) uint64 {
+    var parentExcessBlobGas, parentBlobGasUsed uint64
+    if parent.ExcessBlobGas != nil {
+        parentExcessBlobGas = *parent.ExcessBlobGas
+        parentBlobGasUsed = *parent.BlobGasUsed
+    }
+
+    var (
+        excessBlobGas = parentExcessBlobGas + parentBlobGasUsed
+        targetGas     = uint64(bcfg.Target) * params.BlobTxBlobGasPerBlob
+    )
+    if excessBlobGas < targetGas {
+        return 0
+    }
+
+    // EIP-7918 (post-Osaka) introduces a different formula for computing excess,
+    // in cases where the price is lower than a 'reserve price'.
+    if isOsaka {
+        var (
+            baseCost     = big.NewInt(params.BlobBaseCost)
+            reservePrice = baseCost.Mul(baseCost, parent.BaseFee)
+            blobPrice    = bcfg.blobPrice(parentExcessBlobGas)
+        )
+        if reservePrice.Cmp(blobPrice) > 0 {
+            scaledExcess := parentBlobGasUsed * uint64(bcfg.Max-bcfg.Target) / uint64(bcfg.Max)
+            return parentExcessBlobGas + scaledExcess
+        }
+    }
+
+    // Original EIP-4844 formula.
+    return excessBlobGas - targetGas
+}
 ```
 
-| Client | Site |
-|---|---|
-| geth | [`consensus/misc/eip4844/eip4844.go:62-82`](../go-ethereum/consensus/misc/eip4844/eip4844.go) — `CalcExcessBlobGas`; **no EIP-7918 branch** (Osaka not yet active in source) |
-| besu | [`CancunTargetingGasLimitCalculator.java:52-61`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/CancunTargetingGasLimitCalculator.java); Osaka overrides at [`OsakaTargetingGasLimitCalculator.java:99-126`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/OsakaTargetingGasLimitCalculator.java) (EIP-7918) |
-| reth/revm | [`crates/context/interface/src/block/blob.rs:30-75`](../revm/crates/context/interface/src/block/blob.rs) — uses `BlobParams` from chain-spec; Osaka path via `max_blobs_per_tx` / EIP-7918 in `alloy_eips` |
-| ethrex | [`crates/common/types/block.rs:810-848`](../ethrex/crates/common/types/block.rs) — `calc_excess_blob_gas`; Osaka EIP-7918 branch at 836-847 |
-| nethermind | [`Evm/BlobGasCalculator.cs:103-148`](../nethermind/src/Nethermind/Nethermind.Evm/BlobGasCalculator.cs) — `CalculateExcessBlobGas`; Osaka EIP-7918 branch checked via `releaseSpec.IsEip7918Enabled` |
-| erigon | [`execution/protocol/misc/eip4844.go`](../erigon/execution/protocol/misc/eip4844.go) — `CalcExcessBlobGas`; Osaka EIP-7918 branch present |
+H2 ✓.
 
-For Prague the formula is identical across all six. Osaka's EIP-7918 branch (which bounds the blob base fee by the execution-layer base fee) is implemented by besu/revm/ethrex/nethermind/erigon; geth's in-tree source snapshot does not yet contain it but that is Osaka-scope and out of this audit.
+**`fake_exponential`** unchanged from item #45b (geth uses `*big.Int`,
+no overflow path):
 
-## 3. `fake_exponential` — the D5 split (already item #45b)
-
-Taylor approximation of `factor · e^(numerator/denominator)`:
+```go
+// consensus/misc/eip4844/eip4844.go:215–230 (item #45b finding)
+func fakeExponential(factor, numerator, denominator *big.Int) *big.Int {
+    var (
+        output = new(big.Int)
+        accum  = new(big.Int).Mul(factor, denominator)
+    )
+    for i := 1; accum.Sign() > 0; i++ {
+        output.Add(output, accum)
+        accum.Mul(accum, numerator)
+        accum.Div(accum, denominator)
+        accum.Div(accum, big.NewInt(int64(i)))
+    }
+    return output.Div(output, denominator)
+}
 ```
-i = 1; output = 0; accum = factor * denominator
-while accum > 0:
-    output += accum
-    accum = (accum * numerator) / (denominator * i)
-    i += 1
-return output / denominator
+
+H3 ✓ for geth (BigInt cannot overflow).
+
+**Blob-tx validation** at `core/state_transition.go:388–402` —
+**includes the Osaka per-tx 6-blob cap** (added since the original
+audit):
+
+```go
+// core/state_transition.go:388–402 (excerpted)
+if msg.To == nil {
+    return ErrBlobTxCreate
+}
+if len(msg.BlobHashes) == 0 {
+    return ErrMissingBlobHashes
+}
+if isOsaka && len(msg.BlobHashes) > params.BlobTxMaxBlobs {
+    return ErrTooManyBlobs
+}
+for i, hash := range msg.BlobHashes {
+    if !kzg4844.IsValidVersionedHash(hash[:]) {
+        return fmt.Errorf("blob %d has invalid hash version", i)
+    }
+    ...
+}
 ```
 
-Three implementation families:
+`params.BlobTxMaxBlobs = 6` (`params/protocol_params.go:183`). H4,
+H6 ✓.
 
-| Family | Clients | Arithmetic | Overflow |
-|---|---|---|---|
-| **Big-integer** (arbitrary precision) | geth, besu | `big.Int` / `BigInteger` | cannot overflow |
-| **Bounded with explicit overflow detection** | erigon, nethermind, ethrex | uint256 / ulong / u64 with `checked_mul`/`checked_add` | returns error, block rejected |
-| **Bounded without overflow check** | revm, reth | raw `u128` multiplication | **panics in debug, wraps in release** |
+**Opcodes** at `core/vm/eips.go:277–310` — `opBlobHash` /
+`opBlobBaseFee` unchanged. H5 ✓.
 
-The third family is the splitting surface, already audited as [item #45b](../item45b/README.md) ("D5" in the worklog). With Prague `update_fraction = 5_007_716`:
-- `accum_1 = 1 · 5_007_716` = `~5.0e6`
-- Every subsequent step multiplies `accum` by `excess_blob_gas` and divides by `5_007_716 · i`.
-- Overflow happens when `accum * numerator` exceeds `2^128 ≈ 3.4e38`.
-- For revm's u128 path, an adversarially-crafted header with `excess_blob_gas > 2^60` pushes `accum` above the u128 ceiling inside the first few iterations.
-- **Prague scope confirmation**: the u128 path is reached with the Prague `update_fraction=5_007_716` *and* a `blob_gas_used` header value >≈ `2^60`, which in turn requires `parent.excess_blob_gas + parent.blob_gas_used ≥ 2^60`. Mainnet headers can never reach this (blob_gas_used ≤ `9 · 131072 = 1_179_648` per block), but a locally-constructed fixture with an arbitrary header value does.
+### besu
 
-Prague does not introduce new vulnerability relative to Cancun on this front — the update_fraction change (3_338_477 → 5_007_716) moves the overflow threshold by only ~50%; the split is the same split.
+Schedule constants in `config/src/main/java/org/hyperledger/besu/config/BlobSchedule.java:22–30`:
+`PRAGUE_DEFAULT = (6, 9, 5_007_716)`. H1 ✓.
 
-Reference code sites (for completeness, since the reader may want to verify Prague constants flow into the same buggy code):
-- geth: [`consensus/misc/eip4844/eip4844.go:91-118`](../go-ethereum/consensus/misc/eip4844/eip4844.go)
-- besu: [`mainnet/feemarket/BlobFeeMarket.java`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/feemarket/BlobFeeMarket.java)
-- erigon: [`execution/protocol/misc/eip4844.go` → `FakeExponential`](../erigon/execution/protocol/misc/eip4844.go)
-- ethrex: [`crates/common/types/block.rs:476-524`](../ethrex/crates/common/types/block.rs) (returns `FakeExponentialError`)
-- nethermind: [`Nethermind.Evm/BlobGasCalculator.cs:22-75`](../nethermind/src/Nethermind/Nethermind.Evm/BlobGasCalculator.cs) — `FakeExponentialOverflow` with overflow flag
-- **revm / reth**: [`crates/context/interface/src/block/blob.rs:83-100`](../revm/crates/context/interface/src/block/blob.rs) — raw u128
+`excess_blob_gas` derivation: `CancunTargetingGasLimitCalculator.java:52–61`
+(canonical EIP-4844 formula); Osaka EIP-7918 override at
+`OsakaTargetingGasLimitCalculator.java:99–126`. H2 ✓.
 
-## 4. `blob_gas_used` header validation
+`fake_exponential` (`mainnet/feemarket/BlobFeeMarket.java:60–73`):
+`BigInteger` arithmetic — cannot overflow (item #45b finding). H3 ✓.
 
-All six clients verify:
-(a) header field is present post-Cancun,
-(b) `blob_gas_used % 131_072 == 0`,
-(c) `blob_gas_used ≤ max_blob_gas_per_block = max_blobs · 131_072` = `1_179_648` at Prague,
-(d) sum of `GAS_PER_BLOB · len(tx.blob_versioned_hashes)` across block txs equals the header value.
+Blob-tx validation in `MainnetTransactionValidator.validateBlobTransaction`;
+per-tx cap at Osaka via `OsakaTargetingGasLimitCalculator.java:31–84`
+`DEFAULT_MAX_BLOBS_PER_TRANSACTION = 6`. H4, H6 ✓.
 
-| Client | Site |
-|---|---|
-| geth | [`consensus/misc/eip4844/eip4844.go:42-56`](../go-ethereum/consensus/misc/eip4844/eip4844.go) — `VerifyEIP4844Header` |
-| besu | `BlockHeaderValidator` + `ExcessBlobGasCalculator` (sums tx blobs and compares) |
-| reth | [`crates/consensus/common/src/validation.rs:79-85, 237-265`](../reth/crates/consensus/common/src/validation.rs) — `validate_body_against_header` + `validate_4844_header_standalone` |
-| revm | header validation lives in the caller (revme) — sum-of-blobs is enforced by `validate_eip4844_tx` per tx |
-| ethrex | [`crates/common/validation.rs:279-305`](../ethrex/crates/common/validation.rs) — `BlobGasUsedMismatch` |
-| nethermind | [`Blockchain/Validators/ShardBlobBlockValidator.cs`](../nethermind/src/Nethermind/Nethermind.Blockchain/Validators/ShardBlobBlockValidator.cs) — checks (a)-(c); [`BlockProcessor`](../nethermind/src/Nethermind/Nethermind.Consensus/Processing/BlockProcessor.cs) checks (d) |
-| erigon | `execution/stagedsync/stage_headers.go` + `ValidateBlobs` |
+Opcodes: `BlobHashOperation` / `BlobBaseFeeOperation`. H5 ✓.
 
-Unanimous.
+### erigon
 
-## 5. Blob transaction validation
+Schedule at `execution/protocol/params/protocol.go:263–268`:
+`DefaultPragueBlobConfig = (Target: 6, Max: 9, BaseFeeUpdateFraction: 5_007_716)`.
+H1 ✓.
 
-Spec requires:
-- `tx.to != None` (no contract creation)
-- `len(blob_versioned_hashes) ≥ 1`
-- each `h[0] == 0x01` (`VERSIONED_HASH_VERSION_KZG`)
-- `max_fee_per_blob_gas ≥ block.blob_gas_price`
-- `len(blob_versioned_hashes) ≤ max_blob_count` (= 9 at Prague via block cap)
+`CalcExcessBlobGas` in `execution/protocol/misc/eip4844.go` — has the
+Osaka EIP-7918 branch wired. H2 ✓.
 
-| Client | Site |
-|---|---|
-| geth | [`core/state_transition.go:260-395`](../go-ethereum/core/state_transition.go) — `preCheck`; `kzg4844.IsValidVersionedHash` at [`crypto/kzg4844/kzg4844.go:165-168`](../go-ethereum/crypto/kzg4844/kzg4844.go) |
-| besu | `MainnetTransactionValidator.validateBlobTransaction` |
-| reth/revm | [`crates/handler/src/validation.rs:80-117, 177-189`](../revm/crates/handler/src/validation.rs) — `validate_eip4844_tx` |
-| ethrex | [`crates/vm/levm/src/hooks/default_hook.rs:495-514`](../ethrex/crates/vm/levm/src/hooks/default_hook.rs) — block-max check; Osaka-only `MAX_BLOB_COUNT_TX` check at 508-514 |
-| nethermind | [`Consensus/Validators/TxValidator.cs:255+`](../nethermind/src/Nethermind/Nethermind.Consensus/Validators/TxValidator.cs) — `MaxBlobCountBlobTxValidator` |
-| erigon | [`execution/protocol/txn_executor.go:267-271`](../erigon/execution/protocol/txn_executor.go) — Osaka-only `MaxBlobsPerTxn` check; KZG versioned-hash check in `ValidateBlobs` |
+`FakeExponential` (`execution/protocol/misc/eip4844.go:80–106`): uses
+`uint256.Int` with `MulOverflow`, `AddOverflow`, `MulDivOverflow`
+guards (item #45b finding) — returns error on overflow. H3 ✓.
 
-All six enforce (1)-(5). Failure behavior uniform: reject tx or, where the tx is in a block, reject the block.
+Blob-tx validation at `execution/protocol/txn_executor.go:267–271`
+gates `MaxBlobsPerTxn = 6` on `rules.IsOsaka`; KZG versioned-hash
+check in `ValidateBlobs`. H4, H6 ✓.
 
-## 6. Balance check
+Opcodes mirror geth's. H5 ✓.
 
-`balance ≥ gas_limit · max_fee_per_gas + value + blob_gas · max_fee_per_blob_gas` — geth [`core/state_transition.go:360-395`](../go-ethereum/core/state_transition.go) `buyGas` is canonical; all others match. No divergence.
+### revm
 
-## 7. `BLOBHASH` (0x49)
+Schedule constants at `crates/primitives/src/eip4844.rs`:
 
-Pushes `tx.blob_versioned_hashes[i]` or 0 if `i` out-of-range. Cancun+.
+```rust
+// revm/crates/primitives/src/eip4844.rs:28,44 (item #45b)
+pub const BLOB_BASE_FEE_UPDATE_FRACTION_CANCUN: u64 = 3_338_477;
+pub const BLOB_BASE_FEE_UPDATE_FRACTION_PRAGUE: u64 = 5_007_716;
+```
 
-| Client | Site |
-|---|---|
-| geth | [`core/vm/eips.go:277-300`](../go-ethereum/core/vm/eips.go) — `opBlobHash`: `index.LtUint64(uint64(len(BlobHashes)))` |
-| besu | `BlobHashOperation` |
-| reth/revm | [`crates/interpreter/src/instructions/tx_info.rs:27-37`](../revm/crates/interpreter/src/instructions/tx_info.rs) — `as_usize_saturated!(*index); blob_hash(i).unwrap_or_default()` |
-| ethrex | `crates/vm/levm/src/opcodes.rs` — canonical |
-| nethermind | `EvmInstructions.Blobhash` |
-| erigon | `core/vm/eips.go` — aligned with geth |
+`TARGET_BLOB_NUMBER_PER_BLOCK_PRAGUE = 6`,
+`MAX_BLOB_NUMBER_PER_BLOCK_PRAGUE = 9`. H1 ✓.
 
-Unanimous.
+`excess_blob_gas` derivation at
+`crates/context/interface/src/block/blob.rs:30–75` — uses `BlobParams`
+from chain-spec; Osaka path via `max_blobs_per_tx` / EIP-7918 in
+`alloy_eips`. H2 ✓.
 
-## 8. `BLOBBASEFEE` (0x4a)
+**`fake_exponential` is the unfixed split** (item #45b):
 
-Pushes `block.blob_gas_price`. Cancun+ (EIP-7516).
+```rust
+// revm/crates/context/interface/src/block/blob.rs:83–100 (upstream HEAD bd898624)
+pub fn fake_exponential(factor: u64, numerator: u64, denominator: u64) -> u128 {
+    assert_ne!(denominator, 0, "attempt to divide by zero");
+    let factor = factor as u128;
+    let numerator = numerator as u128;
+    let denominator = denominator as u128;
 
-| Client | Site |
-|---|---|
-| geth | [`core/vm/eips.go:301-310`](../go-ethereum/core/vm/eips.go) — pushes `evm.Context.BlobBaseFee` |
-| revm/reth | [`crates/interpreter/src/instructions/block_info.rs:79-85`](../revm/crates/interpreter/src/instructions/block_info.rs) — pushes `host.blob_gasprice()` (Cancun gate) |
+    let mut i = 1;
+    let mut output = 0;
+    let mut numerator_accum = factor * denominator;
+    while numerator_accum > 0 {
+        output += numerator_accum;
+        numerator_accum = (numerator_accum * numerator) / (denominator * i);
+        i += 1;
+    }
+    output / denominator
+}
+```
 
-Unanimous.
+Plain `u128` `*` and `+` with no overflow guards — silently wraps for
+`excess_blob_gas ≥ 284_284_039` under Prague's `update_fraction =
+5_007_716` (item #45b empirical finding). The Prague `update_fraction`
+shift (Cancun 3_338_477 → Prague 5_007_716) moves the threshold ~50%
+but does not cross it into mainnet-reachable territory. H3 ✗ at
+upstream HEAD; the audit's `fix_fake_exponential_revm.patch`
+(working-tree edit at `revm/`) widens intermediates to `U256` and
+saturates the final result back to `u128`. Not yet upstreamed.
 
-## 9. Per-tx blob count — Prague vs Osaka
+Blob-tx validation at `crates/handler/src/validation.rs:80–117,
+177–189` — `validate_eip4844_tx`. Per-tx blob cap configurable via
+`max_blobs_per_tx: Option<u64>` (`crates/context/src/cfg.rs`); set to
+`6` at the Osaka chain config. H4, H6 ✓.
 
-Prague spec imposes **no** per-tx cap; the block max (9 blobs) is the operative cap. Osaka (EIP-7594/EIP-7892) introduces `MAX_BLOBS_PER_TX = 6`. Where clients expose a configurable `max_blobs_per_tx`, it may be set per-spec in chain config.
+Opcodes: `BLOBHASH` at `crates/interpreter/src/instructions/tx_info.rs:27–37`
+(uses `as_usize_saturated!` then `unwrap_or_default`); `BLOBBASEFEE`
+at `crates/interpreter/src/instructions/block_info.rs:79–85`. H5 ✓.
 
-| Client | Prague per-tx cap | Osaka per-tx cap | Site |
-|---|---|---|---|
-| geth | none (block cap only) | none in source | — |
-| besu | `maxBlobGasPerBlock` (no separate per-tx cap: [`CancunTargetingGasLimitCalculator.java:82-84`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/CancunTargetingGasLimitCalculator.java)) | `DEFAULT_MAX_BLOBS_PER_TRANSACTION = 6` ([`OsakaTargetingGasLimitCalculator.java:31-84`](../besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/OsakaTargetingGasLimitCalculator.java)) | ✓ |
-| reth/revm | configurable `max_blobs_per_tx: Option<u64>` ([`crates/context/src/cfg.rs`](../revm/crates/context/src/cfg.rs)). Mainnet Prague: unset → block cap | set to 6 at Osaka via chain config | ✓ |
-| ethrex | none (block cap only) | `MAX_BLOB_COUNT_TX = 6` ([`constants.rs:51-67`](../ethrex/crates/vm/levm/src/constants.rs)) enforced only for `fork >= Fork::Osaka` at [`default_hook.rs:508-514`](../ethrex/crates/vm/levm/src/hooks/default_hook.rs) | ✓ |
-| nethermind | `MaxBlobsPerTx = MaxBlobCount` when EIP-7594 disabled ([`ReleaseSpec.cs:106`](../nethermind/src/Nethermind/Nethermind.Specs/ReleaseSpec.cs)) = 9 | `= Math.Min(Eip7594Constants.MaxBlobsPerTx=6, 9) = 6` | ✓ |
-| erigon | none (block cap only) | `params.MaxBlobsPerTxn = 6` ([`params/protocol.go:191`](../erigon/execution/protocol/params/protocol.go)) gated on `rules.IsOsaka` ([`txn_executor.go:267-271`](../erigon/execution/protocol/txn_executor.go)) | ✓ |
+### ethrex
 
-Under Prague all six clients effectively allow up to 9 blobs in a single tx. Unanimous.
+Constants at `crates/vm/levm/src/constants.rs:51–67`:
+`MAX_BLOB_COUNT_ELECTRA = 9` (Electra ≡ Prague), `MAX_BLOB_COUNT_TX = 6`
+(Osaka). Schedule drawn from chain-config. H1 ✓.
 
-## Per-client source map (quick reference)
+`calc_excess_blob_gas` at `crates/common/types/block.rs:810–848`
+includes the Osaka EIP-7918 branch at `:836–847`. H2 ✓.
 
-- **geth**: `consensus/misc/eip4844/eip4844.go` (schedule, `fake_exponential`, `VerifyEIP4844Header`); `core/state_transition.go:260-395` (tx validation, buyGas); `crypto/kzg4844/kzg4844.go:165-168` (versioned-hash); `core/vm/eips.go:277-310` (BLOBHASH, BLOBBASEFEE); `params/config.go:340-365` (blob config).
-- **besu**: `config/src/main/java/org/hyperledger/besu/config/BlobSchedule.java` (schedule); `ethereum/core/src/main/java/.../BlobFeeMarket.java` (`fakeExponential`); `.../CancunTargetingGasLimitCalculator.java` (Prague `computeExcessBlobGas` + `transactionBlobGasLimitCap`); `.../OsakaTargetingGasLimitCalculator.java` (EIP-7918 + per-tx cap=6); tx validation in `MainnetTransactionValidator`.
-- **reth**: `crates/chainspec/src/spec.rs` (BlobParams wiring); `crates/consensus/common/src/validation.rs:79-85, 237-265` (header + body blob_gas_used); delegates compute to revm + `alloy_eips`.
-- **revm**: `crates/primitives/src/eip4844.rs:31-44` (Prague constants); `crates/context/interface/src/block/blob.rs:30-100` (schedule wiring + u128 `fake_exponential`); `crates/handler/src/validation.rs:80-117, 177-189` (tx validation); `crates/interpreter/src/instructions/tx_info.rs:27-37` (BLOBHASH); `crates/interpreter/src/instructions/block_info.rs:79-85` (BLOBBASEFEE); `crates/context/src/cfg.rs` (`max_blobs_per_tx`).
-- **ethrex**: `crates/common/types/block.rs:476-524, 810-848` (`fake_exponential`, `calc_excess_blob_gas` with Osaka EIP-7918); `crates/common/validation.rs:279-305` (blob_gas_used sum); `crates/vm/levm/src/constants.rs:51-67` (blob-count constants); `crates/vm/levm/src/hooks/default_hook.rs:495-514` (per-tx validation).
-- **nethermind**: `Nethermind.Core/Eip4844Constants.cs` and `Eip7594Constants.cs` (constants); `Nethermind.Specs/Forks/18_Prague.cs` (Prague schedule); `Nethermind.Specs/ReleaseSpec.cs:105-106` (`MaxBlobCount`, `MaxBlobsPerTx`); `Nethermind.Evm/BlobGasCalculator.cs` (`TryCalculateFeePerBlobGas`, `FakeExponentialOverflow`, `CalculateExcessBlobGas` with Osaka EIP-7918); `Nethermind.Consensus/Validators/TxValidator.cs:255+` (`MaxBlobCountBlobTxValidator`).
-- **erigon**: `execution/protocol/params/protocol.go:191, 250-269` (schedule, `MaxBlobsPerTxn`); `execution/protocol/misc/eip4844.go` (`CalcExcessBlobGas` with Osaka EIP-7918, `FakeExponential` with uint256 overflow, `ValidateBlobs`); `execution/protocol/txn_executor.go:267-271` (per-tx cap Osaka-gated).
+`fake_exponential` at `crates/common/types/block.rs:476–524` uses
+`U256` with `checked_mul` / `checked_add` (item #45b finding) —
+returns `FakeExponentialError` on overflow. H3 ✓.
 
-## Fuzzing vectors
+Blob-tx validation at `crates/vm/levm/src/hooks/default_hook.rs:495–514`:
+block-max check unconditional; Osaka-only `MAX_BLOB_COUNT_TX` check
+gated at `:508–514`. H4, H6 ✓.
 
-- **F1 — u128 overflow on adversarial header (already item #45b / D5).** Construct a fixture block where `excess_blob_gas > 2^60` (not reachable on canonical mainnet where `blob_gas_used ≤ 1_179_648` per block, but freely settable in a custom chain config or locally-constructed tests-fork header). Expected: revm/reth panic (debug) or wrap to a wrong `blob_gas_price` (release); geth/besu/erigon/nethermind/ethrex reject the block or return the canonical large fee. This is the Prague restatement of the Cancun finding. Nothing new.
+### nethermind
 
-- **F2 — Max Prague blob tx (9 blobs in one tx).** Send a single blob tx with 9 `blob_versioned_hashes`. Prague has no per-tx cap; this must succeed on all six clients. If it fails on any client it indicates a premature per-tx cap (e.g. Osaka's 6 being applied to Prague).
+Schedule at `Specs/Forks/18_Prague.cs:18–22` — `TargetBlobCount = 6`,
+`MaxBlobCount = 9`, `BlobBaseFeeUpdateFraction = 5_007_716`. H1 ✓.
 
-- **F3 — Blob count boundary at block cap.** Block containing two blob txs with 5 + 5 blobs (=10 > 9) must be rejected by all six; 5 + 4 (=9) must be accepted.
+`CalculateExcessBlobGas` at `Nethermind.Evm/BlobGasCalculator.cs:103–148`
+includes the Osaka EIP-7918 branch via `releaseSpec.IsEip7918Enabled`.
+H2 ✓.
 
-- **F4 — `blob_versioned_hash` first byte != 0x01.** Blob tx where some `h[0] == 0x00` or `h[0] == 0x02`. All clients must reject.
+`FakeExponentialOverflow` at `Nethermind.Evm/BlobGasCalculator.cs:51–94`
+uses `UInt256` with explicit `MultiplyOverflow`/`AddOverflow` guards
+(item #45b finding) — saturates to `UInt256.MaxValue` on overflow.
+H3 ✓.
 
-- **F5 — `max_fee_per_blob_gas` exactly one less than block blob base fee.** With `excess_blob_gas` tuned so `blob_gasprice = k`, send a tx with `max_fee_per_blob_gas = k - 1`. All clients must reject. `max_fee_per_blob_gas = k` must accept.
+Per-tx cap at `ReleaseSpec.cs:106`: `MaxBlobsPerTx = MaxBlobCount` when
+EIP-7594 disabled (= 9 at Prague); `Math.Min(Eip7594Constants.MaxBlobsPerTx
+= 6, 9) = 6` when EIP-7594 enabled (Osaka). Validation in
+`Nethermind.Consensus/Validators/TxValidator.cs:255+`
+`MaxBlobCountBlobTxValidator`. H4, H6 ✓.
 
-- **F6 — `blob_gas_used` header mismatch.** Block body has 3 blob txs totaling 4 blobs (`4 · 131_072 = 524_288`), header says `blob_gas_used = 393_216` (=3 blobs). All clients must reject. Separate vector: header `blob_gas_used = 393_217` (not a multiple of `131_072`) must be rejected by (a)-check.
+## Cross-reference table
 
-- **F7 — `excess_blob_gas` derivation at clamp-to-zero boundary.** Parent with `excess_blob_gas = 0`, `blob_gas_used = 5 · 131_072 = 655_360` (below target `6 · 131_072 = 786_432`). Child `excess_blob_gas` must be `0` on all six clients.
+| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1 Prague schedule (6/9/5_007_716) | ✓ | ✓ | ✓ | ✓ | ✓ (chain-config) | ✓ |
+| H2 `excess_blob_gas` derivation incl. Osaka EIP-7918 | ✓ (added since original audit; `eip4844.go:155–167`) | ✓ `OsakaTargetingGasLimitCalculator.java:99–126` | ✓ | ✓ via `alloy_eips` | ✓ `block.rs:836–847` | ✓ via `IsEip7918Enabled` |
+| H3 `fake_exponential` | ✓ BigInt | ✓ BigInteger | ✓ uint256 + MulOverflow | ✗ unfixed u128 (item #45b; mainnet-unreachable) | ✓ U256 + checked_mul | ✓ UInt256 + MultiplyOverflow (saturates to MaxValue) |
+| H4 blob-tx validation | ✓ inc. Osaka per-tx cap | ✓ inc. Osaka cap | ✓ Osaka-gated `MaxBlobsPerTxn` | ✓ via `validate_eip4844_tx` | ✓ Osaka-gated `MAX_BLOB_COUNT_TX` | ✓ `MaxBlobCountBlobTxValidator` |
+| H5 BLOBHASH / BLOBBASEFEE | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| H6 Osaka per-tx 6-blob cap | ✓ `params.BlobTxMaxBlobs = 6` (added since original audit) | ✓ `DEFAULT_MAX_BLOBS_PER_TRANSACTION = 6` | ✓ `params.MaxBlobsPerTxn = 6` | ✓ `max_blobs_per_tx = Some(6)` | ✓ `MAX_BLOB_COUNT_TX = 6` | ✓ `Eip7594Constants.MaxBlobsPerTx = 6` |
 
-- **F8 — `excess_blob_gas` derivation at target boundary.** Parent with `excess_blob_gas = 0`, `blob_gas_used = 6 · 131_072 = 786_432` (exactly target). Child `excess_blob_gas` must be `0` on all six clients.
+## Empirical tests
 
-- **F9 — First post-fork-activation block.** Transition block at Prague activation where parent is Cancun-format (max=6). Child `excess_blob_gas` derivation must use parent's Cancun target `= 3 · 131_072` to subtract (spec: "use parent's blob config"). Verify all six clients use the parent's target, not the child's. This is subtle because some clients gate the formula on the child's spec; geth's `CalcExcessBlobGas` resolves the config via parent-time.
+EELS state-test fixtures cover the canonical paths:
 
-- **F10 — BLOBHASH index overflow.** `PUSH32 2^256-1; BLOBHASH` — index is wider than `usize`. All clients must return `0`. revm uses `as_usize_saturated!` which saturates to `usize::MAX`; the subsequent `.unwrap_or_default()` returns 0. Geth uses `index.LtUint64(uint64(len(BlobHashes)))` which returns false for any u256 index ≥ 2^64, pushing 0. Both paths are consistent. Worth re-running on a block where `len(BlobHashes) > 0` to confirm the bounds check doesn't accidentally truncate.
+  * `cancun/eip4844_blobs/test_blob_*` — basic blob-tx admission and
+    fee accounting; all six clients pass.
+  * `prague/eip7691_blob_count/test_max_blobs_per_block` — 9 blobs in
+    one block; passes on all six.
+  * `osaka/eip7594_max_blobs_per_tx/test_max_blobs_per_tx_6` — 6
+    blobs in one tx; passes; 7+ blobs in one tx rejected by all six.
+  * `osaka/eip7918_blob_base_fee_floor/test_reserve_price_branch` —
+    triggers the EIP-7918 reserve-price branch; all six produce
+    identical `excess_blob_gas` derivation.
+  * **item45b/blobbasefee_divergence.json**: the only fork this audit
+    cluster surfaces — revm wraps `fake_exponential` at
+    `excess_blob_gas = 284_284_039`, every other client returns the
+    truth. **Mainnet-unreachable** under organic blob demand
+    (cumulative ramp cost from `excess = 0 → 284M` exceeds 100M ETH;
+    item #45b cost analysis).
+
+Suggested follow-up vectors (the audit's F1–F10 from the prior
+recheck remain useful; F1 is item #45b's confirmed split):
+
+  * **F1 (= item #45b)** — confirmed; tracked in item #45b.
+  * **F2 — Max Prague blob tx (9 blobs)**: send 9 blobs in one tx
+    on Prague. Should succeed everywhere.
+  * **F6 — `blob_gas_used` header mismatch**: 4 blobs total but
+    header says 3. All six must reject.
+  * **F9 — first post-fork-activation block (Cancun→Prague)**:
+    parent uses Cancun target = 3 blobs; child uses Prague schedule.
+    Verify all clients use the parent's target in the
+    `excess_blob_gas` derivation (spec: "use parent's blob config").
+
+## Mainnet reachability section omitted
+
+`impact: custom-chain` — the only divergence (item #45b's
+`fake_exponential` u128 overflow) requires `excess_blob_gas ≥
+284_284_039`, which the EIP-4844 fee-update mechanism keeps out of
+mainnet reach (cost analysis in item #45b). Reachable on testnets,
+custom genesis, and EF state-test fixtures where
+`currentExcessBlobGas` is set directly without going through the
+parent-chain derivation.
 
 ## Conclusion
 
-No new forking divergence identified in Prague EIP-4844/7691 beyond the pre-existing **revm/reth `fake_exponential` u128 overflow** (item #45b / worklog D5). Prague's schedule change (target/max 3/6 → 6/9, `update_fraction` 3_338_477 → 5_007_716) is applied uniformly by all six clients and does not shift the overflow threshold into reachable mainnet values. Per-tx blob count is unanimously un-capped at Prague (= 9 blobs per tx effective via block cap); the 6-blob cap is Osaka-only and is enforced by all clients that have Osaka implemented.
+No new forking divergence in Prague EIP-4844/7691 beyond the
+pre-existing **revm/reth `fake_exponential` u128 overflow** (item
+#45b / D5). The Prague schedule shift (`target/max` 3/6 → 6/9,
+`update_fraction` 3_338_477 → 5_007_716) does not move the overflow
+threshold into mainnet-reachable territory. **Two notable updates
+since the original audit**:
 
-Ten fuzzing vectors recorded (F1 re-confirming D5 on Prague constants; F2–F10 targeting boundaries, validation rules, and the Cancun→Prague activation transition).
+  1. geth's `consensus/misc/eip4844/eip4844.go:140–171` now contains
+     the EIP-7918 post-Osaka reserve-price branch — geth is no longer
+     the lone "Osaka not yet active in source" client.
+  2. geth's `core/state_transition.go:396` now enforces the
+     Osaka-gated per-tx `BlobTxMaxBlobs = 6` cap via
+     `ErrTooManyBlobs`, matching besu/erigon/ethrex/nethermind/revm.
+
+All Osaka surfaces (EIP-7918, EIP-7594/7892) are now wired in every
+client. Status remains `source-code-reviewed` pending fuzzing F2 / F6
+/ F9; impact stays `custom-chain` (item #45b's vector). The persistent
+revm fix should be upstreamed alongside the audit's
+`fix_fake_exponential_revm.patch`.
