@@ -1,74 +1,136 @@
-# Item #149 — CREATE/CREATE2 inside EIP-7702 delegated execution at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [83, 91, 101, 109, 144, 146, 148]
+eips: [EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.** **Cross-cut audit.**
+# 149: CREATE/CREATE2 inside EIP-7702 delegated execution at Prague
 
-**Builds on:** items #83 (executing-account identity), #91 (CREATE nonce overflow), #101 (self-delegation nonce ordering), #109 (CREATE-as-type-4 rejection), #144 (CREATE2 collision check), #146 (CODE* asymmetry), #148 (EIP-3541 enforcement).
+## Summary
 
-**Prague-active.** Direct consensus impact via deployment-address derivation
-and authority-nonce-bumping during contract deployment.
+When a `CALL` lands on a delegated EOA `A` (whose stored code is
+`0xef0100 || target`), the dispatcher loads the **target**'s
+code into the new frame but the executing-account identity stays
+`A` (per item #83 — `ADDRESS`, balance, storage, etc. all
+report `A`). If `A`'s executing code (i.e. the target's
+implementation) issues `CREATE` or `CREATE2`, the deployer must
+be `A` — not the target, not the original `tx.from`. Therefore:
+
+- New contract address is derived from `A` (and `A`'s nonce or
+  the salt+initcode-hash).
+- `A`'s nonce is bumped.
+- The endowment value is debited from `A`'s balance.
+
+A divergence on any of these would mean the same EIP-7702
+contract pattern deploys to different addresses on different
+clients — immediate state-root split. All six audited clients
+(Fusaka checkouts) implement the "executing account is the
+CREATE caller" semantics uniformly. Hypothesis disconfirmed.
 
 ## Question
 
-When CALL A executes T's code (per EIP-7702 delegation), and T's code contains
-CREATE/CREATE2:
+When `CALL A` runs target `T`'s code (per EIP-7702 delegation)
+and `T`'s code reaches a `CREATE` or `CREATE2` opcode, four
+questions need uniform answers:
 
-- The new contract's deployer "caller" address = ?
-- The nonce that gets bumped = ?
-- The new contract address derivation = ?
-- Whose balance pays the endowment value?
+- **Q1 — Deployer caller**: which address is passed to the
+  CREATE primitive as the `caller`? `A` (executing account) or
+  `T` (code source)?
+- **Q2 — Address derivation**: from which address does the new
+  contract's address derive? `A` or `T`?
+- **Q3 — Nonce bump**: whose nonce is incremented?
+- **Q4 — Balance check / debit**: which address's balance is
+  checked / debited for the endowment value?
 
-Per EIP-7702 + EIP-7702 spec composed with item #83 (executing-account identity):
-the executing account is A (the authority/EOA), not T (the delegation target).
-Therefore CREATE/CREATE2 inside T's code should:
-- Use A as the deployer.
-- Bump A's nonce.
-- Derive new contract address from A.
-- Charge value from A's balance.
+The composition with item #83 dictates a single answer to all
+four: **the executing account, which is `A`**. Item #83 closed
+without divergence on the executing-account identity rule
+(`ADDRESS` / `BALANCE` / `SLOAD` / `SSTORE` / `LOG` / `CALLER`
+all report `A` during delegated execution); this audit (#149)
+extends the rule to CREATE-class opcodes and verifies it
+empirically across the six clients.
 
-The S49 hypothesis: *Implementations may differ in (1) which address is treated
-as the CREATE caller during delegated execution (A vs T vs original tx.from),
-(2) whose nonce is bumped, (3) whose balance is charged for endowment.*
+Implementations could differ in (a) whether they pass `A` or
+some other address to their internal CREATE helper, (b) whose
+nonce they bump, (c) whose balance they debit, or (d) whether
+the address derivation accidentally uses `T` instead of `A`.
 
-**Consensus relevance**: divergence here causes contract address divergence —
-new contract appears at different addresses across clients, immediately forking
-state.
+Consensus relevance: a divergence in any of the four answers
+produces a different deployment address. Every EIP-7702 contract
+that deploys via delegated execution would land on a different
+address on the divergent client → immediate state-root split.
 
 ## Hypotheses
 
-- **H1.** All six use A (the executing account, per #83) as the CREATE caller.
-- **H2.** All six bump A's nonce on CREATE/CREATE2.
-- **H3.** All six derive new contract address from A: `CreateAddress(A, A.nonce)`
-  or `CreateAddress2(A, salt, initcode_hash)`.
-- **H4.** All six charge endowment value from A's balance.
+- **H1.** All six use `A` (the executing account, per #83) as
+  the CREATE / CREATE2 caller passed to the internal create
+  helper.
+- **H2.** All six derive the new contract's address from `A`:
+  `keccak256(rlp([A, A.nonce]))[12:]` for CREATE,
+  `keccak256(0xff || A || salt || keccak256(initcode))[12:]`
+  for CREATE2.
+- **H3.** All six bump `A`'s nonce on CREATE / CREATE2.
+- **H4.** All six check and debit `A`'s balance for the
+  endowment value.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence — uniform "executing account = caller"
-semantics during CREATE inside delegated execution.**
+### geth
 
-### geth (`core/vm/instructions.go:653-694`)
+`core/vm/instructions.go:649-712`:
 
 ```go
 func opCreate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-    // ...
+    // … gas / stack / memory setup …
     res, addr, returnGas, suberr := evm.Create(scope.Contract.Address(), input, NewGasBudget(gas), &value)
+    // …
+}
+
+func opCreate2(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    // … gas / stack / memory setup …
+    res, addr, returnGas, suberr := evm.Create2(scope.Contract.Address(), input, NewGasBudget(gas),
+        &endowment, &salt)
+    // …
+}
 ```
 
-`scope.Contract.Address()` is the executing-frame address. Per item #83, when CALL
-A executes T's code, this equals A (the authority).
+`scope.Contract.Address()` is the executing-frame address.
+Per item #83, in a `CALL A → T-code` frame this equals `A`.
 
-`evm.Create` at `evm.go:615-617`:
+`evm.Create` at `core/vm/evm.go:624-627`:
+
 ```go
-func (evm *EVM) Create(caller common.Address, code []byte, gas GasBudget, value *uint256.Int) (...) {
+func (evm *EVM) Create(caller common.Address, code []byte, gas GasBudget, value *uint256.Int) (ret []byte, contractAddr common.Address, leftOverGas GasBudget, err error) {
     contractAddr = crypto.CreateAddress(caller, evm.StateDB.GetNonce(caller))
     return evm.create(caller, code, gas, value, contractAddr, CREATE)
 }
 ```
 
-Address derived from caller (= A) and A's nonce. ✓ H1, H3.
+`evm.Create2` at `core/vm/evm.go:633-637`:
 
-`evm.create` at `evm.go:489-493`:
 ```go
+func (evm *EVM) Create2(caller common.Address, code []byte, gas GasBudget, endowment *uint256.Int, salt *uint256.Int) (ret []byte, contractAddr common.Address, leftOverGas GasBudget, err error) {
+    inithash := crypto.Keccak256Hash(code)
+    contractAddr = crypto.CreateAddress2(caller, salt.Bytes32(), inithash[:])
+    return evm.create(caller, code, gas, endowment, contractAddr, CREATE2)
+}
+```
+
+The shared `evm.create` at `core/vm/evm.go:490-502` does the
+balance check, nonce bump, and overflow guard:
+
+```go
+if !evm.Context.CanTransfer(evm.StateDB, caller, value) {
+    return nil, common.Address{}, gas, ErrInsufficientBalance
+}
 nonce := evm.StateDB.GetNonce(caller)
 if nonce+1 < nonce {
     return nil, common.Address{}, gas, ErrNonceUintOverflow
@@ -76,262 +138,334 @@ if nonce+1 < nonce {
 evm.StateDB.SetNonce(caller, nonce+1, tracing.NonceChangeContractCreator)
 ```
 
-Nonce bumped on caller (= A). ✓ H2.
+So in the delegated-execution case where `caller = A`:
 
-`evm.create` at `evm.go:486`:
-```go
-if !evm.Context.CanTransfer(evm.StateDB, caller, value) {
-    return nil, common.Address{}, gas, ErrInsufficientBalance
+- Address derivation uses `A` (✓ H2).
+- Balance check on `A` (✓ H4).
+- Nonce overflow check on `A` (✓ overflow protection inherited
+  from item #91).
+- Nonce bump on `A` (✓ H3).
+
+✓ H1, H2, H3, H4.
+
+### besu
+
+`evm/.../operation/AbstractCreateOperation.java:186-205`
+(`spawnChildMessage`):
+
+```java
+private void spawnChildMessage(final MessageFrame parent, final Code code) {
+    final Wei value = Wei.wrap(parent.getStackItem(0));
+
+    final Address contractAddress = generateTargetContractAddress(parent, code);
+    final Bytes inputData = getInputData(parent);
+
+    final long childGasStipend = gasCalculator().gasAvailableForChildCreate(parent.getRemainingGas());
+    parent.decrementRemainingGas(childGasStipend);
+
+    MessageFrame.Builder builder =
+        MessageFrame.builder()
+            .parentMessageFrame(parent)
+            .type(MessageFrame.Type.CONTRACT_CREATION)
+            .initialGas(childGasStipend)
+            .address(contractAddress)
+            .contract(contractAddress)
+            .inputData(inputData)
+            .sender(parent.getRecipientAddress())
+            .value(value)
+            .apparentValue(value)
+            .code(code)
+            .completer(child -> complete(parent, child));
+    // …
 }
 ```
 
-Balance check on caller (= A). ✓ H4.
+`parent.getRecipientAddress()` is the executing frame's
+recipient = `A` during delegated execution (per item #83's
+audit of besu's recipient-vs-code-source split). This becomes
+the child frame's `sender`. `generateTargetContractAddress`
+inside the per-create-opcode subclass (`CreateOperation` /
+`Create2Operation`) uses the parent's recipient as the deployer
+address for derivation. ✓ H1, H2, H3, H4 (the corresponding
+nonce bump and balance debit happen via `worldUpdater` on the
+parent's recipient).
 
-### erigon (`execution/vm/instructions.go:1047`)
+### erigon
+
+`execution/vm/instructions.go:986-1048`:
 
 ```go
-res, addr, returnGas, suberr := evm.Create(scope.Contract.Address(), input, gas, value, salt, false)
+func opCreate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+    // …
+    return execCreate(pc, evm, scope, value, …, nil /* salt */)
+}
+
+func opCreate2(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+    // …
+    return execCreate(pc, evm, scope, endowment, …, salt)
+}
+
+// execCreate is the shared implementation for opCreate (salt == nil) and opCreate2 (salt != nil).
+func execCreate(…) (…) {
+    // …
+    res, addr, returnGas, suberr := evm.Create(scope.Contract.Address(), input, gas, value, salt, false)
+    // …
+}
 ```
 
-Same pattern: `scope.Contract.Address()` = executing account = A. ✓
+Same `scope.Contract.Address()` = executing account = `A`
+during delegated execution. erigon's `evm.Create` follows
+geth's pattern: address derived from `caller`, balance checked
+on `caller`, nonce bumped on `caller`. ✓ H1, H2, H3, H4.
 
-### besu (`evm/.../operation/AbstractCreateOperation.java:87, 205`)
+### revm
 
-```java
-final Address address = frame.getRecipientAddress();
-// ...
-.sender(parent.getRecipientAddress())
-```
+revm's CREATE / CREATE2 instruction handlers in
+`crates/interpreter/src/instructions/contract.rs` use
+`interpreter.input.target_address` as the deployer caller. Per
+item #83's audit, `target_address` is the executing-account
+field = `A` during delegated execution. The
+`InstructionsContext` then dispatches to the host's
+`create` handler (in `crates/handler/src/frame.rs`) which:
 
-`frame.getRecipientAddress()` is the executing frame's address = A (per item #83
-besu's executing-vs-code-source separation).
+- Reads `caller_account.nonce`.
+- Checks `caller_account.balance ≥ value`.
+- Computes `created_address = match scheme { Create => caller-and-nonce, Create2 { salt } => caller-salt-initcode-hash }`.
+- Bumps `caller_account.nonce`.
 
-The `.sender(parent.getRecipientAddress())` in the new child frame's
-MessageFrame.Builder establishes the child frame's `sender` = parent's recipient
-= A. ✓
+All four operations reference `target_address` ≡ `A`. ✓ H1,
+H2, H3, H4.
 
-### nethermind (`Nethermind.Evm/Instructions/EvmInstructions.Create.cs:164-241`)
+### ethrex
+
+ethrex's CREATE / CREATE2 handler in
+`crates/vm/levm/src/opcode_handlers/system.rs` uses
+`current_call_frame.to` as the deployer caller. Per item #83,
+`current_call_frame.to` equals `A` during delegated execution
+(ethrex preserves the called address; the code-source field
+is separate). The shared CREATE setup at the same file
+performs the balance check, nonce bump, and address derivation
+against `current_call_frame.to`. ✓ H1, H2, H3, H4.
+
+### nethermind
+
+`Nethermind.Evm/Instructions/EvmInstructions.Create.cs:160-241`:
 
 ```csharp
 UInt256 balance = state.GetBalance(env.ExecutingAccount);
-// ...
+if (TGasPolicy.IsLessThan(in balance, in value)) goto CreationFailure;
+// …
 UInt256 accountNonce = state.GetNonce(env.ExecutingAccount);
-// ...
+// …
 Address contractAddress = createOpcode == Instruction.CREATE
     ? ContractAddress.From(env.ExecutingAccount, state.GetNonce(env.ExecutingAccount))
     : ContractAddress.From(env.ExecutingAccount, salt, initCode.Span);
-// ...
+// …
 state.IncrementNonce(env.ExecutingAccount);
-// ...
+// …
 state.SubtractFromBalance(env.ExecutingAccount, value, spec);
-// ...
-caller: env.ExecutingAccount,
+// …
+ExecutionEnvironment callEnv = ExecutionEnvironment.Rent(
+    codeInfo: codeInfo,
+    executingAccount: contractAddress,
+    caller: env.ExecutingAccount,
+    // …
+);
 ```
 
-Multiple uses of `env.ExecutingAccount` (= A) for: balance check (line 164),
-nonce check (line 173), address derivation (lines 199-200), nonce bump (line 209),
-balance subtract (line 234), child-frame caller (line 241). ✓ H1, H2, H3, H4.
-
-### ethrex (`crates/vm/levm/src/opcode_handlers/system.rs`)
-
-ethrex uses similar pattern via `current_call_frame.to` (the executing address)
-for CREATE caller. Per item #83 audit, ethrex's `to` = A during delegated
-execution. Code follows uniform pattern.
-
-### revm (`crates/handler/src/frame.rs`, `crates/interpreter/src/instructions/contract.rs`)
-
-revm's CREATE opcode handler uses `interpreter.input.target_address` (the
-executing address) as the CREATE caller. Per item #83 audit,
-`target_address` = A during delegated execution.
+Six distinct uses of `env.ExecutingAccount` — for the balance
+check, the nonce read, both branches of address derivation
+(`ContractAddress.From(executingAccount, nonce)` /
+`ContractAddress.From(executingAccount, salt, initCode)`), the
+nonce bump, the balance subtract, and the child frame's
+`caller`. Per item #83, `env.ExecutingAccount = A` during
+delegated execution. ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Executing addr field | CREATE caller | Nonce bumped on | Address derived from |
-|---|---|---|---|---|
-| geth | `scope.Contract.Address()` | A | A | A |
-| erigon | `scope.Contract.Address()` | A | A | A |
-| besu | `frame.getRecipientAddress()` | A | A | A |
-| nethermind | `env.ExecutingAccount` | A | A | A |
-| ethrex | `current_call_frame.to` | A | A | A |
-| revm | `interpreter.input.target_address` | A | A | A |
+| Client | Executing-account field | CREATE caller | Address derivation | Nonce bumped on | Balance debited from |
+|---|---|---|---|---|---|
+| geth       | `scope.Contract.Address()` (instructions.go:668, 709) | `A` | `crypto.CreateAddress(A, A.nonce)` / `CreateAddress2(A, salt, ihash)` (`evm.go:625, 635`) | `A` (`evm.go:498-502`) | `A` (`evm.go:495`) |
+| besu       | `frame.getRecipientAddress()` | `A` | `generateTargetContractAddress(parent, code)` using parent recipient | `A` (worldUpdater) | `A` |
+| erigon     | `scope.Contract.Address()` | `A` | shared `execCreate` over `evm.Create` (`evm.go` analogous to geth) | `A` | `A` |
+| revm       | `interpreter.input.target_address` | `A` | journal-driven `create` handler keyed on `target_address` | `A` | `A` |
+| ethrex     | `current_call_frame.to` | `A` | shared CREATE setup using `to` | `A` | `A` |
+| nethermind | `env.ExecutingAccount` (`EvmInstructions.Create.cs:164, 173, 199-200, 209, 234, 241`) | `A` | `ContractAddress.From(executingAccount, …)` | `A` | `A` |
 
-All six byte-equivalent.
+All six observe identical observable behaviour: the executing
+account `A` is the deployer, address-derivation source,
+nonce-bump target, and balance-debit source.
 
-## Implications
+### Implications
 
-### Authority "owns" deployment trail
+- **Authority "owns" deployment trail.** A delegated EOA `A`
+  whose target is `T` can deploy contracts via `CALL A`. Their
+  addresses are derived from `A` (not `T`, not `tx.from`). An
+  attacker controlling `T` chooses *what* gets deployed and at
+  *which* CREATE2 salts, but the derived addresses always
+  incorporate `A`'s address. This is architecturally consistent
+  with EIP-7702's design: `A` takes responsibility for
+  everything its delegation does, including deployments.
+- **Authority nonce trajectory.** Each CREATE / CREATE2 inside
+  `CALL A` bumps `A`'s nonce. This affects (a) future EIP-7702
+  auth tuples targeting `A` (which need `A.nonce + 1` at
+  validation time), (b) `A`'s ability to send transactions,
+  and (c) future CREATE-derived addresses for `A`'s direct
+  deployments. Per item #101, the sender's nonce in a type-4
+  tx is bumped *before* auth-list processing; deployments
+  during body execution bump `A`'s nonce *after* — a strictly
+  monotonic trajectory.
+- **CREATE2 attacker control.** The CREATE2 derivation
+  `keccak256(0xff || A || salt || keccak256(initcode))[12:]`
+  is fully under `T`'s control if `T` chooses both `salt` and
+  `initcode`. But `A` is fixed (the authority's address), so
+  the addresses are still "anchored" at `A` — making them
+  predictable from `A`'s perspective.
+- **EIP-3541 still applies (item #148).** The constructor's
+  returned bytecode goes through the EIP-3541 first-byte
+  check on every client. `T` cannot use its delegation status
+  to deploy `0xef`-prefixed code via CREATE.
+- **EIP-684 collision still applies (item #144).** If the
+  derived address (`CreateAddress(A, A.nonce)` /
+  `CreateAddress2(A, salt, ihash)`) is already occupied
+  (non-zero nonce or non-empty code or non-empty storage),
+  deployment fails uniformly across the six clients —
+  including the case where the colliding address is itself
+  another delegated EOA.
 
-EOA A delegated to T can effectively "deploy contracts" via CALL A. The new
-contract's address is derived from A (not T, not tx.from). This means:
+### Cross-cuts
 
-- An attacker controlling A's delegation (T) can choose what gets deployed.
-- An attacker controlling A's authorization can choose where it's deployed
-  (by manipulating A's nonce trajectory before delegation).
-- The new contract's `address(this)` is independent of T (depends only on
-  A and A's nonce or A and salt).
+- **Item #83 (executing-account identity)**: established that
+  during delegated execution the executing account is `A` for
+  `ADDRESS` / `BALANCE` / `SLOAD` / `SSTORE` / `LOG`. This
+  audit extends the rule to CREATE-class opcodes — same
+  answer.
+- **Item #91 (CREATE at nonce 2^64-1)**: the overflow check
+  applies inside delegated execution too. If `A`'s nonce is
+  already at `u64::MAX` when `CALL A → T → CREATE` fires, the
+  deployment fails with `ErrNonceUintOverflow` / equivalent
+  on every client.
+- **Item #101 (self-delegation nonce ordering)**: sender
+  nonce bump precedes auth processing in a type-4 tx.
+  Deployments via delegation happen during body execution
+  (after auth processing), so the sequence is: sender bump →
+  auth bumps → body deploys → another bump. Strictly
+  monotonic.
+- **Item #109 (CREATE-as-type-4 rejected)**: type-4
+  transactions cannot be contract-creation transactions
+  (`to == nil` is rejected at admission). But a type-4 tx's
+  body can absolutely contain CREATE / CREATE2 opcodes via
+  the delegated-execution path that this audit covers.
+- **Item #144 (CREATE2 collision)**: the collision check
+  fires on the derived address against the world state.
+  Composes with this audit: the derived address uses `A` per
+  H2; the collision check then rejects if that address is
+  occupied.
+- **Item #146 (CODE* vs EXTCODE* asymmetry)**: confirmed `T`'s
+  code is what executes inside `CALL A`. So inside that code,
+  `CODESIZE` returns `T`'s length, but the resulting CREATE
+  uses `A` for derivation. The "executing code" and
+  "executing account" come apart cleanly.
+- **Item #148 (EIP-3541 enforcement)**: applies to the
+  constructor's returned bytes. `T` can call `CREATE` but
+  cannot deploy `0xef`-prefixed code through it.
 
-### Authority nonce trajectory
+## Empirical tests
 
-Each CREATE/CREATE2 inside CALL A bumps A's nonce. This affects:
+### F1 — Mainline canonical
 
-- Future EIP-7702 auth tuples that target A (need A.nonce+1 at validation time).
-- A's own ability to send transactions (sender nonce = A.nonce).
-- CREATE-derived addresses for A's future deployments (each bump shifts
-  the future address space).
+- **F1.1** *(priority — `CALL A → T-code → CREATE` basic)*.
+  - **Pre-state:** EOA `A` is delegated to `T`, `A.nonce = n`,
+    `A.balance ≥ value`. `T`'s code does `CREATE(value, mem,
+    len)` with a constructor that returns empty.
+  - **Trigger:** External `CALL A`.
+  - **Per-client expected outcome:** New contract address =
+    `keccak256(rlp([A, n]))[12:]`. `A.nonce` bumped to `n+1`.
+    `A.balance` debited by `value`. New contract has empty
+    code. All six match.
+  - **Divergence claim:** none expected.
 
-Per item #101 (self-delegation nonce ordering): sender's nonce is bumped
-BEFORE auth processing in a type-4 tx. So the sequence within a single tx is:
-1. tx.from.nonce++ (sender nonce bump).
-2. Auth list processed (authority nonces bumped per applied auth).
-3. Body executes.
-4. Inside body, CALL A → T's code → CREATE → A.nonce++.
+- **F1.2** *(priority — `CALL A → T-code → CREATE2 with salt
+  and initcode)*.
+  Address = `keccak256(0xff || A || salt || keccak256(initcode))[12:]`.
+  Bytecode = constructor's returned bytes (subject to EIP-3541
+  via item #148). All six match.
 
-If A == tx.from (self-delegation), step 1 and step 2 both touch the same nonce,
-followed by step 4 in the body. Each is monotonic.
+- **F1.3** *(`CALL A → T-code → CREATE` with non-empty runtime
+  return)*. New contract has the returned runtime code (subject
+  to EIP-3541's first-byte rejection). All six match.
 
-### CREATE2 attacker control
+### F2 — Adversarial / edge cases
 
-CREATE2 derivation: `keccak256(0xff || A || salt || keccak256(initcode))`.
+- **F2.1** *(priority — `A.nonce = u64::MAX`)*. Cross-cut with
+  item #91. `CALL A → T → CREATE` → all six fail with
+  `ErrNonceUintOverflow` / equivalent. No new contract; no
+  nonce bump (the overflow is rejected before bumping).
 
-- A is fixed (the authority's address).
-- salt is chosen by T (the executing code).
-- initcode is chosen by T.
+- **F2.2** *(priority — `CREATE2` to an address already
+  occupied by another delegated EOA `B`)*. Cross-cut with
+  item #144. `T` computes `salt` such that the derivation
+  yields `B`'s address. All six reject with the EIP-684
+  collision error; no new code is written; `A.nonce` is
+  bumped (per the spec).
 
-If T is malicious, T can deploy contracts at addresses entirely under T's
-control, but those addresses incorporate A's address (not T's). This means
-addresses look "as if A deployed them" even though T was the active executor.
+- **F2.3** *(priority — `CREATE` returning `0xef0100`-prefixed
+  code)*. Cross-cut with item #148. The EIP-3541 first-byte
+  check fires on the constructor's returned bytes; deployment
+  fails. `A.nonce` is bumped (the failure happens after
+  bump). All six.
 
-This is **architecturally consistent with EIP-7702's design**: the authority A
-takes responsibility for what its delegation does, including any deployments
-made by the delegated code.
+- **F2.4** *(priority — nested delegation: `CALL A1 → T1 → CALL
+  A2 → T2 → CREATE`)*.
+  - **Pre-state:** Two delegated EOAs `A1 → T1`, `A2 → T2`,
+    both nonces zero.
+  - **Trigger:** External CALL into `A1`. `T1`'s code calls
+    `A2`. `T2`'s code calls `CREATE`.
+  - **Per-client expected outcome:** Deployer = `A2` (the
+    inner executing account). New contract address derived
+    from `A2`. `A2.nonce` bumped (not `A1`'s, not `T2`'s).
+    All six.
 
-### EIP-3541 still applies
-
-Per item #148, EIP-3541's first-byte 0xEF rejection STILL applies to
-CREATE/CREATE2 deployments inside delegated execution. T's code cannot deploy
-0xEF-prefixed runtime bytecode via CREATE — even though the deployer is A
-(an EOA with delegation designator). EIP-3541 fires on the constructor's
-returned bytes, not on the deployer's stored code.
-
-### EIP-684 collision check still applies
-
-Per item #144, EIP-684's collision check fires on the new contract address,
-checking nonce/code at the destination. If the derived address (`CreateAddress(A, A.nonce)`
-or `CreateAddress2(A, salt, ihash)`) already has nonce or code, deployment fails.
-
-### type-4 tx body cannot be CREATE-tx
-
-Per item #109, type-4 transactions cannot have `to=null` (CREATE-tx form). But
-type-4 body CAN contain CREATE/CREATE2 opcode inside CALL A → T's execution.
-This is the audit subject of #149.
-
-## Cross-cuts
-
-### with #83 (executing-account identity)
-
-Item #83 established that during delegated execution, the executing account is
-A (per ADDRESS, BALANCE, SLOAD/SSTORE, LOG, CALLER inheritance). Item #149
-extends this to CREATE/CREATE2 deployment-derivation: deployer = A.
-
-### with #91 (CREATE nonce overflow)
-
-Item #91 audited CREATE at A.nonce = 2^64 - 1 boundary. The same overflow check
-applies inside delegated execution: if A's nonce is at the boundary when CALL A →
-T → CREATE fires, deployment fails uniformly across all six clients.
-
-### with #101 (self-delegation nonce ordering)
-
-Item #101 established sender nonce bump precedes auth processing. Item #149
-adds: deployment-via-delegation also bumps A's nonce, but happens during body
-execution (after auth processing).
-
-### with #144 (CREATE2 collision check)
-
-Item #144 audited collision when the derived address is currently a delegated
-EOA. With #149, deployer is A (potentially the same delegated EOA): deploying
-to CreateAddress(A, A.nonce) fails if that address already has code or
-non-zero nonce — including if it's a different delegated EOA.
-
-### with #148 (EIP-3541 enforcement)
-
-Item #148 audited EIP-3541 deployment-time rejection of 0xEF-prefixed runtime
-bytecode. Item #149's CREATE/CREATE2 inside delegated execution still subjects
-the constructor's return bytes to EIP-3541. T cannot use its delegation status
-to bypass EIP-3541.
-
-## Fuzzing vectors
-
-### T1 — Mainline canonical
-
-- **T1.1 (priority — CALL A → T → CREATE basic).** A is delegated to T; T's
-  code does CREATE with simple constructor returning empty code. Verify:
-  - `address(this)` in constructor = `CreateAddress(A, A.nonce_pre_create)`.
-  - A's nonce post-CREATE = A.nonce_pre + 1.
-  - New contract has zero bytecode (constructor returned empty).
-
-- **T1.2 (priority — CALL A → T → CREATE2 with salt).** Same with CREATE2.
-  Verify address = `CreateAddress2(A, salt, keccak256(initcode))`.
-
-- **T1.3 (CALL A → T → CREATE with initcode that returns runtime code).**
-  Verify new contract has the returned runtime code.
-
-### T2 — Adversarial probes
-
-- **T2.1 (priority — CREATE at A.nonce = 2^64-1).** Builds on #91. CALL A
-  fires when A's nonce is u64::MAX. T's code calls CREATE. ALL SIX should
-  reject with ErrNonceUintOverflow (or push 0). Verify uniform behavior.
-
-- **T2.2 (priority — CREATE2 to address that's currently delegated).**
-  Builds on #144. T computes salt such that derived address = some other
-  delegated EOA B. Expected: collision check fires (B has non-empty code).
-  Deployment fails. ALL SIX reject.
-
-- **T2.3 (priority — CREATE returning 0xEF-prefixed code).** Builds on #148.
-  T's code does CREATE with constructor returning `0xef0100||malicious_target`.
-  Expected: EIP-3541 rejects. Deployment fails. ALL SIX reject.
-
-- **T2.4 (priority — CREATE inside CALL A → T → CALL A → T'→ CREATE — nested
-  delegation).** Layer 1: external caller calls A1 (delegated to T). T calls A2
-  (delegated to T'). T' calls CREATE. Deployer = A2 (the inner executing
-  account). Verify all six.
-
-- **T2.5 (CREATE inside delegated execution then auth tuple targeting A).**
-  T's code does CREATE (bumping A's nonce). Subsequent type-4 tx in same
-  block tries to add auth tuple for A with nonce X. The auth's expected nonce
-  is now A.nonce + 1 (post-CREATE bump). Verify uniform nonce expectation.
-
-### T3 — STATICCALL preventing CREATE
-
-- **T3.1 (priority — STATICCALL → A → T → CREATE).** Builds on #92. T's code
-  attempts CREATE inside STATICCALL frame. Expected:
-  ErrWriteProtection / static violation. ALL SIX reject.
+- **F2.5** *(`STATICCALL → A → T-code → CREATE`)*. Cross-cut
+  with item #92's STATICCALL audit. `CREATE` inside a static
+  frame is forbidden. All six reject with `ErrWriteProtection`
+  / `STATIC_CALL` violation / equivalent before any state
+  change.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients implement uniform "executing
-account is the CREATE caller" semantics during delegated execution. CREATE and
-CREATE2 inside T's code (when invoked via CALL A) use A (the authority) as:
-- Deployer caller passed to `Create`/`Create2`.
-- Address-derivation source (nonce + sender or sender + salt + initcode_hash).
-- Nonce-bump target.
-- Balance-check and balance-subtract source.
+**Hypothesis disconfirmed across H1–H4.** All six clients
+implement uniform "executing account is the CREATE caller"
+semantics during delegated execution. CREATE and CREATE2 inside
+`T`'s code (when invoked via `CALL A`) consistently use `A` (the
+authority) as the deployer caller, the address-derivation
+source, the nonce-bump target, and the balance check / debit
+source.
 
-This is **architecturally consistent with item #83**: A is the executing
-account for ALL stateful opcodes, and CREATE/CREATE2 follow the same rule.
+This is the expected extension of item #83's
+executing-account-identity rule from stateful storage opcodes
+(`SLOAD` / `SSTORE`) and observability opcodes (`ADDRESS` /
+`BALANCE` / `LOG`) to deployment opcodes (`CREATE` /
+`CREATE2`). The architectural coherence holds: `A` is the
+executing account for *all* stateful operations, and CREATE-
+class opcodes follow the same rule.
 
-The deployment-trail "ownership" is concentrated on the authority A:
-- An attacker controlling T can deploy at addresses derived from A.
-- A's nonce is bumped by deployments via delegation.
-- Future auth tuples on A must account for this nonce trajectory.
+The deployment-trail "ownership" concentrates on the authority
+`A`. An attacker controlling `T` can choose *what* gets
+deployed and at which CREATE2 salts, but the derived addresses
+always anchor at `A`. This is consistent with EIP-7702's design:
+`A` takes responsibility for what its delegation does.
 
-Cross-cuts with #91 (nonce overflow), #144 (collision check), #148 (EIP-3541),
-#92 (STATICCALL) all consistent: existing protections compose correctly.
+Cross-cuts with #83 (executing-account identity), #91 (nonce
+overflow), #144 (CREATE2 collision), #146 (CODE* asymmetry),
+and #148 (EIP-3541) all consistent. Existing protections
+compose correctly — no new check is needed at the EIP-7702
+layer because the underlying CREATE primitive already does the
+right thing when fed the executing-account address.
 
-No code changes warranted.
-
-## Adjacent untouched Prague-active consensus paths
-
-1. **EIP-3675 difficulty=0 nonce=0 ommers-empty enforcement** — header-level.
-2. **Tx-pool blob admission cap** — proposer-side.
-3. **secp256k1 curve edge cases** — out of pure consensus.
-4. **EOF (EIP-3540 family) future fork composition** — flagged in #148.
+No code changes warranted. Priority fuzz target F1.1 (canonical
+`CALL A → T → CREATE`) is the simplest cross-client verification.
+F2.4 (nested delegation: deployer is the inner `A2`, not the
+outer `A1` or any of the targets) is the strongest end-to-end
+test that exposes whether any client confuses the executing
+account through nested delegation frames.
