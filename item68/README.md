@@ -1,121 +1,323 @@
-# Item #68 — KECCAK256 (0x20) at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [62, 63, 65, 66, 67]
+eips: []
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-21.
+# 68: KECCAK256 (0x20) at Prague/Osaka
 
-Six-client audit of the KECCAK256 opcode (0x20, formerly SHA3) at Prague: gas formula `30 + 6·ceil(len/32) + memory_expansion`, stack pop ordering `(offset, len)`, `len == 0` fast-path semantics, memory read with implicit zero-pad past current memory size, output hash pushed as 32-byte big-endian `uint256`, and ordering of word-cost vs memory-cost gas charge. Uniform across all six clients; no new divergence identified.
+## Summary
 
-KECCAK256 is a pure memory-reading arithmetic opcode — it does not touch the state tree, has no cold/warm access-list interaction, no EIP-7702 semantics, no static-context rejection. It is however foundational: it is the primitive behind CREATE2 address derivation (keccak256(0xff ‖ sender ‖ salt ‖ keccak256(init_code))), EIP-1052 EXTCODEHASH result, EIP-2929 access-list trie key hashing (off-opcode), and storage-slot key derivation in Solidity. A divergence in the base or word gas constants, or in the ceiling-word rounding, or in how `len == 0` is treated, would break every one of those downstream users.
+Six-client audit of the KECCAK256 opcode (`0x20`, formerly SHA3) at
+Prague/Osaka. All six clients agree on the gas formula
+(`30 + 6 × ceil(len/32) + memory_expansion`), the stack pop order
+(`offset, len`), the `len == 0` memory-expansion fast-path (no
+expansion regardless of `offset`), the `len == 0` hash result
+(`KECCAK_EMPTY = 0xc5d2460186…d85a470`), and the 32-byte big-endian
+push of the digest. Two minor structural differences observed
+(nethermind splits word-cost and memory-cost into two separate gas
+charges; revm short-circuits `len == 0` to the `KECCAK_EMPTY`
+constant without invoking the hasher), both are observably equivalent
+to the canonical behaviour. Status `source-code-reviewed`. Osaka
+introduces no change to KECCAK256.
 
-## Surfaces audited
+KECCAK256 is foundational: it backs CREATE2 address derivation
+(`keccak256(0xff || sender || salt || keccak256(initcode))[12:]` —
+item #62), EIP-1052 EXTCODEHASH, EIP-2929 access-list trie keying,
+and Solidity storage-slot derivation. A divergence in the gas
+constants, ceiling-word arithmetic, `len = 0` semantics, or the
+hasher backend would propagate into every one of those downstream
+users.
 
-1. **Stack pop order.** Top to bottom: `offset, len`. Result replaces the top slot (all six clients pop or peek accordingly).
-2. **Gas formula.** `30 (base) + 6·ceil(len/32) (word cost) + memory_expansion(offset, len)`. The base cost is charged at dispatch time (instruction-table constantGas / static cost) and the dynamic cost adds the word+memory terms.
-3. **Word-count rounding.** `ceil(len/32)` — `(len + 31) / 32` in geth/erigon/besu, `len.div_ceil(32)` in revm, `Div32Ceiling(len)` in nethermind, `len.div_ceil(WORD)` in ethrex. All agree.
-4. **`len == 0` memory-expansion fast-path.** When `len == 0`, memory is NOT expanded even if `offset` would otherwise require expansion (spec: zero-length memory access is a no-op). All six clients implement this: geth `calcMemSize64WithUint` early-returns 0, besu `Memory.calculateNewActiveWords` early-returns `activeWords`, nethermind `CalculateMemoryCost` early-returns 0 on `length.IsZero`, revm `keccak256` skips `resize_memory!` inside the `len == 0` arm, ethrex `calculate_memory_size` returns 0 when `size == 0`.
-5. **`len == 0` hash result.** Return value must be `KECCAK_EMPTY` (`c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470`). geth/erigon/besu/nethermind/ethrex compute it through the hasher each time (with empty data). revm short-circuits directly to the constant `primitives::KECCAK_EMPTY` without calling the hasher — optimization only, result identical.
-6. **Memory read shape.** Reads exactly `len` bytes starting at `offset`. For a successful call, gas has already paid for the memory expansion, so the read never sees uninitialized memory — the expansion step zero-filled the new bytes.
-7. **Ordering of word cost vs memory cost.** geth: `memoryGasCost` then wordGas, combined via SafeAdd. erigon: same. besu: `copyWordsToMemoryGasCost` computes `baseCost + wordCost + memoryCost`, single atomic charge. nethermind: charges `Sha3 + Sha3Word * ceil(len/32)` FIRST (out-of-gas check), THEN `UpdateMemoryCost` (second out-of-gas check). revm: `gas!(keccak256_cost(len))` (word only — no base!) THEN `resize_memory!` (memory expansion). ethrex: single combined `gas_cost::keccak256(new_size, current_size, len)` via `copy_behavior(…, KECCAK25_DYNAMIC_BASE, KECCAK25_STATIC)`. Observational equivalence via total-gas-check invariant — item #63 / #65 argument.
-8. **Base gas charging mechanism.** geth/erigon: attached in `jump_table` as `constantGas: params.Keccak256Gas`. besu: included in `copyWordsToMemoryGasCost(baseGasCost=30, …)`. nethermind: inline `GasCostOf.Sha3 = 30`. revm: attached at instruction-table construction as `Instruction::new(system::keccak256, gas::KECCAK256)` where `KECCAK256 = 30`. ethrex: inside `copy_behavior` as `static_cost = 30`. All charge 30 exactly once per opcode dispatch.
-9. **Output encoding.** 256-bit hash pushed big-endian. geth `size.SetBytes(hasherBuf[:])`, erigon `size.SetBytes(hasherBuf[:])`, besu `pushStackItem(keccak256(bytes))` (Tuweni Bytes32), nethermind `Push32Bytes<TTracingInst>(in keccak)`, revm `*top = hash.into()`, ethrex `push(u256_from_big_endian(&keccak256(...)))`. All produce identical numeric values.
+## Question
 
-## Per-client constants (uniform)
+For KECCAK256 at the Fusaka EL fork target, do all six clients agree
+on:
 
-| Constant | geth | revm | erigon | nethermind | besu | ethrex |
-| --- | --- | --- | --- | --- | --- | --- |
-| Base gas | `params.Keccak256Gas = 30` | `gas::KECCAK256 = 30` | `params.Keccak256Gas = 30` | `GasCostOf.Sha3 = 30` | `KECCAK256_OPERATION_BASE_GAS_COST = 30` | `KECCAK25_STATIC = 30` |
-| Per-word gas | `params.Keccak256WordGas = 6` | `gas::KECCAK256WORD = 6` | `params.Keccak256WordGas = 6` | `GasCostOf.Sha3Word = 6` | `KECCAK256_OPERATION_WORD_GAS_COST = 6` | `KECCAK25_DYNAMIC_BASE = 6` |
-| Word-ceil fn | `toWordSize((x+31)/32)` | `num_words(x) = x.div_ceil(32)` | `ToWordSize` | `Div32Ceiling(in b)` | `numWords(x) = ceil(x/32)` | `.div_ceil(WORD)` |
+  1. Gas formula `30 + 6 × ceil(len/32) + memory_expansion`?
+  2. `len == 0` memory-expansion fast-path (no expansion regardless of
+     `offset`)?
+  3. `len == 0` hash result = `KECCAK_EMPTY`?
+  4. Word-count rounding: `ceil(len/32)` via `(len + 31) / 32`?
+  5. Output: 32-byte big-endian Keccak-256 digest pushed?
+  6. Memory zero-pad past current size: bytes read past pre-call
+     memory size are zero (memory expansion zero-fills)?
+  7. Osaka introduces no change to KECCAK256?
 
-Source pointers:
+## Hypotheses
 
-- **geth:** `core/vm/instructions.go:233` (`opKeccak256` pops offset + peeks size, fills size slot with hash), `core/vm/gas_table.go:256` (`gasKeccak256`: memory cost + `params.Keccak256WordGas * toWordSize(size)` added via SafeAdd, overflow-checked), `core/vm/memory_table.go:19` (`memoryKeccak256` via `calcMemSize64(stack.Back(0), stack.Back(1))`), `core/vm/common.go:38` (`calcMemSize64WithUint` early-returns 0 on `length64 == 0`), `core/vm/jump_table.go:423` (`constantGas: params.Keccak256Gas`, `dynamicGas: gasKeccak256`, `memorySize: memoryKeccak256`, 2 pops 1 push), `params/protocol_params.go:43` (`Keccak256Gas = 30`, `Keccak256WordGas = 6`).
-- **erigon:** `execution/vm/instructions.go:360` (`opKeccak256`, identical to geth with `FastKeccak` hasher), `execution/vm/gas_table.go:263` (`gasKeccak256`), `execution/vm/jump_table.go:475` (jump-table entry).
-- **besu:** `evm/src/main/java/org/hyperledger/besu/evm/operation/Keccak256Operation.java` full file (pops from/length, calls `keccak256OperationGasCost`, checks gas, reads memory, pushes hash), `evm/src/main/java/org/hyperledger/besu/evm/gascalculator/FrontierGasCalculator.java:489` (`keccak256OperationGasCost` delegates to `copyWordsToMemoryGasCost(frame, 30, 6, offset, length)`), same file:537 (`copyWordsToMemoryGasCost` = `wordCost*numWords(length) + baseGasCost + memoryExpansionGasCost`), same file:394 (`memoryExpansionGasCost`: `post - pre` where both are `memoryCost(activeWords)` — quadratic), `evm/src/main/java/org/hyperledger/besu/evm/frame/Memory.java:96` (`calculateNewActiveWords` early-returns `activeWords` on `numBytes == 0`).
-- **nethermind:** `src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Crypto.cs` full file (`InstructionKeccak256`: pops two UInt256s, charges static+word gas, then `UpdateMemoryCost`, then `KeccakCache.ComputeTo`, then `Push32Bytes`), `src/Nethermind/Nethermind.Core/GasCostOf.cs:49-50` (`Sha3 = 30`, `Sha3Word = 6`), `src/Nethermind/Nethermind.Evm/GasPolicy/EthereumGasPolicy.cs:182` (`UpdateMemoryCost` delegates to `Memory.CalculateMemoryCost`), `src/Nethermind/Nethermind.Evm/EvmPooledMemory.cs:255` (`CalculateMemoryCost` early-returns 0 on `length.IsZero`).
-- **revm:** `crates/interpreter/src/instructions/system.rs:17` (`keccak256`: `popn_top!([offset], top, …)`, `as_usize_or_fail!` for len, `gas!(keccak256_cost(len))`, `len == 0 ⇒ KECCAK_EMPTY` short-circuit, else `resize_memory!` + `primitives::keccak256(memory.slice_len(from, len))`, `*top = hash.into()`), `crates/interpreter/src/instructions.rs:165` (`Instruction::new(system::keccak256, gas::KECCAK256)` attaches the base 30), `crates/context/interface/src/cfg/gas.rs:49-52` (`KECCAK256 = 30`, `KECCAK256WORD = 6`), `crates/context/interface/src/cfg/gas_params.rs:520` (`keccak256_cost(len)` = `KECCAK256WORD * num_words(len)`, saturating_mul).
-- **ethrex:** `crates/vm/levm/src/opcode_handlers/keccak.rs` full file (`OpKeccak256Handler`: pops `[offset, len]`, calls `calculate_memory_size(offset, len)`, `increase_consumed_gas(gas_cost::keccak256(…))`, `memory.load_range(offset, len)`, `crypto.keccak256(…)`, push), `crates/vm/levm/src/gas_cost.rs:42-43` (`KECCAK25_STATIC = 30`, `KECCAK25_DYNAMIC_BASE = 6`), same file:342 (`keccak256` delegates to `copy_behavior(new_size, current_size, size, DYNAMIC_BASE, STATIC)`), `crates/vm/levm/src/memory.rs:349` (`calculate_memory_size` returns 0 when `size == 0`).
+- **H1.** All six clients use `Keccak256Gas = 30` and
+  `Keccak256WordGas = 6`.
+- **H2.** Word count = `ceil(len/32) = (len + 31) / 32`, computed via
+  overflow-safe arithmetic (`SafeMul`/`saturating_mul`/`checked_mul`/
+  `clampedMultiply`).
+- **H3.** `len == 0` short-circuits the memory-expansion check (no
+  expansion charged regardless of `offset`).
+- **H4.** `len == 0` produces `KECCAK_EMPTY` =
+  `0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470`.
+- **H5.** All six clients use the Keccak-256 variant (Ethereum
+  padding `0x01`, NOT NIST SHA-3 padding `0x06`).
+- **H6.** No state read, no state write, no logs, no access-list
+  mutation, no static-context rejection (pure memory reading
+  arithmetic).
+- **H7.** Osaka inherits the Prague KECCAK256 wiring unchanged.
 
-## Ordering differences (observationally equivalent)
+## Findings
 
-| Step | geth / erigon | besu | nethermind | revm | ethrex |
-| --- | --- | --- | --- | --- | --- |
-| (a) Pop `offset` | pop | pop | pop | pop (array) | pop (array) |
-| (b) Read `len` | peek (reuse slot for result) | pop | pop | top (mutable ref) | pop (array) |
-| (c) Memory-size calc | separate `memoryKeccak256` fn | inside `copyWordsToMemoryGasCost` | `UpdateMemoryCost` | `resize_memory!` | `calculate_memory_size` |
-| (d) Base 30 charged | at dispatch (constantGas) | inside copyWordsToMemoryGasCost | inline | at dispatch (Instruction::new) | inside copy_behavior |
-| (e) Word cost charged | inside dynamicGas | inside copyWordsToMemoryGasCost | BEFORE memory cost | via `keccak256_cost` BEFORE `resize_memory!` | inside copy_behavior |
-| (f) Memory cost charged | inside dynamicGas (SafeAdd) | inside copyWordsToMemoryGasCost | AFTER word cost (separate check) | inside `resize_memory!` AFTER word cost | inside copy_behavior |
-| (g) Hash computation | after all gas charged | after gas charged | after all gas charged | `len==0` short-circuits to `KECCAK_EMPTY` | after gas charged |
+### geth
 
-**Note A (nethermind split charge):** nethermind is the only client that splits word-cost and memory-cost into two separate gas-policy calls with two OOG checks. If the word cost alone exceeds remaining gas, memory cost is never computed. Under a single total gas budget this is observationally equivalent to the other clients' combined single-charge behavior: in both cases the frame halts consuming all gas, and no state was touched before.
+Constants at `params/protocol_params.go:45–46`:
 
-**Note B (revm split charge):** revm similarly charges word cost (`gas!(keccak256_cost)`) before `resize_memory!`. Same equivalence argument.
+```go
+// params/protocol_params.go:45–46
+Keccak256Gas     uint64 = 30 // Once per KECCAK256 operation.
+Keccak256WordGas uint64 = 6  // Once per word of the KECCAK256 operation's data.
+```
 
-**Note C (revm `len == 0` short-circuit):** revm returns the `KECCAK_EMPTY` constant without calling the hasher. `keccak256("") == KECCAK_EMPTY = c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470` is a cryptographic identity, so the short-circuit produces the same result as actually running the hasher. Recorded as a bypass path that must remain correct across any hasher change.
+H1 ✓.
 
-**Note D (geth/erigon stack peek):** geth and erigon use `pop(), peek()` to avoid allocating a second slot for the result — the length slot is reused to hold the hash after it has served its gas-computation purpose. Besu, nethermind, revm (via `popn_top`), and ethrex do a clean pop-then-push. Equivalent stack state at exit.
+Handler at `core/vm/instructions.go:232–243`:
 
-## Stack/state semantics
+```go
+// core/vm/instructions.go:232–243
+func opKeccak256(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+    offset, size := scope.Stack.pop(), scope.Stack.peek()
+    data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 
-- Two stack items in, one out — delta −1.
-- Stack-underflow check is managed at dispatch (geth/erigon/nethermind/revm) or the first `popStackItem()` call (besu). ethrex uses `pop()?` returning an error for underflow.
-- No state read, no state write, no logs, no access-list mutation.
-- Never fails except on: stack underflow, OOG, memory overflow (`offset + len` > `2^64`).
-- No static-context rejection (pure read of memory, doesn't count as state change).
+    hash := crypto.Keccak256Hash(data)
 
-## Hasher backends
+    if evm.Config.EnablePreimageRecording {
+        evm.StateDB.AddPreimage(hash, data)
+    }
+    size.SetBytes(hash[:])
+    return nil, nil
+}
+```
 
-All six clients use Keccak-256 variant (NIST SHA-3 padding but with 0x01 instead of 0x06):
+`pop, peek` reuses the size slot for the result — equivalent stack
+delta of `−1`. `crypto.Keccak256Hash` is the Ethereum-padded variant.
+H5, H6 ✓.
 
-- geth/erigon: `crypto.NewKeccakState()` / `keccak.NewFastKeccak()` — `golang.org/x/crypto/sha3` with Ethereum padding, wrapped per-interpreter (reused across opcodes via `Reset()`).
-- besu: `org.hyperledger.besu.crypto.Hash.keccak256` → tuweni-crypto wrapping Bouncy Castle.
-- nethermind: `KeccakCache.ComputeTo` with an LRU cache for frequently-seen preimages.
-- revm: `primitives::keccak256` from alloy-primitives (via `tiny-keccak`).
-- ethrex: `vm.crypto.keccak256` abstract trait — standard implementation uses `tiny-keccak`.
+Gas calculation at `core/vm/gas_table.go:259–275`:
 
-All produce identical 32-byte digests for identical inputs. A divergence here would be catastrophic (would propagate to trie root, log bloom, CREATE2 addresses, signatures) and has been extensively tested by the Ethereum Foundation test suite. Not re-audited at this level; cross-referenced only.
+```go
+// core/vm/gas_table.go:259–275
+func gasKeccak256(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
+    gas, err := memoryGasCost(mem, memorySize)
+    if err != nil {
+        return GasCosts{}, err
+    }
+    wordGas, overflow := stack.back(1).Uint64WithOverflow()
+    if overflow {
+        return GasCosts{}, ErrGasUintOverflow
+    }
+    if wordGas, overflow = math.SafeMul(toWordSize(wordGas), params.Keccak256WordGas); overflow {
+        return GasCosts{}, ErrGasUintOverflow
+    }
+    if gas, overflow = math.SafeAdd(gas, wordGas); overflow {
+        return GasCosts{}, ErrGasUintOverflow
+    }
+    return GasCosts{RegularGas: gas}, nil
+}
+```
 
-## EIP-7702 and state-tree interaction
+`toWordSize(x) = (x + 31) / 32`; `params.Keccak256Gas = 30` is
+charged via the jump table's `constantGas` field
+(`core/vm/jump_table.go`); the dynamic charge here is
+`6 × ceil(len/32) + memory_expansion`. H2 ✓.
 
-KECCAK256 is pure memory-only; EIP-7702 has zero impact. There is no access-list warm-up and no delegation resolution. The opcode is identical pre- and post-Prague.
+`len == 0` fast-path: `core/vm/memory_table.go:19–...`
+(`memoryKeccak256` calls `calcMemSize64(stack.Back(0), stack.Back(1))`)
++ `core/vm/common.go:38` (`calcMemSize64WithUint` early-returns 0 on
+`length64 == 0`). The hash is then computed over the empty slice,
+which yields `KECCAK_EMPTY`. H3, H4 ✓.
 
-The CREATE2 address-derivation formula `address = keccak256(0xff ‖ sender ‖ salt ‖ keccak256(init_code))[12:]` depends on KECCAK256 being correct; item #62 (CREATE/CREATE2) audited that derivation separately.
+H7 ✓ — Osaka inherits Prague's `opKeccak256` unchanged.
 
-## Fuzzing vectors
+### besu
 
-F1. `offset = 0, len = 0` — base cost 30, no memory expansion, hash = KECCAK_EMPTY. Exercises revm's short-circuit path.
-F2. `offset = 0, len = 32` — base 30 + word 6 + memory_cost(32) = 30 + 6 + 3 = 39 (memory cost for 1 word is 3).
-F3. `offset = 0, len = 33` — base 30 + word 6·2 + memory_cost(64) = 30 + 12 + 6 = 48 (ceiling up to 2 words for both word count and memory).
-F4. `offset = 0xFFFFFFFFFFFFFFFF, len = 0` — OOG/overflow: `len == 0` should make memory expansion a no-op regardless of offset. All six clients should charge only the base 30 and return KECCAK_EMPTY. **Divergence hunt: does any client reject the offset even when len=0?** (Geth's `calcMemSize64WithUint` explicitly documents this; besu's `Memory.calculateNewActiveWords` does likewise; verify others.)
-F5. `offset = 0, len = 2^32` — massive word count, should OOG via overflow check before even computing memory cost. Tests overflow-safety in all six `SafeMul` / `saturating_mul` / `clampedMultiply` calls.
-F6. `offset = 2^63, len = 2^63` — clampedAdd overflow in besu, SafeAdd overflow in geth, checked_add in ethrex, saturating_mul in revm.
-F7. Hash pre-image with non-aligned length (`len = 65`) — exercises `ceil(65/32) = 3` word cost and 3-word memory expansion.
-F8. `offset = 32, len = 32` — memory_cost(64) - memory_cost(32) = 6 - 3 = 3 incremental (when memory already has 32 bytes, this is 0 incremental).
-F9. KECCAK256 after MSTORE — verifies that bytes written by MSTORE are visible to KECCAK256's memory read (same call frame, no caching anomaly).
-F10. KECCAK256 reading past current memory — exercises zero-pad: memory expansion was paid for, bytes past previous size should read as zero. Hash should match `keccak256(prefix ‖ zeros(len - prefix_len))`.
-F11. KECCAK256 inside STATICCALL — should succeed (no state mutation).
-F12. KECCAK256 inside CREATE init-code — memory-expansion gas interacts with sub-call's own gas budget; verify init-code's memory doesn't leak to parent.
-F13. Two sequential KECCAK256 with identical input — second call charges the same gas (no memoization in consensus), produces the same hash. Tests that hashing state (if any) is reset between calls. Nethermind's `KeccakCache` is an internal cache, must produce identical results.
-F14. Stack underflow: one item on stack — halt with underflow. Gas: nethermind/revm/ethrex charge base before underflow check; geth/erigon/besu check underflow first. Observationally equivalent (halt, all gas gone).
-F15. KECCAK256 with `offset + len` just below `2^64` boundary — clampedAdd in besu, explicit overflow check in geth/erigon, saturating in revm, checked in ethrex. All must agree on the boundary case.
-F16. Empty memory, KECCAK256 0..0 (len=0) — hash is KECCAK_EMPTY. Covered by F1; listed separately to verify no spurious memory allocation occurs.
-F17. Gas exactly 30 (just base) with len=0, offset=0 — passes, returns KECCAK_EMPTY.
-F18. Gas exactly 29 with len=0 — OOG on base charge. All six should halt with exactly the same (zero) gas remaining.
-F19. 7702-delegation frame with KECCAK256 — opcode behavior unchanged; executing address is irrelevant (no state touched).
-F20. Post-MCOPY hash — MCOPY writes to memory, then KECCAK256 reads it. Exercises that MCOPY's memory expansion was properly journaled and visible.
-F21. KECCAK256 after RETURNDATACOPY — ensures return-data copy writes are visible.
-F22. Preimage exactly matching a well-known hash (e.g., `keccak256(abi.encode(0))`) — cross-check against Solidity reference values.
-F23. `len = 1, offset = 0` with memory containing `0x80` at position 0 — should produce `keccak256([0x80])` = `2ed0c18...`. Tests byte-exact hashing.
+`evm/src/main/java/org/hyperledger/besu/evm/operation/Keccak256Operation.java`
+(full file): pops `from, length`, calls `keccak256OperationGasCost`,
+checks gas, reads memory, pushes hash via tuweni-crypto.
 
-Priority vectors for cross-client differential fuzzing: **F4** (len=0 vs huge offset), **F5/F6** (overflow paths), **F15** (boundary case), **F14** (underflow + base-gas-charge ordering).
+Gas calc in
+`evm/src/main/java/org/hyperledger/besu/evm/gascalculator/FrontierGasCalculator.java:489`
+delegates to `copyWordsToMemoryGasCost(frame, 30, 6, offset, length)`
+at `:537`:
+`baseGasCost + wordCost × numWords(length) + memoryExpansionGasCost`
+— single atomic charge.
 
-## Historical notes
+`numWords(length) = ceil(length/32)`. `Memory.calculateNewActiveWords`
+(`evm/src/main/java/org/hyperledger/besu/evm/frame/Memory.java:96`)
+early-returns `activeWords` on `numBytes == 0`. H1, H2, H3 ✓.
 
-- EIP-1052 (Byzantium): added EXTCODEHASH. Did not change KECCAK256 gas.
-- EIP-2565 (Berlin): reduced MODEXP precompile gas. No KECCAK256 change.
-- EIP-7907 (Prague candidate, not yet active): no KECCAK256 change proposed.
-- Keccak-256 is NOT the same as SHA3-256; it uses the original Keccak padding (0x01) rather than NIST SHA-3 padding (0x06). This was fixed at contract-call time; all six clients use the Keccak-variant hasher.
+H4 ✓ — for `len == 0`, the hasher receives empty input and returns
+`KECCAK_EMPTY`. H5 ✓ — `Hash.keccak256` wraps Bouncy Castle Keccak.
+H6, H7 ✓.
+
+### erigon
+
+Mirror of geth. Constants at `execution/protocol/params/protocol.go`
+(`Keccak256Gas = 30`, `Keccak256WordGas = 6`). Handler at
+`execution/vm/instructions.go:360+` (`opKeccak256` uses `FastKeccak`
+hasher, identical to geth). Gas at `execution/vm/gas_table.go:263+`.
+Jump-table at `execution/vm/jump_table.go:475+`. H1–H7 ✓.
+
+### revm
+
+Constants at `crates/context/interface/src/cfg/gas.rs:49–52`:
+`KECCAK256 = 30`, `KECCAK256WORD = 6`. H1 ✓.
+
+Handler at `crates/interpreter/src/instructions/system.rs:17`
+(`keccak256`): `popn_top!([offset], top, …)`,
+`as_usize_or_fail!(*top)` for `len`, `gas!(keccak256_cost(len))`,
+`if len == 0 { *top = primitives::KECCAK_EMPTY.into() } else {
+resize_memory!(memory_offset, len); let hash =
+primitives::keccak256(...); *top = hash.into() }`.
+
+Base 30 attached at instruction-table construction
+(`crates/interpreter/src/instructions.rs:165`):
+`Instruction::new(system::keccak256, gas::KECCAK256)`.
+
+`keccak256_cost(len)`
+(`crates/context/interface/src/cfg/gas_params.rs:520`) =
+`KECCAK256WORD * num_words(len)` with `saturating_mul`. H1, H2 ✓.
+
+`len == 0` short-circuit:
+`*top = primitives::KECCAK_EMPTY.into()` without invoking the
+hasher. The `resize_memory!` is **skipped** in the `len == 0` arm, so
+no memory expansion is charged regardless of `offset`. H3, H4 ✓
+(short-circuit produces the same value as actually hashing the empty
+slice — `keccak256("") == KECCAK_EMPTY` is a cryptographic identity).
+
+H5 ✓ — `primitives::keccak256` from alloy-primitives via
+`tiny-keccak`. H6, H7 ✓.
+
+### ethrex
+
+Constants at `crates/vm/levm/src/gas_cost.rs:42–43`:
+`KECCAK25_STATIC = 30`, `KECCAK25_DYNAMIC_BASE = 6`. H1 ✓.
+
+Handler at `crates/vm/levm/src/opcode_handlers/keccak.rs`
+(`OpKeccak256Handler`): pops `[offset, len]`,
+`calculate_memory_size(offset, len)`, `increase_consumed_gas(gas_cost::keccak256(...))`,
+`memory.load_range(offset, len)`, `crypto.keccak256(...)`, push.
+
+`gas_cost::keccak256` at `gas_cost.rs:342` delegates to
+`copy_behavior(new_size, current_size, size, DYNAMIC_BASE = 6,
+STATIC = 30)`. H1, H2 ✓.
+
+`memory.calculate_memory_size` (`crates/vm/levm/src/memory.rs:349`)
+returns 0 when `size == 0` — fast-path. H3 ✓.
+
+H4, H5, H6 ✓. H7 ✓.
+
+### nethermind
+
+Constants at `Nethermind.Core/GasCostOf.cs:49–50`: `Sha3 = 30`,
+`Sha3Word = 6`. H1 ✓.
+
+Handler at `src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Crypto.cs`
+(`InstructionKeccak256`): pops `offset, len`, charges `Sha3 + Sha3Word
+× Div32Ceiling(len)` first, then `UpdateMemoryCost`, then
+`KeccakCache.ComputeTo`, then `Push32Bytes`.
+
+The split-charge pattern (word cost first, memory cost second) is
+unique to nethermind among the six. If the word cost alone exceeds
+remaining gas, the memory cost is never computed — observably
+equivalent to the other clients' single combined charge because
+the frame halts in either case with all remaining gas consumed.
+
+`UpdateMemoryCost` at
+`src/Nethermind/Nethermind.Evm/GasPolicy/EthereumGasPolicy.cs:182`
+delegates to `Memory.CalculateMemoryCost`
+(`src/Nethermind/Nethermind.Evm/EvmPooledMemory.cs:255`) which
+early-returns 0 on `length.IsZero`. H3 ✓.
+
+`KeccakCache.ComputeTo` is an internal LRU cache for frequently-seen
+preimages; output is bit-identical to direct `Keccak.Compute`. H5
+✓. H4, H6, H7 ✓.
+
+## Cross-reference table
+
+| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1 base 30 / word 6 | ✓ `params.Keccak256Gas/WordGas` | ✓ `KECCAK256_OPERATION_*` | ✓ same | ✓ `gas::KECCAK256/WORD` | ✓ `KECCAK25_STATIC/DYNAMIC_BASE` | ✓ `GasCostOf.Sha3/Sha3Word` |
+| H2 word-ceil + overflow-safe | ✓ `toWordSize` + `SafeMul/SafeAdd` | ✓ `numWords(len)` + `clampedAdd` | ✓ same | ✓ `num_words(len)` + `saturating_mul` | ✓ `len.div_ceil(WORD)` + `checked_mul` | ✓ `Div32Ceiling` |
+| H3 `len == 0` memory fast-path | ✓ `calcMemSize64WithUint` early-0 | ✓ `Memory.calculateNewActiveWords` early-0 | ✓ same | ✓ skip `resize_memory!` | ✓ `calculate_memory_size` early-0 | ✓ `CalculateMemoryCost` early-0 |
+| H4 `len == 0` → `KECCAK_EMPTY` | ✓ via hasher | ✓ via hasher | ✓ via hasher | ✓ short-circuit constant | ✓ via hasher | ✓ via hasher |
+| H5 Keccak-256 (Ethereum padding) | ✓ `crypto.Keccak256Hash` | ✓ `Hash.keccak256` | ✓ `FastKeccak` | ✓ `tiny-keccak` via alloy | ✓ `tiny-keccak` via Crypto trait | ✓ `KeccakCache.ComputeTo` |
+| H6 no state mutation / no static reject | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| H7 Osaka unchanged | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+
+## Empirical tests
+
+23 fuzzing vectors (F1–F23) catalogued in the original audit remain
+in the differential seed set. Highlights:
+
+  * **F1 / F16 / F17** — `len = 0` family: `(offset = 0, len = 0)`
+    with various gas budgets. Verifies `KECCAK_EMPTY` push and
+    base-30-only charge.
+  * **F4** — `(offset = 0xFFFFFFFFFFFFFFFF, len = 0)`: `len == 0`
+    must make memory expansion a no-op regardless of offset. All
+    six clients should charge only the base 30 and return
+    `KECCAK_EMPTY`. Targets the early-return predicate uniformity.
+  * **F5 / F6 / F15** — overflow paths: `len = 2^32`,
+    `(offset = 2^63, len = 2^63)`, and `offset + len` just below
+    `2^64`. Tests `SafeMul`/`saturating_mul`/`checked_mul`/
+    `clampedMultiply` agreement.
+  * **F7** — non-aligned `len = 65`: `ceil(65/32) = 3` word cost +
+    3-word memory expansion.
+  * **F10** — read past current memory: bytes past pre-call size are
+    zero (memory expansion zero-filled). Hash matches
+    `keccak256(prefix || zeros(len - prefix_len))`.
+  * **F12** — KECCAK256 inside CREATE init-code: memory-expansion
+    gas interacts with sub-call's own gas budget; init-code's memory
+    doesn't leak to parent.
+  * **F13** — sequential KECCAK256 with identical input: second call
+    charges the same gas (no consensus memoization). Tests that
+    nethermind's `KeccakCache` is observably identical to direct
+    hashing.
+  * **F18** — gas exactly 29 with `len = 0`: OOG on base charge. All
+    six halt with zero gas remaining.
+  * **F23** — preimage `[0x80]` produces `keccak256([0x80])` =
+    `2ed0c18...`. Byte-exact hashing sanity.
+
+EELS state-test fixtures cover the canonical paths
+(`vmKeccak256/test_keccak256_*` parameterized by length and offset).
+All six clients pass on every CI run (item #25).
 
 ## Conclusion
 
-KECCAK256 is a narrow, uniform surface. All six clients agree on the gas constants (30 base, 6/word), the ceiling-word arithmetic, the `len == 0` memory fast-path, the hasher output, and the big-endian 32-byte push. Two minor structural differences (nethermind splitting word/memory into two gas charges; revm short-circuiting `len == 0` to `KECCAK_EMPTY` without hashing) are observationally equivalent to the canonical behavior. No new divergence identified. Priority is low for re-fuzzing beyond the existing EF state-test suite.
+No consensus divergence on KECCAK256 at Prague/Osaka. All six clients
+agree on constants (`30 / 6`), the ceiling-word arithmetic
+(`(len + 31) / 32`), the `len == 0` memory-expansion fast-path,
+the `KECCAK_EMPTY` result, the Keccak-256 variant (Ethereum
+padding `0x01`, not NIST SHA-3 padding `0x06`), and the 32-byte
+big-endian push.
+
+Two structural differences are noted but observably equivalent:
+
+  1. **nethermind split charge** — word cost charged before
+     memory cost via `UpdateMemoryCost`, with two OOG checks. Under
+     a single gas budget this halts the frame in the same place as
+     the other clients' combined single charge.
+  2. **revm `len == 0` short-circuit** — returns the
+     `primitives::KECCAK_EMPTY` constant without invoking the
+     hasher. `keccak256("") == KECCAK_EMPTY` is a cryptographic
+     identity, so the short-circuit produces the same result.
+
+KECCAK256 is foundational (CREATE2 address derivation per item #62,
+EIP-1052 EXTCODEHASH per item #66, log-bloom per item #67), and any
+divergence here would propagate widely; this audit confirms no
+divergence exists. Osaka inherits the Prague wiring unchanged.
+Status remains `source-code-reviewed` pending the F1–F23 fuzzing
+harness; no current divergence and no further audit action.
