@@ -62,11 +62,11 @@ usage() {
     cat <<EOF
 Usage: $prog [item-dir ...]
 
-Validate that each itemN[suffix]/README.md conforms to the structure
-prescribed by driver/recheck_and_reformat.item-prompt.
+Validate that each items/NNN[suffix]/README.md conforms to the
+structure prescribed by driver/recheck_and_reformat.item-prompt.
 
-With no arguments, every itemN[suffix] directory directly under
-$project_root is checked.
+With no arguments, every items/NNN[suffix] directory directly under
+$project_root/items/ is checked.
 
 Prints one violation per line to stderr. Exits 0 if all READMEs conform,
 1 otherwise.
@@ -83,8 +83,8 @@ if [[ $# -gt 0 ]]; then
 else
     while IFS= read -r d; do
         items+=("$d")
-    done < <(find "$project_root" -mindepth 1 -maxdepth 1 -type d \
-                  -regextype posix-extended -regex '.*/item[0-9]+[a-z]*$' | sort)
+    done < <(find "$project_root/items" -mindepth 1 -maxdepth 1 -type d \
+                  -regextype posix-extended -regex '.*/items/[0-9]+[a-z]*$' | sort)
 fi
 
 if (( ${#items[@]} == 0 )); then
@@ -175,7 +175,14 @@ check_item() {
     local -a lines
     mapfile -t lines < "$readme"
     local n=${#lines[@]}
-    local designation=${item_name#item}
+    # item_name is the basename of the items/<NNN>[suffix] directory
+    # (e.g. "045b"). Strip leading zeros to get the displayed designation.
+    local designation
+    if [[ "$item_name" =~ ^0*([0-9]+)([a-z]*)$ ]]; then
+        designation="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+    else
+        designation="$item_name"
+    fi
 
     # Front matter — line 1 opens with --- ; find closing ---.
     if [[ "${lines[0]-}" != "---" ]]; then

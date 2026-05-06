@@ -273,7 +273,7 @@ Co-Authored-By: Claude Opus 4.7 <noreply@anthropic.com>
 ```
 
 Stage **only** `itemN/README.md` and `WORKLOG.md`. Do not stage build artefacts,
-the helper scripts, scratch files, untracked client trees, or `item62/fixture/`.
+the helper scripts, scratch files, untracked client trees, or `items/062/fixture/`.
 The repo has many untracked directories that are intentional (forked client
 checkouts, build outputs); a `git add -A` would pull them into history.
 

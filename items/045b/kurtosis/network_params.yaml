@@ -1,0 +1,52 @@
+# item45b fork demo — reth/revm u128 fake_exponential overflow.
+#
+# Two EL+CL pairs with evenly split validator stake so a BLOBBASEFEE
+# disagreement at excess_blob_gas >= 284,284,039 turns into a real
+# consensus fork (different state roots, each client rejects the other's
+# blocks). See ../../items/045b/README.md for the full analysis.
+#
+# Knobs tuned for reachability: target_blobs=1, max_blobs=9 gives
+# per-block excess-blob-gas growth of 8*131072 = 1,048,576. Reaching the
+# 284,284,039 threshold needs ~271 fully-saturated blob blocks; at
+# seconds_per_slot=4 that's ~18 minutes once blob spam starts landing.
+
+participants:
+  - el_type: geth
+    cl_type: lighthouse
+    count: 1
+    validator_count: 32
+  - el_type: reth
+    cl_type: lighthouse
+    count: 1
+    validator_count: 32
+
+network_params:
+  seconds_per_slot: 4
+  deneb_fork_epoch: 0
+  electra_fork_epoch: 0            # "Prague" in the Ethereum spec
+  fulu_fork_epoch: 18446744073709551615
+
+  # Per-block excess-blob-gas growth = (max - target) * 131072.
+  # target=1/max=9 → 1,048,576 per max-blob block (vs 393,216 at defaults).
+  target_blobs_per_block_electra: 1
+  max_blobs_per_block_electra: 9
+  base_fee_update_fraction_electra: 5007716   # MUST stay 5,007,716 — the
+  # divergence threshold of 284,284,039 was computed with this constant.
+
+  # Pre-fund the EF state-test sender (address from items/045b/blobbasefee_divergence.json).
+  # Balance budget: blob base fee rises as exp(excess/5,007,716). By the last
+  # of the ~271 max-blob blocks before excess=284,284,039, a single blob costs
+  # ~5e30 wei; total spam cost ≈ 1e31-1e32 wei. 1e15 ETH = 1e33 wei covers it
+  # with plenty of margin (and still fits in U256: 2^256 ≈ 1.16e77).
+  # Keep this on ONE line — kurtosis shells it into EL_PREMINE_ADDRS with literal
+  # \n escapes, which breaks jq parsing downstream in the genesis generator.
+  prefunded_accounts: '{"0xa94f5374Fce5edBC8E2a8697C15331677e6EbF0B": {"balance": "1000000000000000ETH"}}'
+
+  # Pre-deploy the fork-witness contract at 0x...c0de.
+  # Bytecode 4a5f5500 = BLOBBASEFEE; PUSH0; SSTORE; STOP.
+  # Calling it stores the client's BLOBBASEFEE value at storage slot 0.
+  # This one is written to a file so multi-line is fine, but keep it terse.
+  additional_preloaded_contracts: '{"0x000000000000000000000000000000000000c0de": {"balance": "0", "code": "0x4a5f5500", "storage": {}, "nonce": 0, "secretKey": "0x"}}'
+
+additional_services:
+  - dora                 # web UI block explorer

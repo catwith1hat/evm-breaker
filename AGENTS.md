@@ -36,7 +36,7 @@ For each surface, read the corresponding code in **all six** clients and compare
 
 ### 2. Output artifacts
 
-- `itemN/README.md` — detailed audit conforming to the structure prescribed
+- `items/NNN[suffix]/README.md` — detailed audit conforming to the structure prescribed
   by `driver/recheck_and_reformat.item-prompt` and enforced by
   `driver/item_presubmit.sh` (run as a pre-commit hook on any staged item
   README). Layout, in order:
@@ -61,10 +61,10 @@ For each surface, read the corresponding code in **all six** clients and compare
      in the heading itself.
 - `WORKLOG.md` stub — one block per item: status + 1-line finding + line-refs + F-vector count, linking to the item README.
 
-An item is never inlined in `WORKLOG.md`. Depth goes in `itemN/README.md`.
+An item is never inlined in `WORKLOG.md`. Depth goes in `items/NNN[suffix]/README.md`.
 
 `driver/run_all_items.py <session> <window>` drives the recheck loop:
-iterates every `itemN[suffix]/` directory, waits for the screen-bound agent
+iterates every `items/NNN[suffix]/` directory, waits for the screen-bound agent
 to go idle, sends the rendered prompt, repeats. See `driver/` for the
 primitives (`ScreenSession`, `wait_for_idle`, `send_prompt`, `iter_items`).
 

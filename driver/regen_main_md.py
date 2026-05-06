@@ -7,7 +7,7 @@ four-column table:
 
     | # | Finding | Split | Mainnet reach |
 
-- `#`              — `[#<designation>](item<designation>/)` link.
+- `#`              — `[#<designation>](items/<NNN>[suffix]/)` link.
 - `Finding`        — content of the `# main_md_summary:` YAML-comment
                      line in the item's front matter.
 - `Split`          — comma-separated splits list followed by an
@@ -156,7 +156,7 @@ def render_table(findings: list[Finding]) -> str:
     )
     for f in findings_sorted:
         d = f.designation
-        link = f"[#{d}](item{d}/)"
+        link = f"[#{d}](items/{f.item.path.name}/)"
         # Escape pipes so cell content can't break the table.
         summary = f.summary.replace("|", "\\|")
         reach = IMPACT_REACH.get(f.impact, f.impact)
