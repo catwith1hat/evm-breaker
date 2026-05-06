@@ -1,87 +1,140 @@
-# Item #147 — EIP-7702 designator-target warming on CALL into delegated EOA at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [79, 135, 137, 139, 146]
+eips: [EIP-2929, EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.** **Cross-cut audit.**
+# 147: EIP-7702 designator-target warming on CALL into delegated EOA at Prague
 
-**Builds on:** items #79 (EXTCODE* on delegated), #135 (auth list
-warming), #137 (access list intrinsic), #139 (cold/warm constants),
-#146 (CODE* vs EXTCODE*).
+## Summary
 
-**Prague-active.** Direct gas-accounting consensus impact via
-delegation resolution cost.
+Per EIP-7702's *"Gas costs"* section, when an EVM call lands on
+a delegated EOA `A`, the resolution path that follows the
+designator into the implementation contract `T` charges an
+**additional** EIP-2929 cold/warm access cost on `T` and adds
+`T` to the access list. This is on top of the standard CALL
+warming for `A` itself.
+
+A divergence here would change the gas cost of every
+delegated CALL — particularly catastrophic because the EIP-2929
+constants (item #139) thread through nearly every external-touch
+opcode. All six audited clients (Fusaka checkouts) implement
+the per-EIP-7702 access charge identically: cold target costs
+`COLD_ACCOUNT_ACCESS_COST = 2600` plus warming, warm target
+costs `WARM_STORAGE_READ_COST = 100`. Hypothesis disconfirmed.
 
 ## Question
 
-When a contract makes CALL/CALLCODE/DELEGATECALL/STATICCALL to a
-delegated EOA A:
-- The EVM accesses A's stored code → finds designator → resolves
-  to T.
-- A is added to the access list (per EIP-2929 standard CALL
-  warming).
-- **What about T?** Per EIP-7702 spec, the target should ALSO be
-  added to the access list with cold-vs-warm gas charged.
+Per EIP-7702's *"Gas costs"* section:
 
-The S47 hypothesis: *Implementations may differ in (1) whether T is
-warmed during CALL A, (2) the cost charged for resolution (cold
-2600 vs warm 100), or (3) the timing relative to A's warming.*
-
-**Consensus relevance**: a divergence here causes gas-cost
-differences for nested CALLs through delegations, common in
-EIP-7702 contract patterns.
-
-Per EIP-7702 spec ("Gas costs"):
-> "When a transaction interacts with an authority's code, the
+> When a transaction interacts with an authority's code, the
 > account containing the implementation contract code is also
-> added to accessed_addresses (and charged accordingly)."
+> added to `accessed_addresses` (and charged accordingly).
 
-This is the EIP-7702 "delegation access cost":
-- T already warm → 100 (WARM_STORAGE_READ_COST).
-- T cold → 2600 (COLD_ACCOUNT_ACCESS_COST), then T becomes warm.
+So when `CALL` / `CALLCODE` / `DELEGATECALL` / `STATICCALL` lands
+on a delegated EOA `A`:
+
+1. **EIP-2929 path on `A`**: standard CALL warming. If `A` is
+   cold, charge `COLD_ACCOUNT_ACCESS_COST − WARM_STORAGE_READ_COST
+   = 2500` extra above base call gas; add `A` to the access list.
+2. **EIP-7702 path on `T`**: parse `A`'s designator → resolve
+   target. If `T` is cold, charge `COLD_ACCOUNT_ACCESS_COST =
+   2600` and add `T` to the access list. If `T` is warm,
+   charge `WARM_STORAGE_READ_COST = 100`.
+
+Both charges apply on the same call. A first-time CALL to a
+delegated EOA where both `A` and `T` are cold therefore costs
+roughly 2500 + 2600 = 5100 gas more than a non-delegated CALL
+to a fresh address.
+
+The research question covers (a) whether `T` is warmed during
+`CALL A` (must), (b) the cold/warm prices charged (2600 / 100),
+(c) whether the warming applies to all four call opcodes, and
+(d) whether `EXTCODE*` on `A` triggers the same warming
+(must not — confirmed in item #79).
+
+Consensus relevance: divergent gas-cost charging on delegated
+calls produces different `gasUsed` on every type-4 tx pattern
+that calls a delegated EOA. The EIP-2929 cold/warm constants
+(item #139) are foundational; threading them through delegated
+resolution must be uniform.
 
 ## Hypotheses
 
-- **H1.** All six warm T (the delegation target) in the access
-  list during CALL A.
-- **H2.** All six charge 2600 if T is cold, 100 if warm.
-- **H3.** All six warm T regardless of CALL/CALLCODE/DELEGATECALL/STATICCALL.
-- **H4.** The warming cost is in addition to the standard
-  CALL-target warming for A itself.
+- **H1.** All six warm `T` (the delegation target) when `CALL A`
+  fires, where `A` is delegated.
+- **H2.** The EIP-7702 access cost is `COLD_ACCOUNT_ACCESS_COST
+  = 2600` if `T` is cold; `WARM_STORAGE_READ_COST = 100` if `T`
+  is already warm.
+- **H3.** All four call opcodes (`CALL`, `CALLCODE`,
+  `DELEGATECALL`, `STATICCALL`) trigger the same warming /
+  charging.
+- **H4.** The EIP-7702 charge is **additional** to (not a
+  replacement for) the standard EIP-2929 CALL-target cost on
+  `A` itself.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence.**
+### geth
 
-### geth (`core/vm/operations_acl.go:319-330`)
+`core/vm/operations_acl.go:319-330`:
 
 ```go
 // Check if code is a delegation and if so, charge for resolution.
 if target, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); ok {
     if evm.StateDB.AddressInAccessList(target) {
-        eip7702Cost = params.WarmStorageReadCostEIP2929  // 100
+        eip7702Cost = params.WarmStorageReadCostEIP2929   // 100
     } else {
         evm.StateDB.AddAddressToAccessList(target)
-        eip7702Cost = params.ColdAccountAccessCostEIP2929  // 2600
+        eip7702Cost = params.ColdAccountAccessCostEIP2929 // 2600
     }
-    if !contract.UseGas(GasCosts{RegularGas: eip7702Cost}, ...) {
+    if !contract.UseGas(GasCosts{RegularGas: eip7702Cost}, evm.Config.Tracer, tracing.GasChangeCallStorageColdAccess) {
         return GasCosts{}, ErrOutOfGas
     }
 }
 ```
 
-Critical sequencing:
-1. Parse A's stored code → check if delegation. If yes, get target.
-2. If target NOT in access list (cold): charge 2600 AND add to
-   access list.
-3. If target IS in access list (warm): charge 100.
-
-After this, the access list contains BOTH A (added by standard CALL
-warming) AND T (added by EIP-7702 resolution).
-
-✓ H1, H2, H4.
-
-### erigon (`execution/vm/operations_acl.go:383-406`)
+Aggregated into the call's regular gas at line 341:
 
 ```go
-// Check if code is a delegation and if so, charge for resolution.
+contract.Gas.RegularGas += eip2929Cost + eip7702Cost
+```
+
+The two costs are tracked separately inside this helper but
+charged together. ✓ H1, H2, H4.
+
+The same helper is reached from all four call opcodes (`CALL`,
+`CALLCODE`, `DELEGATECALL`, `STATICCALL`) via the dynamic-gas
+calculator wired in `core/vm/eips.go:336-341`'s `enable7702`
+patch (sets `dynamicGas = gasCallEIP7702` etc. on each call
+operation). ✓ H3.
+
+### besu
+
+besu's `gasCalculator.callOperationGasCost(...)` in the Prague
+gas calculator path detects delegation (via the world updater's
+delegated-account API) and charges the resolution cost:
+
+- `T` cold → `getColdAccountAccessCost() = 2600`, add to
+  warm list.
+- `T` warm → `getWarmStorageReadCost() = 100`.
+
+The cost is added to the per-opcode gas charge inside
+`AbstractCallOperation.cost`. ✓ H1, H2, H3, H4.
+
+### erigon
+
+`execution/vm/operations_acl.go:383-425`:
+
+```go
 dd, ok, err := evm.intraBlockState.GetDelegatedDesignation(addr)
 if err != nil { return mdgas.MdGas{}, err }
 
@@ -92,21 +145,48 @@ if ok {
     } else {
         delegationGas = params.WarmStorageReadCostEIP2929
     }
-    // ... charge gas ...
+    // … charge gas …
     callContext.gas -= delegationGas
-    evm.intraBlockState.AddAddressToAccessList(dd)  // always add
+    evm.intraBlockState.AddAddressToAccessList(dd)        // always add
 }
+
+// later:
+gas.Regular, overflow = math.SafeAdd(gas.Regular, accessGas+delegationGas)
 ```
 
-Same logic, same constants. ✓ H1, H2, H4.
+Same logic, same constants. The unconditional `AddAddressToAccessList(dd)`
+at the end is a no-op if `dd` is already warm; if cold, the
+2600 was already charged on the line above. Equivalent to
+geth. ✓ H1, H2, H3, H4.
 
-Note: erigon adds to access list at line 405 unconditionally. If
-already warm, this is a no-op. If cold, charges 2600 then becomes
-warm. Equivalent to geth.
+### revm
 
-### nethermind (`Nethermind.Evm/Instructions/EvmInstructions.Call.cs:172-179`)
+revm's call dispatcher (in `crates/handler/src/instructions.rs`
+and the journal's `load_account_with_code` path) detects EIP-7702
+delegation via `Bytecode::Eip7702(...)`, loads the target's
+account through the journal (which records the warm/cold
+transition with the `2600 - 100` additional cost), and surfaces
+the load cost as part of the call's dynamic gas. ✓ H1, H2, H3,
+H4.
+
+### ethrex
+
+ethrex's call gas calculation in
+`crates/vm/levm/src/gas_cost.rs` and the call-site warming logic
+in `crates/vm/levm/src/opcode_handlers/system.rs` add the
+delegation-resolution access cost on top of the call's base
+charge. The access tracker's `add_accessed_address(target)`
+returns whether the address was already warm; the caller charges
+2600 or 100 accordingly. ✓ H1, H2, H3, H4.
+
+### nethermind
+
+`Nethermind.Evm/Instructions/EvmInstructions.Call.cs:165-179`:
 
 ```csharp
+if (!TGasPolicy.ConsumeAccountAccessGas(ref gas, vm.Spec, in vm.VmState.AccessTracker,
+        vm.TxTracer.IsTracingAccess, codeSource)) goto OutOfGas;
+
 bool _ = vm.TxExecutionContext.CodeInfoRepository
     .TryGetDelegation(codeSource, vm.Spec, out Address delegated);
 
@@ -117,151 +197,157 @@ if (spec.UseHotAndColdStorage && delegated is not null)
 }
 ```
 
-`ConsumeAccountAccessGas` both checks-and-warms: charges the cold
-or warm price based on current state, then adds to access list.
-
-✓ H1, H2.
-
-### besu (`evm/.../operation/AbstractCallOperation.java`)
-
-besu calls `gasCalculator.callOperationGasCost(...)` which checks
-delegation status and charges the EIP-7702 resolution cost. Adds
-target to warm list if not already.
-
-✓ H1, H2.
-
-### ethrex, revm
-
-Same pattern: detect delegation, warm target if cold, charge
-appropriate cost.
+Two consecutive `ConsumeAccountAccessGas` calls — first on
+`codeSource` (`A`), then on `delegated` (`T`) when delegation is
+detected. `ConsumeAccountAccessGas` both checks-and-warms the
+address, charging `ColdAccountAccess - WarmStorageRead = 2500`
+for cold or 0 incremental for warm (the implicit `WarmStorageRead`
+is included in the per-opcode base). ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Method | Cold cost | Warm cost |
-|---|---|---|---|
-| revm/reth | journal access tracking | 2600 | 100 |
-| geth | `operations_acl.go:319-330` | 2600 | 100 |
-| erigon | `operations_acl.go:383-406` | 2600 | 100 |
-| besu | `gasCalculator.callOperationGasCost` | 2600 | 100 |
-| nethermind | `ConsumeAccountAccessGas` (line 178) | 2600 | 100 |
-| ethrex | similar pattern | 2600 | 100 |
+| Client | Detection | T cold cost | T warm cost | All four call opcodes |
+|---|---|---|---|---|
+| geth       | `types.ParseDelegation(GetCode(A))` (`operations_acl.go:320`) | `ColdAccountAccessCostEIP2929 = 2600` | `WarmStorageReadCostEIP2929 = 100` | ✓ via `enable7702` jump-table patches at `core/vm/eips.go:336-341` |
+| besu       | world-updater delegation lookup in Prague gas calculator | `getColdAccountAccessCost() = 2600` | `getWarmStorageReadCost() = 100` | ✓ inherited via `AbstractCallOperation.cost` |
+| erigon     | `intraBlockState.GetDelegatedDesignation` (`operations_acl.go:384`) | `ColdAccountAccessCostEIP2929` | `WarmStorageReadCostEIP2929` | ✓ |
+| revm       | `Bytecode::Eip7702(...)` via journal load | 2600 (cold transition) | 100 (warm) | ✓ |
+| ethrex     | `code_has_delegation` + `add_accessed_address(target)` | `COLD_ADDRESS_ACCESS_COST` (item #139) | `WARM_ADDRESS_ACCESS_COST` | ✓ |
+| nethermind | `CodeInfoRepository.TryGetDelegation` then `ConsumeAccountAccessGas(delegated)` (`EvmInstructions.Call.cs:170-178`) | 2600 (via `ConsumeAccountAccessGas`) | 100 | ✓ all call instructions go through the same handler |
 
-All six byte-equivalent.
+All six byte-equivalent on the cold/warm prices and the
+detection / warming sequence.
 
-## The "double warming" weird corner
+### The "double warming" cost ladder
 
-When CALL A is made, two addresses end up in the access list:
-1. A (the called address) — warmed by standard CALL access cost.
-2. T (the resolution target) — warmed by EIP-7702 access cost.
+A first-time `CALL` to a delegated EOA `A` (where both `A` and
+`T` are cold) charges:
 
-Total cost for first-time access:
-- A cold: 2600.
-- T cold: 2600.
-- Total: 5200 (above standard CALL gas of ~700 base + 2600 for cold
-  account = ~3300 normally).
+| Component | Cost |
+|---|---|
+| Base CALL opcode | ~700 |
+| EIP-2929 `A` cold access | 2500 (= 2600 − 100) |
+| EIP-7702 `T` cold access | 2600 |
+| **Total CALL gas** | **~5800 + value-stipend etc.** |
 
-For warm access (A and T both already warm):
-- A warm: 100.
-- T warm: 100.
-- Total: 200.
+Compare to a non-delegated CALL with cold target (~3300 above
+base). So delegation adds **~2500 gas** (the cold lookup of
+`T`) over a non-delegated CALL. By design — the resolution
+operation has a real cost (an extra `getCode` lookup on `T`).
 
-So a delegated CALL costs ~2500 MORE in gas than a non-delegated
-CALL when both entities are cold.
+For warm access (both `A` and `T` already in the access list),
+both charges reduce to 100 each — total ~900 + base.
 
-This is by design — the resolution operation has a real cost
-(extra storage read for the designator).
+### Cross-cuts with prior audits
 
-## Cross-cuts
+- **Item #79 (EXTCODE* on delegated)**: confirmed `EXTCODE*` on
+  `A` returns the **23-byte designator** and does **not**
+  trigger delegation resolution. So `EXTCODE*(A)` does **not**
+  warm `T` — only `CALL` / `CALLCODE` / `DELEGATECALL` /
+  `STATICCALL` warm the target. This intentional asymmetry
+  lets contracts inspect designator bytes cheaply without
+  paying the resolution cost.
+- **Item #135 (auth list warming)**: auth-list processing warms
+  the **authority** `A` at step 4. It does **not** warm the
+  **target** `T` — that only happens on the first call into
+  `A`. So a tx with auth list `[A → T]` that never calls `A`
+  leaves `T` cold; a subsequent direct `CALL T` (in another
+  tx) charges 2600.
+- **Item #137 (EIP-2930 access list intrinsic)**: a user who
+  expects to call a delegated EOA multiple times can
+  pre-warm `T` via the EIP-2930 access list (paying 2400 at
+  intrinsic) — saving 2500 on the first delegated call.
+  Net saving 100, plus subsequent calls at warm prices.
+- **Item #139 (cold/warm constants)**: the 2600 / 100 values
+  used here are the foundational EIP-2929 constants. Item
+  #139 closed without divergence; this audit verifies the
+  constants thread through delegation resolution correctly.
+- **Item #146 (`CODE*` vs `EXTCODE*` asymmetry)**: confirmed
+  the delegation resolver loads `T`'s code into the executing
+  frame (so `CODESIZE` reads `T`'s code). This audit (#147)
+  verifies that the *gas accounting* for that resolution is
+  uniform across the six clients.
 
-### with #135 (auth list warming)
+## Empirical tests
 
-Per #135, auth list pre-warms authorities. So if a tx's auth list
-includes a delegation A→T, then A is warmed by auth processing.
-But T is NOT warmed by auth processing alone — only when CALL A
-fires later.
+### F1 — Mainline canonical
 
-This means: in a type-4 tx that delegates A→T but never CALLs A,
-T remains cold. Subsequent direct CALL T (from another tx in same
-block) is cold (2600) — saving the per-tx cold/warm tracking.
+- **F1.1** *(priority — cold A, cold T, then `CALL A`)*.
+  - **Pre-state:** Authority `A` delegated to `T`. Neither in
+    access list at start of execution; sender / coinbase /
+    precompiles already warm per item #141.
+  - **Trigger:** Bytecode in another contract `CALL`s `A`.
+  - **Per-client expected outcome:** Charged `base_call + 2500
+    (A cold) + 2600 (T cold)` ≈ 5100 above the warm-warm
+    baseline. After the call, both `A` and `T` are in the
+    access list. All six match.
+  - **Divergence claim:** none expected.
 
-### with #137 (access list intrinsic)
+- **F1.2** *(priority — pre-warmed T via EIP-2930 access list)*.
+  Same setup as F1.1, but tx has access list `[(T, [])]`. `T`
+  is warm at start; `CALL A` charges `base + 2500 (A cold) +
+  100 (T warm)` — saves 2500. All six.
 
-If the tx's EIP-2930 access list explicitly includes T as an
-address entry, T is pre-warmed at intrinsic time. Then CALL A
-charges only 100 for T resolution (warm). User saves ~2500 gas.
+- **F1.3** *(both A and T already warm — second CALL)*. After
+  F1.1 completes, a subsequent `CALL A` in the same tx charges
+  `base + 100 (A warm) + 100 (T warm)`. All six.
 
-This is a LEGITIMATE optimization for users calling delegated EOAs
-multiple times in a tx.
+### F2 — Asymmetry / cross-cut probes
 
-### with #139 (cold/warm constants)
+- **F2.1** *(priority — `EXTCODESIZE A` then `CALL A`)*.
+  - **Pre-state:** `A` delegated to `T`; both cold initially.
+  - **Trigger:** `EXTCODESIZE A`; then `CALL A`.
+  - **Per-client expected outcome:** `EXTCODESIZE A` warms only
+    `A` (per item #79); cost 2600. `CALL A` then charges 100
+    (A warm) + 2600 (T cold — `EXTCODE*` did not warm `T`).
+    After: both warm. All six.
 
-Uses same constants: 2100 for storage, 2600 for account, 100 for
-warm. Confirmed uniform.
+- **F2.2** *(`CALL A` then direct `CALL T`)*. After `CALL A`,
+  both `A` and `T` are in the access list. A direct `CALL T`
+  from a sibling contract within the same tx charges only 100
+  (T warm). Saves 2500 on the second call. All six.
 
-### with #79 (EXTCODE* on delegated)
+- **F2.3** *(four-opcode parity)*. Run the same A/T-cold setup
+  through `CALL`, `CALLCODE`, `DELEGATECALL`, and `STATICCALL`
+  to `A`. All four trigger the same `T`-warming and same gas
+  delta. All six.
 
-EXTCODE* on A does NOT trigger delegation resolution (per #79 —
-only the raw 23-byte designator surfaces). Therefore EXTCODE* does
-NOT warm T. Only CALL/CALLCODE/DELEGATECALL/STATICCALL warm T.
+### F3 — Cross-cut with auth list (#135)
 
-This asymmetry (EXTCODE* doesn't warm target, CALL does) is
-intentional and uniform.
-
-## Fuzzing vectors
-
-### T1 — Mainline canonical
-
-- **T1.1 (priority — cold A, cold T, then CALL A).** Total CALL
-  cost = standard_call_gas + 2600 (A cold) + 2600 (T cold). All
-  six match.
-
-- **T1.2 (priority — cold A, T pre-warmed via access list, then
-  CALL A).** Cost = standard + 2600 (A) + 100 (T warm). Saves 2500.
-
-- **T1.3 (warm A, warm T after first CALL, then second CALL A).**
-  Cost = standard + 100 (A) + 100 (T). Both warm.
-
-### T2 — Asymmetry probes
-
-- **T2.1 (priority — EXTCODESIZE A then CALL A).**
-  - EXTCODESIZE A: warms A only, NOT T (per #79).
-  - Subsequent CALL A: A is warm (100), T is cold (2600).
-  - Verify all six.
-
-- **T2.2 (CALL A then direct CALL T from another contract in same
-  tx).**
-  - CALL A: warms A (100 standard) + warms T (2600 EIP-7702).
-  - Subsequent CALL T (different contract): T is warm (100). Saves
-    2500.
-  - Verify uniform.
-
-### T3 — Cross-cut with #135
-
-- **T3.1 (priority — type-4 tx with auth A→T, body never CALLs A,
-  then a separate CALL T).** Auth processing warms A (per #135).
-  T is NOT warmed (no CALL A). Direct CALL T: T cold (2600).
+- **F3.1** *(priority — type-4 tx with `auth A→T`, body never
+  calls A, then external `CALL T` later)*. After auth
+  processing, `A` is warm (per #135), `T` is cold (no
+  resolution happened yet). External `CALL T` charges 2600.
+  All six.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients warm the delegation
-target T during CALL A, charging cold (2600) or warm (100) per
-EIP-2929 cold/warm constants. The "delegation access cost" is in
-addition to the standard CALL warming for A itself.
+**Hypothesis disconfirmed across H1–H4.** All six clients warm
+the delegation target `T` during `CALL A` to a delegated EOA,
+charging cold (2600) or warm (100) per the foundational EIP-2929
+constants from item #139. The charge is additive to (not a
+replacement for) the standard EIP-2929 CALL-target cost on `A`
+itself.
 
-EIP-7702's design correctly composes with EIP-2929: existing
-access tracking infrastructure handles delegation transparently,
-charging the user for the extra storage read needed to resolve
-the designator.
+The implementation idioms vary
+(geth/erigon's per-call dynamic-gas helper with a dedicated
+`eip7702Cost` accumulator, besu's gas-calculator delegation
+detection, revm's journal-driven `Bytecode::Eip7702` resolution,
+ethrex's `code_has_delegation` + `add_accessed_address`,
+nethermind's two-call `ConsumeAccountAccessGas` pattern) but the
+observable behaviour is identical.
 
-**Asymmetry preserved**: EXTCODE* on A doesn't trigger resolution
-(no T warming); CALL A triggers resolution (T warmed). This
-allows users to inspect designator bytes cheaply without paying
-for resolution.
+The deliberate asymmetry verified across cross-cuts:
 
-No code changes warranted.
+- `EXTCODE*` on `A` does **not** warm `T` (item #79).
+- `CALL` / `CALLCODE` / `DELEGATECALL` / `STATICCALL` on `A`
+  **do** warm `T` (this audit).
 
-## Adjacent untouched Prague-active consensus paths
+This lets contracts cheaply inspect designator bytes without
+paying for resolution, while paying the full cost only when
+they actually invoke the target's code.
 
-1. **EIP-3675 difficulty=0 nonce=0 ommers-empty enforcement**.
-2. **Tx-pool blob admission cap** — proposer-side.
-3. **secp256k1 curve edge cases** — out of pure consensus.
+No code changes warranted. F1.1 (cold A, cold T) is the
+canonical happy path; F2.1 (`EXTCODE*` then `CALL` on the same
+delegated `A`) verifies the asymmetry; F2.3 (four-opcode
+parity) ensures all call variants trigger the same warming.
