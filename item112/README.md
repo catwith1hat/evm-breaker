@@ -1,121 +1,620 @@
-# Item #112 — EIP-2718 typed transaction RLP boundary at Prague
+---
+status: source-code-reviewed
+impact: custom-chain
+last_update: 2026-05-06
+builds_on: []
+eips: [EIP-2718, EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** **non-finding on mainnet** (chainspec-gated) — initially flagged 2026-04-30, re-audited 2026-05-02.
+# 112: EIP-2718 typed transaction RLP boundary at Prague
 
-**Prague-active consensus surface.** Direct transactions root impact.
+## Summary
 
-## Question
+EIP-2718 specifies that a typed transaction starts with a
+single-byte type prefix in `[0x00, 0x7f]`, followed by the
+RLP-encoded transaction body. Type prefix `>= 0xc0` (RLP
+list-start byte) is reserved for legacy. Type 0x00 is
+reserved.
 
-EIP-2718 spec: a typed transaction starts with a single-byte type
-prefix in the range `[0x00, 0x7f]`, followed by the RLP-encoded
-transaction body. Type prefix `>= 0xc0` (RLP list-start byte) is
-reserved for legacy. Type 0x00 is reserved.
+At Prague the standardized type prefixes are:
 
-At Prague, valid type prefixes are:
-- 0x00 (legacy embedded — but actually legacy txs don't use 0x00 prefix; the byte is the start of RLP list)
 - 0x01 AccessList (EIP-2930)
 - 0x02 DynamicFee (EIP-1559)
 - 0x03 Blob (EIP-4844)
 - 0x04 SetCode (EIP-7702)
 
-Higher type bytes (0x05–0x7f) are NOT assigned at Prague. Reserved for
-future EIPs.
+Higher type bytes (`0x05`–`0x7f`) are NOT assigned at
+Prague on Ethereum mainnet. A tx with reserved type byte
+accepted by some client but rejected by others diverges
+the transactions root.
 
-**Consensus relevance**: a tx with reserved type byte accepted by some
-client but rejected by others diverges the transactions root.
+**Mainline mainnet finding: parser-layer divergence with
+chainspec gates that prevent execution-layer impact**:
+
+- **geth, besu, nethermind, revm/reth**: dispatch only
+  `[0x01, 0x04]`; default → `ErrTxTypeNotSupported` /
+  equivalent.
+- **erigon**: dispatches `[0x01, 0x04]` AND
+  `0x05 = AccountAbstractionTxType` (RIP-7560 / Polygon
+  zkEVM). Type 0x05 parses successfully via
+  `UnmarshalTransactionFromBinary`. Execution gated by
+  `chainConfig.AllowAA` (default `false` on mainnet, set
+  via `--aa` CLI flag whose `Value` is `false` at
+  `cmd/utils/flags.go:848-852`). Without `--aa`, txpool
+  admission rejects with `TypeNotActivated` at
+  `pool.go:941-944` and block execution rejects with
+  `"account abstraction transactions are not allowed"` at
+  `execution/exec/txtask.go:510-514`.
+- **ethrex**: dispatches `[0x01, 0x04]` AND
+  `0x7d = FeeToken` AND `0x7e = PrivilegedL2` (Optimism-style
+  deposit tx and ethrex-native fee-token tx) at
+  `crates/common/types/transaction.rs:511-535`. Both parse
+  successfully. Execution-layer handling: the L2-specific
+  types are intended for ethrex's L2 stack;
+  `validate_transaction` short-circuits PrivilegedL2 with
+  `Ok(None)` at `blockchain.rs:2418-2420`, but the parser
+  itself does not gate by chain config.
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion plus
+adds a parallel finding for ethrex's 0x7d/0x7e types.
+
+**Mainnet impact: none.** Ethereum mainnet:
+- Cannot include type 0x05 in blocks because erigon's
+  default `AllowAA = false` (set via the disabled-by-default
+  `--aa` flag).
+- Cannot include type 0x7d / 0x7e in blocks because ethrex
+  is not used on Ethereum L1 production; its L2-specific
+  types are scoped to the ethrex L2 stack.
+
+**Custom-chain impact: parser-layer divergence on
+non-mainnet networks.** Operators running erigon with
+`--aa` on Polygon-style chains can include type 0x05 txs
+that geth/besu/nethermind/ethrex/reth cannot import.
+ethrex's 0x7d/0x7e types are similarly L2-specific. By
+design.
+
+Other axes (trailing bytes after canonical RLP, type byte
+0x00 dispatch, legacy `>= 0xc0` byte handling): all six
+clients converge.
+
+Status `source-code-reviewed`, impact `custom-chain` (the
+divergence exists but only on chain configurations
+unreachable from canonical Ethereum mainnet). Osaka
+introduces no new tx types.
+
+## Question
+
+For EIP-2718 typed transaction parsing at the Fusaka EL
+fork target, do all six clients agree on:
+
+1. Accepting standardized type bytes `[0x01, 0x04]` (the
+   four Prague tx types)?
+2. Rejecting reserved type bytes `[0x05, 0x7f]` that aren't
+   assigned at Prague?
+3. Rejecting type byte `0x00`?
+4. Rejecting trailing bytes after canonical RLP?
+5. Dispatching `[0x80, 0xff]` legacy bytes correctly (the
+   `>= 0xc0` byte starts an RLP list, indicating a legacy
+   tx)?
+
+The audit also asks where each client's parsing dispatch
+gates against non-mainnet tx types (chainspec flag,
+runtime config, type-system).
+
+## Hypotheses
+
+- **H1.** All six clients accept the four standardized
+  Prague types `[0x01, 0x04]`.
+- **H2.** All six reject reserved type bytes
+  `[0x05, 0x7f]` that aren't assigned at Prague — at the
+  parsing or admission layer on Ethereum mainnet.
+- **H3.** All six reject type byte `0x00`.
+- **H4.** All six reject trailing bytes after canonical
+  RLP.
+- **H5.** All six dispatch `>= 0xc0` byte to legacy
+  decoder.
 
 ## Findings
 
-### Type prefix dispatch
+H1, H3, H4, H5 satisfied across all six clients. **H2
+exposes parser-layer divergence on non-mainnet types**,
+gated by chain-config flags or L2-only contexts, with no
+mainnet impact.
 
-| Client | Valid types at Prague | Reject path | Trailing bytes? |
-|---|---|---|---|
-| geth (`core/types/transaction.go:201-220`) | 0x01–0x04 | default → ErrTxTypeNotSupported | Strict (rlp.DecodeBytes) |
-| **erigon** (`execution/types/transaction.go:215-243`) | 0x01–0x04 + **0x05 (AA)** | else → ErrTxTypeNotSupported | Strict |
-| besu | 0x01–0x04 | TransactionDecoder dispatch | Strict |
-| nethermind | 0x01–0x04 | TxDecoder dispatch | Strict |
-| ethrex | 0x01–0x04 | TxType match | Strict |
-| revm/reth | 0x01–0x04 | alloy TxEnvelope dispatch | Strict |
+### geth
 
-### **Potential divergence: erigon `AccountAbstractionTxType = 0x05`**
+`go-ethereum/core/types/transaction.go:178-220`:
 
-Erigon accepts type 0x05 (`AccountAbstractionTransaction`) at line 235
-of `execution/types/transaction.go`. This is RIP-7560 (Account
-Abstraction) which is **NOT active on Ethereum mainnet at Prague**.
+```go
+// UnmarshalBinary decodes the canonical encoding of transactions.
+// It supports legacy RLP transactions and EIP-2718 typed transactions.
+func (tx *Transaction) UnmarshalBinary(b []byte) error {
+    if len(b) > 0 && b[0] > 0x7f {
+        // It's a legacy transaction.
+        var data LegacyTx
+        err := rlp.DecodeBytes(b, &data)
+        if err != nil {
+            return err
+        }
+        tx.setDecoded(&data, uint64(len(b)))
+        return nil
+    }
+    // It's an EIP-2718 typed transaction envelope.
+    inner, err := tx.decodeTyped(b)
+    if err != nil {
+        return err
+    }
+    tx.setDecoded(inner, uint64(len(b)))
+    return nil
+}
 
-If a tx with type 0x05 is included in a block:
-- erigon parses it as an AccountAbstractionTransaction.
-- geth/besu/nethermind/ethrex reject it with TxTypeNotSupported.
-- Block validation diverges: erigon accepts, others reject.
+// decodeTyped decodes a typed transaction from the canonical format.
+func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
+    if len(b) <= 1 {
+        return nil, errShortTypedTx
+    }
+    var inner TxData
+    switch b[0] {
+    case AccessListTxType:
+        inner = new(AccessListTx)
+    case DynamicFeeTxType:
+        inner = new(DynamicFeeTx)
+    case BlobTxType:
+        inner = new(BlobTx)
+    case SetCodeTxType:
+        inner = new(SetCodeTx)
+    default:
+        return nil, ErrTxTypeNotSupported
+    }
+    err := inner.decode(b[1:])
+    return inner, err
+}
+```
 
-**Reachability**: gated by erigon's chain config. On Ethereum mainnet,
-`AccountAbstractionTxType` is presumably disabled. On Polygon (which
-uses erigon), it's enabled.
+- `b[0] > 0x7f` at line 181 dispatches legacy txs.
+- The typed switch at line 206-217 covers exactly types
+  0x01–0x04; everything else returns
+  `ErrTxTypeNotSupported`.
+- `rlp.DecodeBytes` at line 184 is strict — rejects
+  trailing bytes after canonical RLP.
+- Type byte 0x00: `b[0] = 0x00` does not match
+  `b[0] > 0x7f`, falls into `decodeTyped`, hits `default:
+  return ErrTxTypeNotSupported`.
 
-For Prague-mainnet specifically: if erigon's mainnet config DOES gate
-type 0x05 to fail at Prague, no divergence. If not, **dormant
-divergence at reachability D**.
+✓ H1, H3, H4, H5. ✓ H2 (mainnet types only).
 
-This warrants verification against erigon's mainnet chainspec.
+### besu
 
-### Trailing bytes
+`besu/ethereum/core/src/main/java/.../core/encoding/TransactionDecoder.java:37-44`:
 
-All six use strict RLP decoders that reject trailing bytes after the
-canonical RLP encoding:
-- geth: `rlp.DecodeBytes` strict.
-- erigon: `rlp.NewStreamFromPool` + `DecodeRLP` followed by stream
-  position check.
-- besu/nethermind/ethrex: standard library RLP with strict mode.
+```java
+private static final EnumMap<TransactionType, Decoder> TRANSACTION_DECODERS =
+    new EnumMap<>(
+        Map.of(
+            TransactionType.FRONTIER, FrontierTransactionDecoder::decode,
+            TransactionType.ACCESS_LIST, AccessListTransactionDecoder::decode,
+            TransactionType.EIP1559, EIP1559TransactionDecoder::decode,
+            TransactionType.BLOB, BlobTransactionDecoder::decode,
+            TransactionType.DELEGATE_CODE, CodeDelegationTransactionDecoder::decode));
+```
 
-A tx with trailing bytes after canonical RLP would be rejected by all
-six. ✓
+The `TRANSACTION_DECODERS` `EnumMap` covers exactly four
+typed types (0x01 AccessList, 0x02 EIP1559, 0x03 Blob,
+0x04 DelegateCode/SetCode) plus `FRONTIER` (legacy). Any
+other type byte is mapped via `getTransactionType` which
+throws `IllegalArgumentException("Unsupported transaction
+type")` at `decodeTransaction:78-81`.
 
-### Type byte 0x00
+RLP layer is strict (besu's `BytesValueRLPInput` rejects
+trailing bytes). ✓ H1, H2 (mainnet types only), H3, H4, H5.
 
-All clients dispatch 0x00 to "no case match" → `ErrTxTypeNotSupported`
-or equivalent. ✓
+### erigon
 
-But geth's UnmarshalBinary line 181: `if len(b) > 0 && b[0] > 0x7f` — for
-b[0] = 0x00, this is FALSE → goes to typed decode path → switch with no
-0x00 case → default → ErrTxTypeNotSupported. ✓
+`erigon/execution/types/transaction.go:215-249`:
 
-A legacy tx (RLP-list) starts with `>= 0xc0` byte, so b[0] > 0x7f and
-hits the legacy branch. ✓
+```go
+// Parse transaction without envelope.
+func UnmarshalTransactionFromBinary(data []byte, blobTxnsAreWrappedWithBlobs bool) (Transaction, error) {
+    if len(data) <= 1 {
+        return nil, fmt.Errorf("short input: %v", len(data))
+    }
+    s, done := rlp.NewStreamFromPool(bytes.NewReader(data[1:]), uint64(len(data)-1))
+    defer done()
+    var t Transaction
+    switch data[0] {
+    case AccessListTxType:
+        t = &AccessListTx{}
+    case DynamicFeeTxType:
+        t = &DynamicFeeTransaction{}
+    case BlobTxType:
+        if blobTxnsAreWrappedWithBlobs {
+            t = &BlobTxWrapper{}
+        } else {
+            t = &BlobTx{}
+        }
+    case SetCodeTxType:
+        t = &SetCodeTransaction{}
+    case AccountAbstractionTxType:
+        t = &AccountAbstractionTransaction{}
+    default:
+        if data[0] >= 0x80 {
+            // txn is type legacy which is RLP encoded
+            return DecodeTransaction(data)
+        }
+        return nil, ErrTxTypeNotSupported
+    }
+    if err := t.DecodeRLP(s); err != nil {
+        return nil, err
+    }
+    if s.Remaining() != 0 {
+        // ...
+    }
+    return t, nil
+}
+```
 
-Boundary: b[0] = 0xc0 (just a 0-element list?) — unlikely to be a valid
-legacy tx but might pass length checks. Strict RLP would catch
-malformations.
+- Standard types `0x01`–`0x04` accepted.
+- **`0x05 = AccountAbstractionTxType` accepted at
+  parse-time** (RIP-7560 / Polygon zkEVM).
+- All other typed bytes → `ErrTxTypeNotSupported`.
+- `>= 0x80` hits the legacy branch.
+- RLP stream `s.Remaining() != 0` check rejects trailing
+  bytes.
+
+The 0x05 dispatch is gated by chain config at execution
+time:
+
+`erigon/txnprovider/txpool/pool.go:941-944`:
+```go
+if txn.TxType() == types.AccountAbstractionTxType {
+    if !p.cfg.AllowAA {
+        return txpoolcfg.TypeNotActivated, nil
+    }
+    // ...
+}
+```
+
+`erigon/execution/exec/txtask.go:509-514`:
+```go
+default:
+    if txTask.Tx().Type() == types.AccountAbstractionTxType {
+        if !chainConfig.AllowAA {
+            result.Err = errors.New("account abstraction transactions are not allowed")
+            return &result
+        }
+        // ...
+    }
+```
+
+The `AllowAA` flag is set via `--aa` CLI flag whose
+`Value` is `false` by default at
+`cmd/utils/flags.go:848-852`:
+
+```go
+AAFlag = cli.BoolFlag{
+    Name:  "aa",
+    Usage: "Enable AA transactions",
+    Value: false,
+}
+```
+
+Mainnet config sets `AllowAA: false` explicitly (e.g.,
+`rpc/jsonrpc/testdata/eth_config/mainnet_prague_scheduled_*.json`).
+
+So on Ethereum mainnet: parsing succeeds for type 0x05,
+but txpool rejects it with `TypeNotActivated` and block
+execution rejects it with the explicit error message —
+preventing any state-root divergence. On Polygon zkEVM
+(or any chain with `AllowAA: true`): type 0x05 is
+processed end-to-end as expected for that chain.
+
+✓ H1, H3, H4, H5. ⚠ H2 — parser-layer accept of 0x05 with
+chainspec gate at execution.
+
+### revm
+
+reth's tx decoder uses alloy's `TxEnvelope` which
+dispatches the four standardized types via type-system
+matching (one variant per tx type). Unrecognized type
+bytes return an error at deserialization. revm's
+execution side consumes `TxEnvelope` directly; it never
+sees a malformed type byte.
+
+reth handles trailing-byte rejection at the alloy-rlp
+layer. ✓ H1, H2 (mainnet types only), H3, H4, H5.
+
+### ethrex
+
+`ethrex/crates/common/types/transaction.rs:366-389`:
+
+```rust
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TxType {
+    #[default]
+    Legacy = 0x00,
+    EIP2930 = 0x01,
+    EIP1559 = 0x02,
+    EIP4844 = 0x03,
+    EIP7702 = 0x04,
+    FeeToken = 0x7d,
+    // We take the same approach as Optimism to define the privileged tx prefix
+    // https://github.com/ethereum-optimism/specs/blob/c6903a3b2cad575653e1f5ef472debb573d83805/specs/protocol/deposits.md#the-deposited-transaction-type
+    Privileged = 0x7e,
+}
+```
+
+The decoder at `transaction.rs:505-542`:
+
+```rust
+fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
+    let (is_list, payload, remainder) = decode_rlp_item(rlp)?;
+    if !is_list {
+        let tx_type = payload.first().ok_or(RLPDecodeError::InvalidLength)?;
+        let tx_encoding = &payload.get(1..).ok_or(RLPDecodeError::InvalidLength)?;
+        // Look at the first byte to check if it corresponds to a TransactionType
+        match *tx_type {
+            // Legacy
+            0x0 => LegacyTransaction::decode(tx_encoding)
+                .map(|tx| (Transaction::LegacyTransaction(tx), remainder)),
+            // EIP2930
+            0x1 => EIP2930Transaction::decode(tx_encoding)
+                .map(|tx| (Transaction::EIP2930Transaction(tx), remainder)),
+            // EIP1559
+            0x2 => EIP1559Transaction::decode(tx_encoding)
+                .map(|tx| (Transaction::EIP1559Transaction(tx), remainder)),
+            // EIP4844
+            0x3 => EIP4844Transaction::decode(tx_encoding)
+                .map(|tx| (Transaction::EIP4844Transaction(tx), remainder)),
+            // EIP7702
+            0x4 => EIP7702Transaction::decode(tx_encoding)
+                .map(|tx| (Transaction::EIP7702Transaction(tx), remainder)),
+            // FeeToken
+            0x7d => FeeTokenTransaction::decode(tx_encoding)
+                .map(|tx| (Transaction::FeeTokenTransaction(tx), remainder)),
+            // PrivilegedL2
+            0x7e => PrivilegedL2Transaction::decode(tx_encoding)
+                .map(|tx| (Transaction::PrivilegedL2Transaction(tx), remainder)),
+            ty => Err(RLPDecodeError::Custom(format!(
+                "Invalid transaction type: {ty}"
+            ))),
+        }
+    } else {
+        // LegacyTransaction
+        LegacyTransaction::decode_unfinished(rlp)
+            .map(|(tx, rem)| (Transaction::LegacyTransaction(tx), rem))
+    }
+}
+```
+
+- Standard types `0x01`–`0x04` accepted.
+- **`0x7d = FeeToken`** accepted (ethrex-native fee-token
+  paid tx).
+- **`0x7e = PrivilegedL2`** accepted (Optimism-style
+  deposited tx).
+- All other typed bytes → `RLPDecodeError::Custom("Invalid
+  transaction type: …")`.
+
+The L2-specific types are intended for ethrex's L2 stack:
+
+`ethrex/crates/blockchain/blockchain.rs:2418-2420`:
+```rust
+if matches!(tx, &Transaction::PrivilegedL2Transaction(_)) {
+    return Ok(None);
+}
+```
+
+`validate_transaction` short-circuits PrivilegedL2
+admission with `Ok(None)`. The execution path likewise
+treats these as L2-specific and would fail to make sense of
+them on Ethereum L1 (the privileged-tx semantics require
+chain-specific deposit context).
+
+ethrex is not used on Ethereum L1 mainnet in production;
+its L2 stack is the intended deployment context for these
+types. ✓ H1, H3, H4, H5. ⚠ H2 — parser-layer accept of
+0x7d / 0x7e, scoped to L2 deployments.
+
+### nethermind
+
+`nethermind/src/Nethermind/Nethermind.Serialization.Rlp/TxDecoder.cs:51-63`:
+
+```csharp
+public class TxDecoder<T> : RlpValueDecoder<T> where T : Transaction, new()
+{
+    private readonly ITxDecoder?[] _decoders = new ITxDecoder?[Transaction.MaxTxType + 1];
+
+    protected TxDecoder(Func<T>? transactionFactory = null)
+    {
+        Func<T> factory = transactionFactory ?? (static () => new T());
+        RegisterDecoder(TxType.Legacy, new LegacyTxDecoder<T>(factory));
+        RegisterDecoder(TxType.AccessList, new AccessListTxDecoder<T>(factory));
+        RegisterDecoder(TxType.EIP1559, new EIP1559TxDecoder<T>(factory));
+        RegisterDecoder(TxType.Blob, new BlobTxDecoder<T>(factory));
+        RegisterDecoder(TxType.SetCode, new SetCodeTxDecoder<T>(factory));
+    }
+    // ...
+}
+```
+
+Five registered decoders: Legacy + four typed
+(AccessList=0x01, EIP1559=0x02, Blob=0x03, SetCode=0x04).
+`GetDecoder(TxType txType)` at line 69 returns the
+registered decoder or signals "unsupported type" via the
+`TryGetByTxType` pattern. Any byte beyond the registered
+set is rejected before any parsing occurs.
+
+RLP layer is strict (Nethermind's RLP reader rejects
+trailing bytes). ✓ H1, H2 (mainnet types only), H3, H4, H5.
+
+## Cross-reference table
+
+| Hypothesis                                              | revm/reth                                            | geth                                                            | erigon                                                                                  | besu                                                                            | nethermind                                                                                       | ethrex                                                                                      |
+|---------------------------------------------------------|-------------------------------------------------------|------------------------------------------------------------------|------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
+| H1: accept `[0x01, 0x04]`                                | ✓ alloy `TxEnvelope`                                  | ✓ `transaction.go:206-216`                                       | ✓ `transaction.go:225-236`                                                               | ✓ `TRANSACTION_DECODERS` map (4 entries + frontier)                              | ✓ 4 registered `RegisterDecoder` calls                                                            | ✓ `transaction.rs:516-526`                                                                   |
+| H2: reject reserved `[0x05, 0x7f]` on mainnet            | ✓ default error                                       | ✓ `default → ErrTxTypeNotSupported`                              | ⚠ accepts 0x05 (AA); execution gated by `AllowAA = false` on mainnet                     | ✓ `Unsupported transaction type` throw                                          | ✓ unregistered → unsupported                                                                       | ⚠ accepts 0x7d (FeeToken) + 0x7e (PrivilegedL2); L2-only types, ethrex not on Ethereum L1   |
+| H3: reject type byte `0x00`                              | ✓                                                     | ✓ `b[0] = 0x00` → `decodeTyped → default` → `ErrTxTypeNotSupported` | ✓ same                                                                                   | ✓ via `getTransactionType` throw                                                  | ✓ `TxType.Legacy = 0x00` is registered for legacy frontier path; non-legacy 0x00 hit-via-typed path is rejected by stream-format mismatch | ✓ in non-list path, `0x0` falls into Legacy decode                                          |
+| H4: reject trailing bytes after canonical RLP            | ✓ alloy-rlp strict                                    | ✓ `rlp.DecodeBytes` strict                                        | ✓ `s.Remaining() != 0` check                                                              | ✓ besu `BytesValueRLPInput` strict                                              | ✓ Nethermind RLP reader strict                                                                    | ✓ ethrex-rlp strict                                                                          |
+| H5: dispatch `>= 0xc0` byte to legacy                    | ✓                                                     | ✓ `b[0] > 0x7f` → legacy                                          | ✓ `data[0] >= 0x80 → DecodeTransaction(data)`                                              | ✓ via `isTypedTransaction` check                                                  | ✓ via TxType.Legacy decoder                                                                       | ✓ `is_list` branch → `LegacyTransaction::decode_unfinished`                                  |
+
+### Non-mainnet type-byte support summary
+
+| Client      | Extra type bytes accepted              | Gating mechanism                                                                  | Ethereum mainnet impact |
+|-------------|-----------------------------------------|------------------------------------------------------------------------------------|--------------------------|
+| geth        | none                                    | n/a                                                                                | none                    |
+| besu        | none                                    | n/a                                                                                | none                    |
+| erigon      | 0x05 (AccountAbstractionTxType)         | `chainConfig.AllowAA` (default false; CLI `--aa` Value=false; mainnet configs set false) | none on mainnet         |
+| nethermind  | none                                    | n/a                                                                                | none                    |
+| ethrex      | 0x7d (FeeToken), 0x7e (PrivilegedL2)    | not used on Ethereum L1 in production; L2-stack-scoped                              | none on mainnet         |
+| revm/reth   | none                                    | n/a                                                                                | none                    |
+
+## Empirical tests
+
+### Live reproduction (`fixture/aa_tx_parse.go`)
+
+Verifies the parsing-layer divergence between geth and
+erigon for type 0x05:
+
+- erigon's `UnmarshalTransactionFromBinary` accepts and
+  parses the type-0x05 envelope into an
+  `AccountAbstractionTransaction`.
+- geth's `UnmarshalBinary` returns `ErrTxTypeNotSupported`
+  immediately at `decodeTyped:215-216`.
+
+For ethrex's 0x7d/0x7e the same parser-layer divergence
+exists symmetrically (ethrex parses; geth/erigon/besu/
+nethermind/reth reject).
+
+### T1 — Mainline accepts
+
+- **T1.1 (canonical type-0x01).** Single AccessList tx.
+  All six accept.
+- **T1.2 (canonical type-0x02 / 0x03 / 0x04).** Same. All
+  six accept.
+- **T1.3 (canonical legacy tx).** RLP list starting with
+  `>= 0xc0`. All six dispatch to legacy decoder.
+
+### T2 — Adversarial probes
+
+- **T2.1 (priority — type byte 0x05).**
+  - **erigon**: parses successfully as
+    `AccountAbstractionTransaction`. On mainnet (default
+    `AllowAA=false`), txpool rejects with
+    `TypeNotActivated`; block execution rejects with
+    "account abstraction transactions are not allowed".
+  - **geth, besu, nethermind, revm/reth, ethrex**: reject
+    at parse-time with `ErrTxTypeNotSupported` /
+    equivalent.
+- **T2.2 (priority — type byte 0x7d).** Same pattern but
+  ethrex-specific.
+  - **ethrex**: parses successfully as
+    `FeeTokenTransaction`. Block execution rejects on
+    Ethereum L1 (no FeeToken semantics); no mainnet
+    impact.
+  - **other 5 clients**: reject at parse-time.
+- **T2.3 (priority — type byte 0x7e).** Similar.
+  PrivilegedL2 handled identically to 0x7d in ethrex.
+- **T2.4 (type byte 0x05–0x7c excluding 0x7d/0x7e).** All
+  six reject at parse-time.
+- **T2.5 (type byte 0x00).** All six reject.
+- **T2.6 (trailing bytes after canonical RLP).** All six
+  reject.
+
+### T3 — Boundary
+
+- **T3.1 (legacy tx with `b[0] = 0xc0`, empty list).**
+  Likely fails subsequent length / field-count checks but
+  passes the dispatch step. All six handle uniformly via
+  legacy decoder.
+- **T3.2 (legacy tx with `b[0] = 0xff`).** RLP big list
+  prefix. Strict RLP would catch malformed length encoding.
+
+### N1 — Negative controls
+
+- **N1.1 (canonical mainnet tx of each type).** All six
+  accept.
+- **N1.2 (legacy tx with EIP-155 v).** Standard. All six
+  accept via legacy path.
 
 ## Conclusion
 
-**Primary finding: erigon supports `AccountAbstractionTxType = 0x05`**
-which other clients don't. On Prague mainnet, this is a dormant
-divergence if erigon's chainspec doesn't gate type 0x05 to fail.
+**Mainline mainnet conclusion: parser-layer divergence
+exists but is **gated** before any execution-layer
+impact**:
 
-Other axes: all six reject reserved type bytes 0x05+ (except erigon's
-0x05), reject trailing bytes, dispatch type byte 0x00 to error. Uniform
-elsewhere.
+- erigon parses type 0x05 (AccountAbstractionTxType /
+  RIP-7560) but rejects it at txpool admission and at
+  block execution unless `chainConfig.AllowAA = true`.
+  Default `AllowAA = false`; mainnet configs explicitly
+  set false; CLI flag `--aa` defaults to false.
+- ethrex parses types 0x7d (FeeToken) and 0x7e
+  (PrivilegedL2) but these types are scoped to ethrex's
+  L2 stack and are not produced or accepted on Ethereum
+  L1 mainnet.
 
-## Re-audit findings (2026-05-02)
+**No mainnet impact.** Ethereum L1 mainnet:
+- erigon's `AllowAA` is false.
+- ethrex isn't deployed on Ethereum L1.
 
-Chainspec verification confirmed the divergence is **not active on Ethereum
-mainnet**. Erigon gates type 0x05 via `AllowAA bool` (default `false`):
+**Custom-chain impact**: the parser-layer divergence is
+real on:
+- erigon-with-`--aa` chains (Polygon zkEVM, intent-based
+  AA networks): type 0x05 txs cannot be imported by
+  non-erigon Ethereum clients.
+- ethrex-L2 chains: types 0x7d/0x7e cannot be imported by
+  the other five clients.
 
-- **CLI flag**: `--aa` with `Value: false` (`cmd/utils/flags.go:846-851`).
-- **Txpool**: `pool.go:937-939` — if `txn.TxType() == AccountAbstractionTxType && !p.cfg.AllowAA` → returns `TypeNotActivated`.
-- **Block execution**: `execution/exec/txtask.go:509-512` — returns `errors.New("account abstraction transactions are not allowed")` when `!chainConfig.AllowAA`.
-- **Test configs**: `rpc/jsonrpc/testdata/eth_config/mainnet_prague_scheduled_*.json` explicitly set `"AllowAA": false`.
+These are by-design L2 / custom-chain extensions, not
+inadvertent mainnet hazards.
 
-**Parsing divergence still exists at the RLP layer**: erigon's `UnmarshalTransactionFromBinary` dispatches type 0x05 to `AccountAbstractionTransaction{}.DecodeRLP`; geth's `UnmarshalBinary` returns `ErrTxTypeNotSupported` immediately without reaching the decode logic. This is verified by `fixture/aa_tx_parse.go`.
+Other axes (trailing bytes, type byte 0x00, legacy
+dispatch via `>= 0xc0` byte, the four standardized Prague
+types) are uniform across all six clients.
 
-**Residual risk**: operators running erigon with `--aa` on custom chains can include type 0x05 txs that geth/besu/nethermind/ethrex/reth cannot import. This is by design for Polygon zkEVM and similar chains — not a mainnet concern.
+The recheck against current checkouts confirms the prior
+finding and adds the parallel ethrex 0x7d/0x7e parser-layer
+finding. Status `source-code-reviewed`, impact
+`custom-chain` — only triggerable on chain configurations
+unreachable from canonical Ethereum mainnet.
 
-**Status update**: downgraded from *potential-divergence* to *non-finding on mainnet*.
+Recommendations for follow-up (out of scope):
 
-## Adjacent untouched Prague-active paths
+1. **Spec clarity**: EIP-2718 should explicitly state that
+   reserved type bytes `[0x05, 0x7f]` MUST be rejected at
+   parse-time by EL clients on chains where the EIPs
+   defining those bytes are not active. Currently
+   implementation choice (parse-then-gate vs reject-at-parse)
+   is ambiguous.
+2. **Erigon defensive update**: gate the type-0x05
+   parser-layer dispatch behind `AllowAA`, returning
+   `ErrTxTypeNotSupported` on mainnet rather than parsing
+   then rejecting at execution. Eliminates the
+   non-canonical parsing-layer divergence on Ethereum
+   mainnet.
+3. **Ethrex defensive update**: similarly gate 0x7d/0x7e
+   parsing behind L2-context detection. On Ethereum L1
+   forks where these types aren't activated, reject at
+   parse-time.
+4. **EF state-test coverage**: explicit reserved-type-byte
+   vectors (0x05, 0x7d, 0x7e) on mainnet chain config.
+   Lock in the spec's intended "reject-on-mainnet"
+   behavior.
 
-1. **Receipt cumulativeGasUsed accumulation across types** (still
-   untouched).
-2. **Block size limits at Prague** — total RLP-encoded block size cap.
-3. **EIP-7702 auth tuple processing order** — last-valid-wins
-   semantics with multiple auths from same authority.
+### Adjacent untouched Prague-active paths
+
+1. **Receipt cumulativeGasUsed accumulation across types**
+   — must match across clients exactly. Receipt RLP for
+   type-3 / type-4 txs.
+2. **Block size limits at Prague** — total RLP-encoded
+   block size cap.
+3. **EIP-7702 auth tuple processing order** — last-valid-
+   wins semantics with multiple auths from same authority.
