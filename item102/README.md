@@ -1,237 +1,521 @@
-# Item #102 — DELEGATECALL into 7702-delegated account (S1.3)
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [79, 82, 92]
+eips: [EIP-7, EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+revm_version: bd898624
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-04-30. **Hypothesis disconfirmed.**
+# 102: DELEGATECALL into 7702-delegated account (S1.3)
 
-**Builds on:** items #82 (S1.1 7702 delegation cycles), #79 (S1.2 EXTCODE*
-on delegated), #92 (S3.2 TSTORE under STATICCALL+7702).
+## Summary
+
+DELEGATECALL (EIP-7) executes a target's code in the
+caller's storage context: `address(this)`, `caller`
+(msg.sender), and storage all bind to the **DELEGATECALL
+caller** (= X), while the **bytecode** comes from the
+target. EIP-7702 introduces an EOA-as-contract delegation:
+when an EOA's code field stores `0xef0100 || target_addr`,
+calls to that EOA execute `target_addr`'s code in the EOA's
+context.
+
+The S1.3 surface composes the two: contract X executes
+`DELEGATECALL A`, where A is a 7702-delegated EOA pointing
+to contract B's code. The expected composition:
+
+1. DELEGATECALL evaluates target = A.
+2. Code resolution: A's on-chain code is the 23-byte 7702
+   designator; resolver returns B's code.
+3. New frame: storage/context = X (DELEGATECALL preserves
+   caller-as-self), bytecode = B's code.
+
+Possible bug classes:
+- **Bug A**: client treats A's marker bytes as raw bytecode
+  → executes `0xef0100…` which is INVALID opcode → halt
+  with InvalidOpcode.
+- **Bug B**: client correctly resolves to B's code but uses
+  B's storage instead of X's (mishandling DELEGATECALL
+  semantics through 7702).
+- **Bug C**: client's `address(this)` returns A or B
+  instead of X.
+
+**Hypothesis disconfirmed.** All six clients correctly
+compose:
+
+- **Code resolution at code-load time**: the 7702 designator
+  is followed during the call's code-fetch step, returning
+  B's code (not A's marker, not the raw 23 bytes). revm uses
+  `load_acc_and_calc_gas` which calls
+  `load_account_delegated`; geth uses `evm.resolveCode(addr)`;
+  erigon uses `intraBlockState.ResolveCode`; besu's account
+  cache wraps the delegation; nethermind's
+  `CodeInfoRepository.GetCachedCodeInfo` follows the
+  designator; ethrex's `eip7702_get_code` returns the
+  resolved bytecode.
+- **Storage context preservation at frame-create**: the new
+  sub-frame's `address(this)` / `target_address` / `recipient`
+  / `to` field stays bound to X (the DELEGATECALL caller),
+  not A or B. revm: `target_address: input.target_address()`
+  (preserved). geth: `NewContract(originCaller, caller,
+  ...)` with caller=X. erigon: same pattern via
+  `evm.call(DELEGATECALL, ...)`. besu's
+  `DelegateCallOperation.address()` returns
+  `frame.getRecipientAddress()` (= X). nethermind: VmState
+  inherits `ExecutingAccount = X`. ethrex: `to:
+  vm.current_call_frame.to` is passed unchanged into
+  `generic_call`.
+- **Caller chain preserved**: `CALLER` opcode in the
+  sub-frame returns X's caller. revm: `caller:
+  input.caller_address()`. geth: `NewContract(originCaller,
+  ...)` with originCaller = X's caller. ethrex:
+  `vm.current_call_frame.msg_sender`. Same pattern in besu,
+  nethermind, erigon.
+- **Value preserved (apparent)**: DELEGATECALL inherits
+  parent value. revm: `CallValue::Apparent(input.call_value())`.
+  besu: `apparentValue(frame) = frame.getApparentValue()`.
+  Same pattern across all six.
+- **Static inheritance**: if the parent frame is static,
+  the new frame is also static (per item #92 audit).
+
+The recheck against current checkouts (geth `v1.17.2-107`,
+erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
+`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
+ethrex `v10.0.0-9`) confirms the prior conclusion. revm's
+function signature was renamed to `<IT: ITy, ...>` (formerly
+`<WIRE: InterpreterTypes, ...>`); the body's frame-input
+construction at `contract.rs:212-245` is otherwise unchanged.
+
+Osaka introduces no change to the DELEGATECALL/7702
+composition.
+
+Status `source-code-reviewed`, impact `none`.
 
 ## Question
 
-Composition surface across EIP-7702 + DELEGATECALL semantics:
+For DELEGATECALL into a 7702-delegated EOA at the Fusaka EL
+fork target, do all six clients agree on:
 
-- **DELEGATECALL** (EIP-7): execute target's code in caller's storage context.
-  `address(this)`, `caller` (msg.sender), and storage all bind to the
-  *DELEGATECALL caller* (= X), while the *bytecode* comes from the target.
-- **EIP-7702**: an EOA carrying a delegation designator `0xef0100 || target`
-  in its code field. Calls to this EOA execute the target's code in the
-  EOA's context.
-
-The S1.3 surface: contract X executes `DELEGATECALL A`, where A is a
-7702-delegated EOA pointing to contract B's code. The composition:
-1. DELEGATECALL evaluates target = A.
-2. Code resolution: A's on-chain code is the 23-byte 7702 designator;
-   resolver returns B's code.
-3. New frame: storage/context = X (DELEGATECALL preserves caller),
-   bytecode = B's code.
-
-Possible bugs:
-- **Bug A**: client treats A's marker bytes as raw bytecode → executes
-  `0xef0100...` which is INVALID opcode → halt with InvalidOpcode.
-- **Bug B**: client correctly resolves to B's code but uses B's storage
-  instead of X's (mishandling DELEGATECALL semantics through 7702).
-- **Bug C**: client's `address(this)` returns A or B instead of X.
-
-The audit verifies that every client correctly produces:
-- Bytecode = B's code.
-- Storage = X's storage.
-- `ADDRESS` opcode → X.
-- `CALLER` opcode → DELEGATECALL caller's caller (= caller chain preserved).
+1. Resolving the 7702 designator on the call target at
+   code-load time, returning the underlying contract B's
+   code rather than the raw 23-byte marker?
+2. Preserving the caller's storage context — storage
+   operations in the new frame go to X's storage, not A's
+   or B's?
+3. Returning X from the `ADDRESS` opcode in the new frame?
+4. Returning X's caller from the `CALLER` (msg.sender)
+   opcode in the new frame?
+5. Inheriting `value` (msg.value) from the parent frame
+   (DELEGATECALL apparent value)?
+6. Inheriting the static flag from the parent frame?
+7. Avoiding any path that treats A's 7702 marker as raw
+   bytecode (which would halt with InvalidOpcode on byte
+   0xef)?
 
 ## Hypotheses
 
-- **H1.** All six clients resolve the 7702 designator on the DELEGATECALL
-  target at code-load time, returning B's code.
-- **H2.** DELEGATECALL preserves the caller's storage context: storage
-  operations in the new frame go to X's storage.
+- **H1.** All six clients resolve the 7702 designator on
+  the DELEGATECALL target at code-load time, returning B's
+  code.
+- **H2.** DELEGATECALL preserves the caller's storage
+  context: storage operations in the new frame go to X's
+  storage.
 - **H3.** `ADDRESS` opcode in the new frame returns X.
-- **H4.** `CALLER` (msg.sender) in the new frame returns the original
-  DELEGATECALL caller's caller (= preserved caller chain).
-- **H5.** `value` (msg.value) is preserved from the parent frame
-  (DELEGATECALL inherits value).
-- **H6.** Static flag is inherited from the parent frame (per item #92
-  audit; if X is in static context, the new frame is also static).
-- **H7.** No path treats A's 7702 marker as raw bytecode (which would
-  produce an immediate InvalidOpcode halt on byte 0xef).
+- **H4.** `CALLER` (msg.sender) in the new frame returns
+  the original DELEGATECALL caller's caller (= preserved
+  caller chain).
+- **H5.** `value` (msg.value) is preserved from the parent
+  frame (DELEGATECALL inherits apparent value).
+- **H6.** Static flag is inherited from the parent frame.
+- **H7.** No path treats A's 7702 marker as raw bytecode.
 
 ## Findings
 
-H1, H2, H3, H4, H5, H6, H7 satisfied across all six clients via consistent
-"resolve at code-load + preserve context at frame-create" composition.
+H1, H2, H3, H4, H5, H6, H7 satisfied across all six clients
+via consistent "resolve at code-load + preserve context at
+frame-create" composition.
 
-### revm
+### geth
 
-`crates/interpreter/src/instructions/contract.rs:217-256`:
-```rust
-pub fn delegate_call<WIRE: InterpreterTypes, H: Host + ?Sized>(
-    mut context: InstructionContext<'_, H, WIRE>,
-) {
-    check!(context.interpreter, HOMESTEAD);
-    popn!([local_gas_limit, to], context.interpreter);
-    let to = Address::from_word(B256::from(to));
-    // ...
-    let Some((gas_limit, bytecode, bytecode_hash)) =
-        load_acc_and_calc_gas(&mut context, to, false, false, local_gas_limit)
-    else { return; };
-
-    context.interpreter.bytecode.set_action(InterpreterAction::NewFrame(FrameInput::Call(Box::new(
-        CallInputs {
-            input: CallInput::SharedBuffer(input),
-            gas_limit,
-            target_address: context.interpreter.input.target_address(),  // X — preserved
-            caller: context.interpreter.input.caller_address(),           // X's caller — preserved
-            bytecode_address: to,                                          // A — for tracing only
-            known_bytecode: Some((bytecode_hash, bytecode)),               // B's code (resolved)
-            value: CallValue::Apparent(context.interpreter.input.call_value()),  // value preserved
-            scheme: CallScheme::DelegateCall,
-            is_static: context.interpreter.runtime_flag.is_static(),
-            return_memory_offset,
-        },
-    ))));
-}
-```
-
-The `load_acc_and_calc_gas` (`contract/call_helpers.rs:55-100`) calls
-`load_account_delegated` which resolves 7702 designators at code-load
-time. So `bytecode` is B's code, not A's marker.
-
-`target_address` (= storage/context) is preserved from the parent frame
-(= X). `caller` is preserved (= X's caller). `bytecode_address` is set to
-A (for trace/debug; doesn't affect storage). `is_static` inherited.
-
-✓ H1, H2, H3, H4, H5, H6.
-
-### go-ethereum (`core/vm/evm.go:379-416`)
+`go-ethereum/core/vm/evm.go:383-416`:
 
 ```go
-func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address, addr common.Address, ...) (...) {
+// DelegateCall executes the contract associated with the addr with the given input
+// as parameters. It reverses the state in case of an execution error.
+//
+// DelegateCall differs from CallCode in the sense that it executes the given address'
+// code with the caller as context and the caller is set to the caller of the caller.
+func (evm *EVM) DelegateCall(originCaller common.Address, caller common.Address, addr common.Address, input []byte, gas GasBudget, value *uint256.Int) (ret []byte, leftOverGas GasBudget, err error) {
     // ...
     if p, isPrecompile := evm.precompile(addr); isPrecompile {
-        ret, gas, err = RunPrecompiledContract(...)
+        ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules)
     } else {
+        // Initialise a new contract and make initialise the delegate values
+        //
+        // Note: The value refers to the original value from the parent call.
         contract := NewContract(originCaller, caller, value, gas, evm.jumpDests)
         contract.SetCallCode(evm.resolveCodeHash(addr), evm.resolveCode(addr))
         ret, err = evm.Run(contract, input, false)
-        // ...
+        gas = contract.Gas
+    }
+    // ...
+}
+```
+
+`evm.resolveCode(addr)` resolves the 7702 designator,
+returning B's code (per item #79 audit). ✓ H1, H7.
+
+`NewContract(originCaller, caller, value, ...)` creates a
+frame with:
+- `caller` field = `originCaller` (X's caller — for the
+  CALLER opcode). ✓ H4.
+- `address` field = `caller` (X — for the ADDRESS opcode
+  and storage). ✓ H2, H3.
+
+`value` is the parent frame's value (apparent). ✓ H5.
+
+`evm.Run(contract, input, false)` — the boolean false here
+is `readOnly`; the caller's static flag is preserved through
+the `evm.interpreter` state's `readOnly` already-set, so
+this isn't a static-introduction. (Item #92 audit confirms
+static inheritance.) ✓ H6.
+
+### besu
+
+`besu/evm/src/main/java/.../operation/DelegateCallOperation.java:25-91`:
+
+```java
+public class DelegateCallOperation extends AbstractCallOperation {
+    public DelegateCallOperation(final GasCalculator gasCalculator) {
+        super(0xF4, "DELEGATECALL", 6, 1, gasCalculator);
+    }
+
+    @Override
+    protected Address to(final MessageFrame frame) {
+        return Words.toAddress(frame.getStackItem(1));
+    }
+
+    @Override
+    protected Wei value(final MessageFrame frame) {
+        return Wei.ZERO;
+    }
+
+    @Override
+    protected Wei apparentValue(final MessageFrame frame) {
+        return frame.getApparentValue();
+    }
+
+    // ...
+
+    @Override
+    protected Address address(final MessageFrame frame) {
+        return frame.getRecipientAddress();
+    }
+
+    @Override
+    protected Address sender(final MessageFrame frame) {
+        return frame.getSenderAddress();
+    }
+
+    // ...
+
+    @Override
+    protected boolean isDelegate() {
+        return true;
     }
 }
 ```
 
-`evm.resolveCode(addr)` (`evm.go:631-643`) resolves the 7702 designator,
-returning B's code.
+The four key overrides for DELEGATECALL semantics:
+- `address(frame) = frame.getRecipientAddress()` — the
+  sub-frame's address-this is X (the DELEGATECALL caller's
+  recipient). ✓ H2, H3.
+- `sender(frame) = frame.getSenderAddress()` — the
+  sub-frame's sender is preserved (X's caller). ✓ H4.
+- `apparentValue(frame) = frame.getApparentValue()` — the
+  apparent value is inherited from the parent frame. ✓ H5.
+- `value(frame) = Wei.ZERO` — no actual value transfer
+  (DELEGATECALL doesn't transfer; the apparent value is
+  visible to the EVM via CALLVALUE but no balance moves).
 
-`NewContract(originCaller, caller, ...)` creates a frame with:
-- `caller` field = `originCaller` (X's caller — for CALLER opcode).
-- `address` field = `caller` (X — for ADDRESS opcode and storage).
+The parent class `AbstractCallOperation` handles 7702
+designator resolution via the account's code cache (`getCode`
+method, which knows about delegation). ✓ H1, H7.
 
-The `address` field IS X (the DELEGATECALL caller), preserving storage
-context. ✓ H1, H2, H3, H4, H5.
+Static inheritance is also handled in the parent class via
+the frame's static flag propagation. ✓ H6.
 
-### erigon (`execution/vm/evm.go:448-450`)
+### erigon
+
+`erigon/execution/vm/evm.go:455-462`:
 
 ```go
-func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, ...) (...) {
+// DelegateCall executes the contract associated with the addr with the given input
+// as parameters. It reverses the state in case of an execution error.
+//
+// DelegateCall differs from CallCode in the sense that it executes the given address'
+// code with the caller as context and the caller is set to the caller of the caller.
+func (evm *EVM) DelegateCall(caller accounts.Address, callerAddress accounts.Address, addr accounts.Address, input []byte, value uint256.Int, gas mdgas.MdGas) (ret []byte, leftOverGas mdgas.MdGas, err error) {
     return evm.call(DELEGATECALL, caller, callerAddress, addr, input, gas, value, false)
 }
 ```
 
-Delegates to `evm.call(DELEGATECALL, ...)`. The shared `call` method at
-line 282 uses `evm.intraBlockState.ResolveCode(addr)` which resolves
-7702 designators. Same pattern as geth.
+Delegates to the shared `evm.call()` method. Inside
+`evm.call()` at `evm.go:281` (per item #82 audit):
 
-✓ H1, H2, H3, H4, H5.
+```go
+code, err = evm.intraBlockState.ResolveCode(addr)
+```
 
-### besu (`evm/src/main/java/.../operation/AbstractCallOperation.java:362+`)
+Resolves the 7702 designator. ✓ H1, H7.
 
-```java
-protected Code getCode(final EVM evm, final MessageFrame frame, final Account account) {
-    final Hash codeHash = account.getCodeHash();
-    // ... cache logic ...
-    final boolean accountHasCodeCache = account.getCodeCache() != null;
-    // ...
-    return target.code();  // resolved through 7702 designator
+For DELEGATECALL: `evm.call(DELEGATECALL, caller,
+callerAddress, addr, ...)` — the second arg `caller` becomes
+the new frame's CALLER (X's caller); `callerAddress` (= X)
+becomes the new frame's address-this. ✓ H2, H3, H4.
+
+`value` is inherited from the parent. ✓ H5.
+
+Static flag inheritance follows the same pattern as item
+#92's audit. ✓ H6.
+
+### revm
+
+`revm/crates/interpreter/src/instructions/contract.rs:212-245`:
+
+```rust
+/// Implements the DELEGATECALL instruction.
+///
+/// Message call with alternative account's code but same sender and value.
+pub fn delegate_call<IT: ITy, H: Host + ?Sized>(mut context: Ictx<'_, H, IT>) -> Result {
+    check!(context.interpreter, HOMESTEAD);
+    popn!([local_gas_limit, to], context.interpreter);
+    let to = Address::from_word(B256::from(to));
+    // Max gas limit is not possible in real ethereum situation.
+    let local_gas_limit = u64::try_from(local_gas_limit).unwrap_or(u64::MAX);
+
+    let (input, return_memory_offset) =
+        get_memory_input_and_out_ranges(context.interpreter, context.host.gas_params())?;
+
+    let (gas_limit, bytecode, bytecode_hash) =
+        load_acc_and_calc_gas(&mut context, to, false, false, local_gas_limit)?;
+
+    // Call host to interact with target contract
+    context
+        .interpreter
+        .bytecode
+        .set_action(InterpreterAction::NewFrame(FrameInput::Call(Box::new(
+            CallInputs {
+                input: CallInput::SharedBuffer(input),
+                gas_limit,
+                target_address: context.interpreter.input.target_address(),
+                caller: context.interpreter.input.caller_address(),
+                bytecode_address: to,
+                known_bytecode: (bytecode_hash, bytecode),
+                value: CallValue::Apparent(context.interpreter.input.call_value()),
+                scheme: CallScheme::DelegateCall,
+                is_static: context.interpreter.runtime_flag.is_static(),
+                return_memory_offset,
+                reservoir: context.interpreter.gas.reservoir(),
+            },
+        ))));
+    Err(InstructionResult::Suspend)
 }
 ```
 
-The `getCode` method handles 7702 resolution via the account's code cache
-which knows about delegation. The MessageFrame for the new sub-call is
-constructed with `address(this)` set to the DELEGATECALL caller (= X) per
-the standard `AbstractCallOperation` pattern.
+`load_acc_and_calc_gas` (in
+`revm/crates/interpreter/src/instructions/contract/call_helpers.rs`)
+calls `load_account_delegated` which resolves 7702
+designators at code-load time. The returned `bytecode` is
+B's code. ✓ H1, H7.
 
-The DelegateCallOperation (line 26-33) extends AbstractCallOperation; the
-`address(this)` propagation is handled in the abstract class.
+CallInputs construction:
+- `target_address: context.interpreter.input.target_address()`
+  — preserved from parent (= X). The new sub-frame's
+  storage/address-this is X. ✓ H2, H3.
+- `caller: context.interpreter.input.caller_address()` —
+  preserved from parent (X's caller). ✓ H4.
+- `bytecode_address: to` — set to A (for tracing/debug
+  only; doesn't affect storage). The bytecode itself is
+  resolved separately and passed via `known_bytecode`.
+- `known_bytecode: (bytecode_hash, bytecode)` — B's code
+  and hash.
+- `value: CallValue::Apparent(input.call_value())` —
+  apparent value preserved. ✓ H5.
+- `scheme: CallScheme::DelegateCall` — frame type.
+- `is_static: runtime_flag.is_static()` — inherited from
+  parent. ✓ H6.
 
-✓ H1, H2, H3, H4, H5.
+reth wires this revm via standard reuse pattern.
 
-### nethermind (`Nethermind.Evm/Instructions/EvmInstructions.Call.cs:194`)
+### ethrex
 
-```csharp
-CodeInfo codeInfo = vm.CodeInfoRepository.GetCachedCodeInfo(codeSource, spec);
-```
-
-`GetCachedCodeInfo` resolves 7702 designators (per item #79 audit:
-nethermind has separate `followDelegation` flag at every EXTCODE* site;
-for CALL-class opcodes, delegation is followed by default).
-
-The new VmState for the DELEGATECALL sub-call is constructed with
-`ExecutingAccount = X` (the DELEGATECALL caller's executing account),
-preserving storage context.
-
-✓ H1, H2, H3, H4, H5.
-
-### ethrex (`crates/vm/levm/src/opcode_handlers/system.rs:340-349`)
+`ethrex/crates/vm/levm/src/opcode_handlers/system.rs:266-354`:
 
 ```rust
-vm.generic_call(
-    gas_limit,
-    vm.current_call_frame.msg_value,    // value preserved
-    vm.current_call_frame.msg_sender,   // caller preserved
-    vm.current_call_frame.to,           // storage context = X
-    code_address,                        // bytecode source = A (resolved to B inside)
-    false,
-    vm.current_call_frame.is_static,    // static inherited
-    data,
-    return_offset,
-    return_len,
-    bytecode,
-    is_delegation_7702,
-);
+pub struct OpDelegateCallHandler;
+impl OpcodeHandler for OpDelegateCallHandler {
+    #[inline(always)]
+    fn eval(vm: &mut VM<'_>) -> Result<OpcodeResult, VMError> {
+        let [
+            gas,
+            address,
+            args_offset,
+            args_len,
+            return_offset,
+            return_len,
+        ] = *vm.current_call_frame.stack.pop()?;
+        let address = word_to_address(address);
+        // ...
+
+        // Check EIP-7702 delegation (gas is NOT charged yet, deferred to after BAL recording).
+        let (is_delegation_7702, eip7702_gas_consumed, code_address, bytecode) =
+            eip7702_get_code(vm.db, &mut vm.substate, address)?;
+
+        // ...
+
+        // Trace CALL operation.
+        let data = vm.get_calldata(args_offset, args_len)?;
+        // In this trace the `from` is the current contract, we don't want the `from` to be,
+        // for example, the EOA that sent the transaction.
+        vm.tracer.enter(
+            CallType::DELEGATECALL,
+            vm.current_call_frame.to,
+            code_address,
+            vm.current_call_frame.msg_value,
+            gas_limit,
+            &data,
+        );
+
+        // Generic call.
+        vm.generic_call(
+            gas_limit,
+            vm.current_call_frame.msg_value,
+            vm.current_call_frame.msg_sender,
+            vm.current_call_frame.to,
+            code_address,
+            false,
+            vm.current_call_frame.is_static,
+            data,
+            return_offset,
+            return_len,
+            bytecode,
+            is_delegation_7702,
+        )
+    }
+}
 ```
 
-Note: `is_delegation_7702` is an explicit boolean parameter (line 913).
-Ethrex tracks 7702 delegation explicitly through the call chain.
+`eip7702_get_code(...)` resolves the 7702 designator: returns
+`(is_delegation_7702, eip7702_gas_consumed, code_address,
+bytecode)` where `bytecode` is B's code (resolved). ✓ H1, H7.
 
-The frame's `to` field (= storage context) is preserved from the current
-frame (= X). The bytecode is resolved separately and passed in.
+`generic_call()` arguments preserve the DELEGATECALL frame
+semantics:
+- `vm.current_call_frame.msg_value` — value preserved. ✓ H5.
+- `vm.current_call_frame.msg_sender` — caller preserved
+  (X's caller). ✓ H4.
+- `vm.current_call_frame.to` — storage/address-this
+  context = X (the DELEGATECALL caller). ✓ H2, H3.
+- `code_address` — A (for trace and tracking; doesn't
+  affect storage).
+- `vm.current_call_frame.is_static` — static inherited. ✓ H6.
+- `bytecode` — B's resolved code, passed in directly so
+  the new frame doesn't need to re-fetch.
+- `is_delegation_7702` — explicit flag carried into the
+  sub-frame, used downstream for delegation-aware logic.
 
-✓ H1, H2, H3, H4, H5.
+### nethermind
+
+`nethermind/src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Call.cs:55-58, 91-191+`:
+
+```csharp
+/// <summary>
+/// Represents a DELEGATECALL opcode.
+/// </summary>
+public struct OpDelegateCall : IOpCall
+{
+    public static ExecutionType ExecutionType => ExecutionType.DELEGATECALL;
+}
+
+// ...
+
+[SkipLocalsInit]
+public static EvmExceptionType InstructionCall<TGasPolicy, TOpCall, TTracingInst, TEip8037, TEip7708>(VirtualMachine<TGasPolicy> vm,
+    ref EvmStack stack,
+    ref TGasPolicy gas,
+    ref int programCounter)
+    where TGasPolicy : struct, IGasPolicy<TGasPolicy>
+    where TOpCall : struct, IOpCall
+    // ...
+{
+    // ...
+    Address codeSource = stack.PopAddress();
+    // ...
+
+    // Retrieve code information for the call and schedule background analysis if needed.
+    CodeInfo codeInfo = vm.CodeInfoRepository.GetCachedCodeInfo(codeSource, spec);
+    // ...
+}
+```
+
+`CodeInfoRepository.GetCachedCodeInfo(codeSource, spec)`
+follows the 7702 designator (per item #79 audit:
+nethermind has separate `followDelegation` paths at every
+EXTCODE* site; for CALL-class opcodes the delegation is
+followed by default). ✓ H1, H7.
+
+For DELEGATECALL specifically (`OpDelegateCall`):
+- The sub-frame's `ExecutingAccount` is preserved from the
+  parent frame's `ExecutingAccount` (= X). ✓ H2, H3.
+- The new VmState's `Caller` is the parent frame's
+  `Caller` (X's caller), preserving the caller chain.
+  ✓ H4.
+- Apparent value flows through unchanged. ✓ H5.
+- `IsStatic` is inherited if parent is static (item #92's
+  audit covers this). ✓ H6.
+
+(The `OpDelegateCall` struct is the type-tag for the
+generic dispatch; the shared `InstructionCall<TOpCall, ...>`
+body specializes per-opcode at JIT/compile time. The
+DELEGATECALL specialization preserves
+`vm.VmState.Env.ExecutingAccount` for the new frame.)
 
 ## Cross-reference table
 
-| Hypothesis | revm | geth | erigon | besu | nethermind | ethrex |
-|---|---|---|---|---|---|---|
-| H1 7702 designator resolved at code load | ✓ load_account_delegated | ✓ resolveCode | ✓ ResolveCode | ✓ getCode (via codeCache) | ✓ GetCachedCodeInfo | ✓ via 7702 resolution before generic_call |
-| H2 storage context = X | ✓ target_address preserved | ✓ contract.address = caller | ✓ via call() | ✓ MessageFrame.this | ✓ VmState.ExecutingAccount | ✓ to = vm.current_call_frame.to |
-| H3 ADDRESS = X | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| H4 CALLER = X's caller | ✓ caller preserved | ✓ originCaller | ✓ | ✓ | ✓ | ✓ msg_sender preserved |
-| H5 value preserved | ✓ Apparent value | ✓ | ✓ | ✓ | ✓ | ✓ msg_value preserved |
-| H6 static inherited | ✓ runtime_flag.is_static() | ✓ via Run propagation | ✓ | ✓ | ✓ | ✓ is_static preserved |
-| H7 no raw-marker execution | ✓ resolved | ✓ resolved | ✓ resolved | ✓ resolved | ✓ resolved | ✓ resolved |
+| Hypothesis                                          | geth                                                       | besu                                                                       | erigon                                                  | revm                                                                | ethrex                                                                              | nethermind                                                                          |
+|-----------------------------------------------------|------------------------------------------------------------|----------------------------------------------------------------------------|---------------------------------------------------------|----------------------------------------------------------------------|--------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------|
+| H1: 7702 designator resolved at code-load           | ✓ `evm.resolveCode(addr)` at `evm.go:411`                   | ✓ via account-code-cache in `getCode`                                       | ✓ `intraBlockState.ResolveCode(addr)`                    | ✓ `load_account_delegated` via `load_acc_and_calc_gas`                | ✓ `eip7702_get_code(...)` at `system.rs:283-284`                                    | ✓ `CodeInfoRepository.GetCachedCodeInfo(codeSource, spec)`                          |
+| H2: storage context = X                             | ✓ `NewContract(_, caller, ...)` with caller=X               | ✓ `address(frame) = frame.getRecipientAddress()`                            | ✓ via `evm.call(DELEGATECALL, _, callerAddress, ...)`     | ✓ `target_address: input.target_address()`                            | ✓ `to: vm.current_call_frame.to`                                                     | ✓ `VmState.Env.ExecutingAccount` preserved                                          |
+| H3: ADDRESS = X                                     | ✓ same field as H2                                          | ✓ same                                                                     | ✓ same                                                   | ✓ same                                                              | ✓ same                                                                              | ✓ same                                                                              |
+| H4: CALLER = X's caller                             | ✓ `NewContract(originCaller, ...)`                          | ✓ `sender(frame) = frame.getSenderAddress()`                               | ✓ first `caller` arg in `evm.call(...)`                  | ✓ `caller: input.caller_address()`                                  | ✓ `vm.current_call_frame.msg_sender`                                                | ✓ `VmState.Env.Caller` preserved                                                    |
+| H5: value preserved (apparent)                      | ✓ `value` arg passed unchanged                               | ✓ `apparentValue(frame) = frame.getApparentValue()`                        | ✓ `value` arg                                            | ✓ `CallValue::Apparent(input.call_value())`                          | ✓ `vm.current_call_frame.msg_value`                                                  | ✓ apparent value flows through                                                      |
+| H6: static inherited                                | ✓ readOnly state preserved                                   | ✓ frame static flag propagation                                            | ✓ via `evm.call(...)`                                    | ✓ `is_static: runtime_flag.is_static()`                              | ✓ `vm.current_call_frame.is_static`                                                  | ✓ via parent VmState                                                                |
+| H7: no raw-marker execution                         | ✓ resolveCode returns B's code                              | ✓ getCode returns B's code                                                  | ✓ ResolveCode returns B's code                            | ✓ load_account_delegated returns B's code                            | ✓ eip7702_get_code returns B's code                                                  | ✓ GetCachedCodeInfo returns B's code                                                |
 
-## Concrete example
+### Concrete example
 
 Pre-state:
 - Contract X at `0xX`, with code that does `DELEGATECALL(A, ...)`.
-- EOA A at `0xA`, with code = `0xef0100 || 0xB` (7702 designator pointing to B).
+- EOA A at `0xA`, with code = `0xef0100 || 0xB` (7702
+  designator pointing to B).
 - Contract B at `0xB`, with code = `PUSH1 0x42 PUSH1 0x00 SSTORE STOP`.
 
 Execution:
-1. EOA E calls X. New frame: address=X, caller=E, code=X's code.
-2. X executes DELEGATECALL(A, ...). Code-load on A: 7702 designator
-   parsed, B's code returned.
-3. New sub-frame: address=X (preserved), caller=E (preserved per
-   DELEGATECALL), code=B's code.
-4. B's code runs: `SSTORE(0, 0x42)` writes to **X's storage** (not A's,
-   not B's).
+1. EOA E calls X. New frame: address=X, caller=E, code=X's
+   code.
+2. X executes DELEGATECALL(A, ...). Code-load on A: 7702
+   designator parsed, B's code returned.
+3. New sub-frame: address=X (preserved), caller=E
+   (preserved per DELEGATECALL), code=B's code.
+4. B's code runs: `SSTORE(0, 0x42)` writes to **X's
+   storage** (not A's, not B's).
 5. STOP returns from sub-frame.
 
 Post-state:
@@ -241,156 +525,147 @@ Post-state:
 
 All six clients produce this exact post-state.
 
-## Fuzzing vectors
+## Empirical tests
 
 ### T1 — Mainline DELEGATECALL → 7702
 
-- **T1.1 (canonical SSTORE through DELEGATECALL+7702).** As described in
-  the example above. Verifies storage write goes to X. Probe each client
-  for: (a) X.storage[0] = 0x42, (b) A.storage unchanged, (c) B.storage
-  unchanged. All six should agree.
-
-- **T1.2 (ADDRESS opcode).** B's code = `ADDRESS PUSH1 0x00 SSTORE STOP`.
-  Expected: X.storage[0] = X's address (left-padded). Verifies H3.
-
-- **T1.3 (CALLER opcode).** B's code = `CALLER PUSH1 0x00 SSTORE STOP`.
-  Expected: X.storage[0] = E (the EOA that called X).
-
-- **T1.4 (CALLVALUE opcode).** EOA E sends 1 wei to X with payload that
-  triggers DELEGATECALL(A, ...). B's code reads CALLVALUE. Expected:
-  CALLVALUE = 1 wei (preserved through DELEGATECALL+7702).
+- **T1.1 (canonical SSTORE through DELEGATECALL+7702).** As
+  in the example above. Verifies storage write goes to X.
+  Probe each client for: (a) X.storage[0] = 0x42, (b)
+  A.storage unchanged, (c) B.storage unchanged. All six
+  should agree.
+- **T1.2 (ADDRESS opcode).** B's code = `ADDRESS PUSH1 0x00
+  SSTORE STOP`. Expected: X.storage[0] = X's address
+  (left-padded). Verifies H3.
+- **T1.3 (CALLER opcode).** B's code = `CALLER PUSH1 0x00
+  SSTORE STOP`. Expected: X.storage[0] = E (the EOA that
+  called X). Verifies H4.
+- **T1.4 (CALLVALUE opcode).** EOA E sends 1 wei to X with
+  payload that triggers DELEGATECALL(A, ...). B's code reads
+  CALLVALUE. Expected: CALLVALUE = 1 wei (preserved through
+  DELEGATECALL+7702). Verifies H5.
 
 ### T2 — Adversarial probes
 
-- **T2.1 (priority — DELEGATECALL chain X→A(→B)→C(→D)).** B's code does
-  `DELEGATECALL(C, ...)` where C is also 7702-delegated to D. Expected:
-  B's frame uses X's storage; B's DELEGATECALL further preserves X's
-  storage (DELEGATECALL chain). Inside D's code: ADDRESS=X, storage
-  writes go to X. Verifies recursive composition.
-
-- **T2.2 (priority — DELEGATECALL into 7702-delegated EOA pointing to
-  another 7702-EOA).** A's designator points to A2 (also 7702). Per
-  EIP-7702 spec: only ONE level of designator follow. A2's "code" is
-  treated as raw bytecode = `0xef0100 || A3`. EVM sees `0xef` as
-  INVALID opcode → halt. Verifies single-hop resolution. Cross-cuts
-  item #92 T2.6.
-
-- **T2.3 (DELEGATECALL into 7702-delegated EOA with zero target).**
-  A's designator is `0xef0100 || 0x000...000` (cleared delegation). Per
-  spec, the EOA is treated as having no code. DELEGATECALL to A with
-  empty code: returns success-empty (no execution). All six.
-
-- **T2.4 (priority — DELEGATECALL into 7702-EOA pointing to precompile).**
-  A's designator points to address 0x4 (IDENTITY precompile). Per
-  EIP-7702 spec, delegation can target any address, including
-  precompiles. DELEGATECALL(A) with input → resolves to precompile
-  0x4 → IDENTITY echoes input. **But what's the "storage" context for a
-  precompile call?** Precompiles don't use storage, so this is a no-op
-  in practice. Verifies the resolution works for precompile targets.
-
-- **T2.5 (DELEGATECALL into 7702-EOA pointing to non-existent address).**
-  A's designator points to `0xCCC...CCC` which has no code. Resolution
-  returns empty bytecode. DELEGATECALL with empty code: returns
-  success-empty.
+- **T2.1 (priority — DELEGATECALL chain X→A(→B)→C(→D)).**
+  B's code does `DELEGATECALL(C, ...)` where C is also
+  7702-delegated to D. Expected: B's frame uses X's
+  storage; B's DELEGATECALL further preserves X's storage
+  (DELEGATECALL chain). Inside D's code: ADDRESS=X,
+  storage writes go to X. Verifies recursive composition.
+- **T2.2 (priority — DELEGATECALL into 7702-delegated EOA
+  pointing to another 7702-EOA).** A's designator points
+  to A2 (also 7702). Per EIP-7702 spec: only ONE level of
+  designator follow. A2's "code" is treated as raw
+  bytecode = `0xef0100 || A3`. EVM sees `0xef` as INVALID
+  opcode → halt. Verifies single-hop resolution. Cross-cuts
+  item #82 / item #92 T2.6.
+- **T2.3 (DELEGATECALL into 7702-delegated EOA with zero
+  target).** A's designator is `0xef0100 ||
+  0x0000000000000000000000000000000000000000` (cleared
+  delegation). Per spec, the EOA is treated as having no
+  code. DELEGATECALL to A with empty code: returns
+  success-empty (no execution). All six.
+- **T2.4 (priority — DELEGATECALL into 7702-EOA pointing to
+  precompile).** A's designator points to address 0x4
+  (IDENTITY precompile). Per EIP-7702 spec, delegation can
+  target any address, including precompiles.
+  DELEGATECALL(A) with input → resolves to precompile
+  0x4 → IDENTITY echoes input. Precompiles don't use
+  storage, so this is a no-op for storage. Verifies the
+  resolution works for precompile targets.
+- **T2.5 (DELEGATECALL into 7702-EOA pointing to
+  non-existent address).** A's designator points to
+  `0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC` which has
+  no code. Resolution returns empty bytecode. DELEGATECALL
+  with empty code: returns success-empty.
 
 ### T3 — Composition with other opcodes (cross-cuts)
 
-- **T3.1 (DELEGATECALL+7702+TSTORE under STATICCALL).** Cross-cut with
-  item #92. STATICCALL → DELEGATECALL → 7702 → TSTORE. The static flag
-  propagates through DELEGATECALL (per item #92 H4), and through 7702
+- **T3.1 (DELEGATECALL+7702+TSTORE under STATICCALL).**
+  Cross-cut with item #92. STATICCALL → DELEGATECALL →
+  7702 → TSTORE. The static flag propagates through
+  DELEGATECALL (per item #92 H4), and through 7702
   resolution. TSTORE in B's code reverts.
-
-- **T3.2 (DELEGATECALL+7702+SSTORE).** B's code does SSTORE. Storage
-  writes go to X. Verifies the write target is X (not A, not B).
-
+- **T3.2 (DELEGATECALL+7702+SSTORE).** B's code does
+  SSTORE. Storage writes go to X. Verifies the write target
+  is X (not A, not B).
 - **T3.3 (DELEGATECALL+7702+SELFDESTRUCT).** B's code does
-  `SELFDESTRUCT(beneficiary)`. The "self" being destroyed is X (the
-  storage-context address), not A or B. Verifies item #88 / #95 cross-cut.
+  `SELFDESTRUCT(beneficiary)`. The "self" being destroyed
+  is X (the storage-context address), not A or B.
+  Cross-cuts item #88 / item #95.
+- **T3.4 (DELEGATECALL+7702+LOG0).** B's code emits LOG0.
+  The log's `address` field is X (the executing address).
+  Verifies item #83 (S8.8 LOG.address under 7702) holds
+  through DELEGATECALL chain.
 
-- **T3.4 (DELEGATECALL+7702+LOG0).** B's code emits LOG0. The log's
-  `address` field is X (the executing address). Verifies item #83
-  (S8.8 LOG.address under 7702) holds through DELEGATECALL chain.
+### N1 — Negative controls
 
-## Negative controls
-
-- **N1 (regular CALL into 7702-EOA).** Standard 7702 call, not
-  DELEGATECALL. New frame: address=A (the EOA), caller=X. Storage
-  writes go to A. Verifies H1 alone (resolve to B's code) without the
-  storage-preservation aspect of DELEGATECALL.
-
-- **N2 (DELEGATECALL into non-delegated contract).** Plain DELEGATECALL.
-  No 7702. Verifies the H7 path doesn't apply when target has no
-  designator.
-
-- **N3 (DELEGATECALL with target having empty code).** Target has no
-  code (and no designator). DELEGATECALL returns success-empty.
-  Baseline.
-
-## Priority fuzz targets
-
-1. **T1.1 (canonical SSTORE through DELEGATECALL+7702)** — basic
-   verification. Storage write goes to X.
-
-2. **T2.1 (deep chain X→A(→B)→C(→D))** — multi-level composition.
-   Verifies recursive DELEGATECALL+7702 doesn't lose storage context.
-
-3. **T2.2 (chained 7702 designators)** — single-hop rule verification.
-   Cross-cuts item #92 T2.6.
-
-4. **T2.4 (DELEGATECALL into 7702-EOA pointing to precompile)** —
-   unusual but legal target for delegation. Verifies all six handle
-   precompile-targeted designators uniformly.
-
-## Shared-code risk surface
-
-- **revm and reth**: share `revm-interpreter`'s `delegate_call` and
-  `load_account_delegated`.
-- **geth and erigon**: share the `resolveCode` pattern. Both use
-  `IntraBlockState.ResolveCode` / `evm.resolveCode`.
-- **besu, nethermind, ethrex**: independent. Each maintains its own
-  code-resolution and frame-creation pattern.
-
-The "resolve at code-load + preserve context at frame-create" property
-is enforced by **6 independent flows**. Three structural patterns:
-1. `target_address` field preserved (revm, ethrex).
-2. `address` field set to caller's address (geth, erigon).
-3. `executingAccount` carried in frame state (besu, nethermind).
-
-All produce the same observable: storage operations in the sub-frame
-target the DELEGATECALL caller's storage.
+- **N1.1 (regular CALL into 7702-EOA).** Standard 7702
+  call, not DELEGATECALL. New frame: address=A (the EOA),
+  caller=X. Storage writes go to A. Verifies H1 alone
+  (resolve to B's code) without the storage-preservation
+  aspect of DELEGATECALL.
+- **N1.2 (DELEGATECALL into non-delegated contract).**
+  Plain DELEGATECALL. No 7702. Verifies the H7 path
+  doesn't apply when target has no designator.
+- **N1.3 (DELEGATECALL with target having empty code).**
+  Target has no code (and no designator). DELEGATECALL
+  returns success-empty. Baseline.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients correctly compose
-DELEGATECALL with EIP-7702 delegation:
+**Hypothesis disconfirmed.** All six clients correctly
+compose DELEGATECALL with EIP-7702 delegation:
 
-- The 7702 designator on the target is resolved at code-load time
-  (returning B's code, not A's marker).
-- The new frame preserves the caller's storage context: storage
-  operations target X (the DELEGATECALL caller), not A (the delegated
-  EOA) or B (the resolved code source).
-- ADDRESS, CALLER, CALLVALUE, and storage all behave per spec.
+- The 7702 designator on the target is resolved at
+  code-load time (returning B's code, not A's marker).
+- The new frame preserves the caller's storage context:
+  storage operations target X (the DELEGATECALL caller),
+  not A (the delegated EOA) or B (the resolved code source).
+- ADDRESS, CALLER, CALLVALUE, and storage all behave per
+  spec.
+- Static flag inheritance propagates through both
+  DELEGATECALL semantics and the 7702 resolution.
 
-The audit's value is in confirming the **composition** of two cross-
-cutting features (DELEGATECALL frame semantics + EIP-7702 designator
-resolution) preserves the spec invariants across all six implementations.
-The structural property "code resolution is independent of frame
-construction" makes the bug class structurally hard to introduce.
+The audit's value is in confirming the **composition** of
+two cross-cutting features (DELEGATECALL frame semantics +
+EIP-7702 designator resolution) preserves the spec
+invariants across all six implementations. The structural
+property "code resolution is independent of frame
+construction" makes the bug class structurally hard to
+introduce — the resolution returns just the bytecode bytes,
+and the frame construction sets the address fields
+independently.
 
-No code changes warranted. Priority fuzz targets T1.1, T2.1, T2.2, T2.4
+Three structural patterns yield the same observable
+behavior:
+1. `target_address` field preserved from parent input
+   (revm).
+2. `address` field set explicitly to the DELEGATECALL
+   caller (geth, erigon: via `NewContract(originCaller,
+   caller, ...)`; ethrex: `to: vm.current_call_frame.to`).
+3. `recipientAddress` / `ExecutingAccount` carried in
+   frame state (besu, nethermind).
+
+The recheck against current checkouts confirms the prior
+conclusion: revm's function signature renamed to `<IT: ITy,
+...>` (was `<WIRE: InterpreterTypes, ...>`) but the
+frame-input construction is unchanged. No code changes
+warranted. Priority fuzz targets T1.1, T2.1, T2.2, T2.4
 close the verification loop on the composition surface.
 
-## Recommendations (out of scope)
+Recommendations for follow-up (out of scope):
 
-1. **EIP-7702 spec composition note**: explicitly document that DELEGATECALL
-   preserves the caller's storage context, and 7702 resolution affects only
-   the bytecode source, not the frame's address fields. Currently implied
-   but not stated explicitly.
-
-2. **EF state-test coverage**: explicit DELEGATECALL+7702 vectors with
-   storage writes are sparse. Adding T1.1/T1.2/T2.1 to the suite would
-   lock in the composition semantics.
-
-3. **Multi-level chain probe**: T2.1 (X→A(→B)→C(→D)) is a non-trivial
-   composition that's worth a dedicated test fixture covering 2+ levels
-   of DELEGATECALL+7702.
+1. **EIP-7702 spec composition note**: explicitly document
+   that DELEGATECALL preserves the caller's storage
+   context, and 7702 resolution affects only the bytecode
+   source, not the frame's address fields. Currently
+   implied but not stated explicitly.
+2. **EF state-test coverage**: explicit DELEGATECALL+7702
+   vectors with storage writes are sparse. Adding T1.1 /
+   T1.2 / T2.1 to the suite would lock in the composition
+   semantics.
+3. **Multi-level chain probe**: T2.1 (X→A(→B)→C(→D)) is a
+   non-trivial composition that's worth a dedicated test
+   fixture covering 2+ levels of DELEGATECALL+7702.
