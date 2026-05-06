@@ -5,6 +5,7 @@ last_update: 2026-05-05
 builds_on: []
 eips: [EIP-3541, EIP-7702]
 splits: [reth]
+# main_md_summary: revm/reth bytecode-decoder rejects malformed `0xef01...` prefixes as bad EIP-7702 designators; 5 strict clients accept as legacy bytecode
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79

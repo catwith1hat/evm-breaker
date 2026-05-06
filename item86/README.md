@@ -5,6 +5,7 @@ last_update: 2026-05-06
 builds_on: []
 eips: [EIP-4788, EIP-2935, EIP-7002, EIP-7251]
 splits: [besu, erigon, ethrex, geth, nethermind]
+# main_md_summary: EIP-4788 system-call halt-on-revert: only reth strict-rejects per spec; geth/erigon/ethrex/nethermind tolerate; besu crashes
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79

@@ -23,6 +23,10 @@
 #                                            forbidden when impact == none.
 #                                            Entries from {geth, besu, erigon,
 #                                            reth, ethrex, nethermind}.
+#       # main_md_summary: <text>            YAML comment line, required iff
+#                                            impact != none; one-line summary
+#                                            in the shape of the main
+#                                            README.md's Findings-table cell.
 #       go_ethereum_version:
 #       ethrex_version:
 #       besu_version:
@@ -285,6 +289,36 @@ check_item() {
                 echo "$label: splits value '$splits_value' does not match expected format (e.g. [besu, reth])" >&2
                 rc=1
             fi
+        fi
+    fi
+
+    # `# main_md_summary:` — YAML-comment line in the front matter.
+    # Required when impact != none, forbidden when impact == none. Mirrors
+    # the splits: rule.
+    local mms_present=0 mms_value=""
+    if (( fm_close >= 0 )); then
+        local i
+        for ((i=1; i<fm_close; i++)); do
+            if [[ "${lines[$i]}" =~ ^"# main_md_summary:"[[:space:]]*(.+)$ ]]; then
+                mms_present=1
+                mms_value="${BASH_REMATCH[1]}"
+                mms_value="${mms_value%"${mms_value##*[![:space:]]}"}"
+                break
+            fi
+        done
+    fi
+    if [[ "$impact_value" == "none" ]]; then
+        if (( mms_present )); then
+            echo "$label: '# main_md_summary:' present but impact=none (only allowed when impact != none)" >&2
+            rc=1
+        fi
+    elif [[ -n "$impact_value" ]]; then
+        if (( ! mms_present )); then
+            echo "$label: '# main_md_summary: <text>' comment line required when impact='$impact_value'" >&2
+            rc=1
+        elif [[ -z "$mms_value" ]]; then
+            echo "$label: '# main_md_summary:' must have non-empty text" >&2
+            rc=1
         fi
     fi
 

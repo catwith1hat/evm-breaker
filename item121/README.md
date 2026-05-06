@@ -5,6 +5,7 @@ last_update: 2026-05-06
 builds_on: [108]
 eips: [EIP-4895]
 splits: [ethrex]
+# main_md_summary: `withdrawalsRoot` absent from header: ethrex lacks fork-gating check
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79

@@ -105,6 +105,13 @@ include a `## Mainnet reachability` section justifying the classification;
 when not, the heading must be omitted entirely (presubmit enforces both
 directions).
 
+When `impact != none`, the front matter must also include a YAML-comment
+line `# main_md_summary: <text>` containing a one-line summary of the
+divergence in the shape of the main README.md's Findings-table "Finding"
+column. The leading `#` makes it a YAML comment so GitHub's
+metadata-table renderer skips it; the presubmit parses it directly.
+Forbidden when `impact: none`.
+
 When `impact != none`, the front matter must include a `splits:` list
 naming the **clients** (use `reth`, not the codebase name `revm`) that
 would follow a divergent path away from correct mainnet behaviour. They

@@ -21,6 +21,7 @@ last_update: <YYYY-MM-DD>
 builds_on: [<item-number>, <item-number>, ...]
 eips: [EIP-<number>, EIP-<number>, ...]
 splits: [<client>, <client>, ...]   # only when impact != none
+# main_md_summary: <one-line summary>   # YAML comment, only when impact != none
 go_ethereum_version: <version_tag>
 ethrex_version: <version_tag>
 besu_version: <version_tag>
@@ -74,6 +75,12 @@ Notes on the front matter:
   if none.
 * `eips` lists the relevant EIP numbers (e.g. `[EIP-4844, EIP-7702]`). Use
   `[]` if none.
+* `main_md_summary` is a short one-line summary of the divergence in the
+  same shape as the main README.md's Findings-table "Finding" column
+  (e.g. `ethrex accepts blob versioned hash with 0x02 prefix`). It lives
+  as a YAML comment line `# main_md_summary: <text>` inside the front
+  matter, so GitHub's metadata-table renderer skips it. Required when
+  `impact != none`; omitted when `impact: none`.
 * `splits` lists the clients (not codebases — use `reth` rather than `revm`)
   that would follow a divergent path away from correct mainnet behaviour.
   They don't all have to follow the same divergent path — just split off.

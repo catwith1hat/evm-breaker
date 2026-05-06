@@ -5,6 +5,7 @@ last_update: 2026-05-05
 builds_on: [44]
 eips: [EIP-3541, EIP-3607, EIP-7702]
 splits: [reth]
+# main_md_summary: tx-level consequence of #44: revm/reth refuse state with malformed `0xef01...` sender bytecode; 5 strict clients reject the tx instead
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79

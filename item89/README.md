@@ -5,6 +5,7 @@ last_update: 2026-05-06
 builds_on: [45]
 eips: [EIP-4844]
 splits: [erigon, ethrex, nethermind, reth]
+# main_md_summary: Second `fake_exponential` overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79

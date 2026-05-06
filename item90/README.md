@@ -5,6 +5,7 @@ last_update: 2026-05-06
 builds_on: [86]
 eips: [EIP-2935, EIP-7709]
 splits: [erigon, nethermind]
+# main_md_summary: EIP-2935 syscall-revert: erigon/nethermind bypass EVM and extend the bad-block chain; geth/besu/reth/ethrex halt
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
