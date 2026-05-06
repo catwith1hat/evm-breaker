@@ -1,46 +1,107 @@
-# Item #148 — EIP-3541 (London) reservation vs EIP-7702 (Prague) designator coexistence at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [44, 45, 79, 144]
+eips: [EIP-3541, EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.** **Cross-cut audit.**
+# 148: EIP-3541 (London) reservation vs EIP-7702 (Prague) designator coexistence at Prague
 
-**Builds on:** items #44 (raw bytecode 0xef01 family), #45 (sender-bytecode allowance), #79 (EXTCODE* on delegated), #144 (CREATE2 collision).
+## Summary
 
-**Prague-active.** Direct consensus impact via the only-path-to-state for 0xef0100-prefixed code.
+EIP-3541 (London, 2021) rejects deploying any runtime bytecode
+whose first byte is `0xEF`. EIP-7702 (Prague, 2025) introduces
+delegation designators of the form `0xef0100 || target` (23
+bytes). The two appear to conflict — but they don't, by design:
+
+- **EIP-3541** gates the **CREATE / CREATE2 deployment path**
+  (constructor return → state).
+- **EIP-7702** writes designators via a **separate state-write
+  path** (auth processing → `SetCode`), bypassing EIP-3541
+  entirely.
+
+A divergence — e.g., a client that relaxed EIP-3541 to allow
+`0xef0100`-prefixed CREATE-deployment "to support EIP-7702" —
+would let an attacker deploy a *contract* whose code looks like
+a delegation designator and forge the EIP-7702 dispatch path
+without an authority signature. This would be a complete
+**EIP-7702 security model bypass**.
+
+All six audited clients (Fusaka checkouts) enforce the
+first-byte `0xEF` rejection at deployment uniformly, with no
+special-casing for `0xef01` or `0xef0100`. The auth-processing
+state write is a separate code path that doesn't go through the
+deployment validator. Hypothesis disconfirmed.
 
 ## Question
 
-EIP-3541 (London, 2021): runtime bytecode starting with byte `0xEF` is REJECTED at deployment. The original motivation was to reserve the prefix for future EOF (EIP-3540) bytecode containers.
+Two reservation rules sit on the same byte prefix:
 
-EIP-7702 (Prague, 2025): introduces EOA delegation via designator code `0xef0100 || target` (23 bytes). The designator format USES the reserved prefix.
+- **EIP-3541** (London, 2021): the runtime bytecode that a
+  CREATE / CREATE2 constructor returns must **not** begin with
+  `0xEF`. Originally motivated by the EOF (EIP-3540) family
+  reserving `0xEF` as a magic prefix.
+- **EIP-7702** (Prague, 2025): each authorized EOA's stored
+  code becomes the 23-byte designator `0xef0100 || target`.
 
-Coexistence question: at Prague, given that:
-- EIP-3541 still applies (rejects 0xEF-prefixed deployment).
-- EIP-7702 designators are exactly 0xef0100-prefixed.
-- Auth processing writes designators directly via `SetCode`.
+The composition question:
 
-**Is there ANY reachable path that produces 0xef0100-prefixed code OUTSIDE of EIP-7702 auth processing?**
+> Given that the only mechanism for state writing the bytes
+> `0xef0100 || target` is supposed to be EIP-7702 auth
+> processing, is the deployment path correctly closed off?
+> Specifically: at Prague, can `CREATE` / `CREATE2` produce
+> `0xef0100`-prefixed code in any client?
 
-The S48 hypothesis: *Implementations may differ in (1) whether EIP-3541 was relaxed for 0xef0100-prefixed code at Prague, (2) whether EIP-3541 still gates CREATE/CREATE2 deployment of designator-shaped code, (3) the exact byte-prefix check (first-byte vs three-byte vs full designator-pattern matching).*
+If any client relaxed EIP-3541 to allow `0xef0100`-prefixed
+CREATE deployment, an attacker could deploy a contract `C`
+whose stored code is `0xef0100 || target_of_attacker_choice`.
+Then:
 
-**Consensus relevance**: if any client RELAXED EIP-3541 to allow 0xef0100-prefixed CREATE-deployment (intending to "support" EIP-7702 in the wrong place), an attacker could deploy a CONTRACT whose stored code looks like a delegation designator. This contract would then:
-- Pass EXTCODESIZE = 23 check (looks like delegated EOA).
-- Resolve through CALL dispatch (since the designator format matches).
-- Execute `target`'s code with caller-account context = the contract address (not an EOA).
-- Bypass EIP-7702's authority-signature requirement entirely.
+- `EXTCODESIZE(C) = 23` → looks like a delegated EOA.
+- `CALL C` → the dispatcher's delegation-resolver follows
+  `0xef0100 || target` → executes `target`'s code with `C` as
+  the calling context.
+- The attacker has effectively **forged a delegation without
+  an authority signature** — the security model of EIP-7702
+  collapses.
 
-This would be a complete **EIP-7702 security model bypass** if any client relaxed EIP-3541.
+The research question covers (a) whether EIP-3541 still applies
+at Prague, (b) the granularity of the check (first-byte vs
+three-byte vs full-designator-pattern), (c) whether auth
+processing bypasses the check (it must, otherwise EIP-7702
+itself can't deploy designators), and (d) the absence of any
+"EIP-3541 relaxation for designator-shaped bytes" patches.
+
+Consensus relevance: a divergence here would split state on the
+first attempted designator-spoof attack — and silently undermine
+EIP-7702's security model on the divergent client.
 
 ## Hypotheses
 
-- **H1.** All six enforce EIP-3541 at Prague — first-byte `0xEF` rejection in CREATE/CREATE2 deployment.
-- **H2.** The check is "first byte == 0xEF" not "first three bytes == 0xef0100". I.e., even valid-looking designator bytes deployed via CREATE are rejected.
-- **H3.** EIP-7702 SetCode operation bypasses the EIP-3541 check (different code path — auth processing, not CREATE).
-- **H4.** No client added a "relaxation" of EIP-3541 at Prague to allow designator-shaped CREATE deployment.
+- **H1.** All six enforce EIP-3541 at Prague: first-byte `0xEF`
+  rejection in CREATE / CREATE2 deployment.
+- **H2.** The check is "first byte equals `0xEF`", **not** a
+  more specific "first three bytes equal `0xef0100`". I.e.,
+  even valid-looking designator bytes deployed via CREATE are
+  rejected.
+- **H3.** EIP-7702 SetCode operations write designators through
+  a different code path (auth processing → `SetCode`),
+  bypassing the deployment-time EIP-3541 check.
+- **H4.** No client added a Prague-era "relaxation" of EIP-3541
+  to allow designator-shaped CREATE deployment.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence — EIP-3541 universally enforces blanket 0xEF rejection at deployment.**
+### geth
 
-### geth (`core/vm/evm.go:590-592`)
+`core/vm/evm.go:599-602`:
 
 ```go
 // Reject code starting with 0xEF if EIP-3541 is enabled.
@@ -49,14 +110,53 @@ if len(ret) >= 1 && ret[0] == 0xEF && evm.chainRules.IsLondon {
 }
 ```
 
-Check: `ret[0] == 0xEF` (first byte only). London-gated. ALL 0xEF-prefixed runtime
-code rejected — including 0xef0100-prefixed.
+Error declaration at `core/vm/errors.go:39`:
 
-`errors.go:39`: `ErrInvalidCode = errors.New("invalid code: must not begin with 0xef")`.
+```go
+ErrInvalidCode = errors.New("invalid code: must not begin with 0xef")
+```
 
-✓ H1, H2.
+First-byte-only check, London-gated. **All** `0xEF`-prefixed
+runtime code is rejected at deployment — including
+`0xef0100`-prefixed designator-shaped bytes. ✓ H1, H2, H4.
 
-### erigon (`execution/vm/evm.go:604-607`)
+H3: auth processing in geth uses `st.state.SetCode(authority,
+designator)` directly (item #145 audited the path) — never
+routes through the constructor-return path that hits this
+EIP-3541 check.
+
+### besu
+
+`evm/.../contractvalidation/PrefixCodeRule.java:28-49`:
+
+```java
+public class PrefixCodeRule implements ContractValidationRule {
+
+    private static final byte FORMAT_RESERVED = (byte) 0xEF;
+
+    @Override
+    // As per https://eips.ethereum.org/EIPS/eip-3541
+    public Optional<ExceptionalHaltReason> validate(
+        final Bytes contractCode, final MessageFrame frame, final EVM evm) {
+        if (!contractCode.isEmpty() && contractCode.get(0) == FORMAT_RESERVED) {
+            LOG.trace("Contract creation error: code cannot start with {}", FORMAT_RESERVED);
+            return Optional.of(ExceptionalHaltReason.INVALID_CODE);
+        } else {
+            return Optional.empty();
+        }
+    }
+}
+```
+
+Identical first-byte check via the `ContractValidationRule`
+plug-in. The rule is registered for post-London protocol specs.
+Auth processing (`CodeDelegationProcessor`) writes designators
+via `worldUpdater.getAccount(authority).setCode(designator)` —
+never invokes `PrefixCodeRule`. ✓ H1, H2, H3, H4.
+
+### erigon
+
+`execution/vm/evm.go:616-619`:
 
 ```go
 // Reject code starting with 0xEF if EIP-3541 is enabled.
@@ -65,67 +165,14 @@ if err == nil && evm.chainRules.IsLondon && len(ret) >= 1 && ret[0] == 0xEF {
 }
 ```
 
-Identical first-byte check. Identical London-gating. ✓ H1, H2.
+Identical first-byte check, London-gated. Auth processing in
+erigon writes designators via `st.state.SetCode` (per item
+#145's audit at `txn_executor.go:735-755`) — separate code
+path, no EIP-3541 check. ✓ H1, H2, H3, H4.
 
-Note: erigon also references EIP-7702 designator collision in its CREATE comment:
+### revm
 
-```go
-// Use GetCodeHash (not ResolveCodeHash) so that an EIP-7702 delegation
-// designator (0xef0100...) is seen as non-empty code, triggering a collision.
-// This matches geth's behavior: CREATE/CREATE2 must not overwrite a
-// delegated account even if the delegation target is empty.
-```
-
-`evm.go:537-541` — explicitly acknowledges the EIP-684 × EIP-7702 cross-cut (covered in #144). Independent of the EIP-3541 first-byte check.
-
-### besu (`evm/.../contractvalidation/PrefixCodeRule.java:28-49`)
-
-```java
-public class PrefixCodeRule implements ContractValidationRule {
-  private static final byte FORMAT_RESERVED = (byte) 0xEF;
-
-  @Override
-  // As per https://eips.ethereum.org/EIPS/eip-3541
-  public Optional<ExceptionalHaltReason> validate(
-      final Bytes contractCode, final MessageFrame frame, final EVM evm) {
-    if (!contractCode.isEmpty() && contractCode.get(0) == FORMAT_RESERVED) {
-      LOG.trace("Contract creation error: code cannot start with {}", FORMAT_RESERVED);
-      return Optional.of(ExceptionalHaltReason.INVALID_CODE);
-    } else {
-      return Optional.empty();
-    }
-  }
-}
-```
-
-Identical first-byte check via `ContractValidationRule` framework. Activated for
-post-London forks via spec configuration. ✓ H1, H2.
-
-### nethermind (`Nethermind.Evm/CodeDepositHandler.cs:12, 51-52`)
-
-```csharp
-private const byte InvalidStartingCodeByte = 0xEF;
-
-public static bool CodeIsValid(IReleaseSpec spec, ReadOnlyMemory<byte> code)
-    => !spec.IsEip3541Enabled || !code.StartsWith(InvalidStartingCodeByte);
-```
-
-`StartsWith(0xEF)` — first byte only. Spec-gated via `IsEip3541Enabled`. ✓ H1, H2.
-
-### ethrex (`crates/vm/levm/src/execution_handlers.rs:167-170`)
-
-```rust
-// 1. If the first byte of code is 0xEF
-if code.first().is_some_and(|v| v == &EOF_PREFIX) {
-    return Err(ExceptionalHalt::InvalidContractPrefix.into());
-}
-```
-
-`constants.rs:38`: `pub const EOF_PREFIX: u8 = 0xef;`
-
-First-byte check via slice `.first()`. ✓ H1, H2.
-
-### revm (`crates/handler/src/frame.rs:547-554`)
+`crates/handler/src/frame.rs:601-609`:
 
 ```rust
 // EIP-3541: Reject new contract code starting with the 0xEF byte
@@ -136,160 +183,247 @@ if !is_eip3541_disabled
     journal.checkpoint_revert(checkpoint);
     interpreter_result.result = InstructionResult::CreateContractStartingWithEF;
     return;
+}
 ```
 
-First-byte check. London-gated. `is_eip3541_disabled` flag is OFF for mainnet
-(only used in private chain configurations). ✓ H1, H2.
+First-byte check, London-gated, with a `is_eip3541_disabled`
+escape hatch (off for mainnet; only used in private-chain or
+test configurations). Auth processing in revm uses
+`authority_acc.delegate(authorization.address())` (item #145)
+which writes the designator through the journal, not through
+the deployment path. ✓ H1, H2, H3, H4.
+
+### ethrex
+
+`crates/vm/levm/src/execution_handlers.rs:167-170`:
+
+```rust
+// 1. If the first byte of code is 0xEF
+if code.first().is_some_and(|v| v == &EOF_PREFIX) {
+    return Err(ExceptionalHalt::InvalidContractPrefix.into());
+}
+```
+
+`crates/vm/levm/src/constants.rs:38`:
+
+```rust
+pub const EOF_PREFIX: u8 = 0xef;
+```
+
+Constant named `EOF_PREFIX` reflects the original EIP-3540
+motivation. First-byte check via slice `.first()`. Auth
+processing in ethrex writes designators directly via
+`db.get_account_mut(authority).delegate(...)` (item #145) —
+separate path. ✓ H1, H2, H3, H4.
+
+### nethermind
+
+`Nethermind.Evm/CodeDepositHandler.cs:12, 51-52`:
+
+```csharp
+private const byte InvalidStartingCodeByte = 0xEF;
+
+public static bool CodeIsValid(IReleaseSpec spec, ReadOnlyMemory<byte> code)
+    => !spec.IsEip3541Enabled || !code.StartsWith(InvalidStartingCodeByte);
+```
+
+Spec-gated via `IsEip3541Enabled` (true for London+, including
+Prague). `StartsWith(0xEF)` — first byte only. Auth processing
+in nethermind writes designators via `WorldState.InsertCode`
+in `TransactionProcessor.cs`'s `ProcessDelegations` (item #145)
+— separate path. ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Location | Check | Gating | Reject byte |
-|---|---|---|---|---|
-| geth | `core/vm/evm.go:590-592` | `ret[0] == 0xEF` | `IsLondon` | 0xEF |
-| erigon | `execution/vm/evm.go:604-607` | `ret[0] == 0xEF` | `IsLondon` | 0xEF |
-| besu | `evm/.../PrefixCodeRule.java` | `contractCode.get(0) == 0xEF` | activated post-London | 0xEF |
-| nethermind | `CodeDepositHandler.cs:12,52` | `code.StartsWith(0xEF)` | `IsEip3541Enabled` | 0xEF |
-| ethrex | `execution_handlers.rs:167-170` | `code.first() == 0xef` | (pre-Amsterdam path) | 0xEF |
-| revm | `frame.rs:547-554` | `output.first() == &0xEF` | `LONDON` | 0xEF |
+| Client | Location | Check | Gating | Reject byte | Auth-processing bypass path |
+|---|---|---|---|---|---|
+| geth       | `core/vm/evm.go:599-602` | `ret[0] == 0xEF` | `IsLondon` | 0xEF (any) | `st.state.SetCode` in `applyAuthorization` |
+| besu       | `PrefixCodeRule.java:43` | `contractCode.get(0) == 0xEF` | post-London `ContractValidationRule` registration | 0xEF | `worldUpdater.getAccount(...).setCode(...)` in `CodeDelegationProcessor` |
+| erigon     | `execution/vm/evm.go:616-619` | `ret[0] == 0xEF` | `IsLondon` | 0xEF | `st.state.SetCode` in `verifyAuthorities` |
+| revm       | `crates/handler/src/frame.rs:601-609` | `output.first() == Some(&0xEF)` | `LONDON` (with `is_eip3541_disabled` escape for non-mainnet) | 0xEF | `journal.delegate(...)` in `apply_auth_list` |
+| ethrex     | `execution_handlers.rs:167-170` | `code.first() == &EOF_PREFIX` | implicit (post-London path) | 0xEF | `db.get_account_mut(...).delegate(...)` in `eip7702_set_access_code` |
+| nethermind | `CodeDepositHandler.cs:51-52` | `code.StartsWith(0xEF)` | `IsEip3541Enabled` | 0xEF | `WorldState.InsertCode` in `ProcessDelegations` |
 
-All six byte-equivalent: first-byte-only check, no special-casing of 0xef01 or 0xef0100.
+All six implement the **same blanket first-byte check** at
+deployment, with **no special-casing** for `0xef01` or
+`0xef0100`. Each carries a separate auth-processing code path
+that writes designators directly to state, bypassing the
+deployment validator entirely.
 
-## Auth processing path bypasses EIP-3541
+### The attack scenario blocked
 
-EIP-7702 SetCode authorization writes the designator directly via state's `SetCode`
-operation, NOT via the contract creation/deployment path. Per item #109/#10/#43, auth
-processing writes:
+Without the EIP-3541 deployment check, the following attack
+would work:
 
-- geth `state_transition.go:520-543` calls `applyAuthorization` which uses
-  `st.state.SetCode(addr, designator)` — direct state write, bypasses EIP-3541.
-- erigon/besu/nethermind/ethrex/revm: similar pattern.
+1. Attacker writes a constructor that returns exactly `0xef0100
+   || target_of_choice` (23 bytes).
+2. Deploy via `CREATE` (or `CREATE2` to a chosen address). The
+   contract's stored code is the designator-shaped bytes.
+3. `EXTCODESIZE(contract) = 23` → indistinguishable from a
+   delegated EOA via the EIP-7702 EXTCODE* surface (item #79).
+4. `CALL contract` → the dispatcher's delegation resolver sees
+   `0xef0100`, follows to `target_of_choice`, runs that code
+   with the contract address as the caller context.
+5. The attacker has just **forged a delegation without an
+   authority signature**.
 
-The EIP-3541 check is ONLY in the `Create`/`Create2` deployment path that returns
-runtime code from a constructor. SetCode is a different code path entirely.
+With the EIP-3541 check (uniform across all six clients):
+step 2 fails — `CREATE` reverts with `ErrInvalidCode` /
+`INVALID_CODE` / `InvalidContractPrefix` /
+`CreateContractStartingWithEF`. The contract is never created
+with designator-shaped code. Subsequent `EXTCODE*` and `CALL`
+operations on the address see the empty state (failed
+deployment).
 
-This is ARCHITECTURALLY CORRECT — EIP-7702 is functioning by design.
+This is the **canonical defense-in-depth** for EIP-7702: the
+EIP-3541 check (which predates EIP-7702 by **four years**)
+provides exact protection without either EIP referencing the
+other in its enforcement logic.
 
-## The "obvious attack" that doesn't work
+### Architecturally elegant composition
 
-**Hypothetical attack**: attacker deploys a CONTRACT C whose constructor returns
-exactly `0xef0100 || victim_target`. C's stored code would be 23 bytes starting
-with `0xef0100`. C would then "look like" a delegated EOA pointing to
-`victim_target`. CALL C would (per EIP-7702 dispatch) resolve the designator and
-execute `victim_target`'s code... but with `address(this) = C` (a contract, not an
-EOA). The attacker would have **forged a delegation without an authority signature**.
+EIP-7702's design relies on the implicit fact that no contract
+can ever have `0xef`-prefixed code on a post-London chain. The
+designator format is therefore a *unique fingerprint* —
+observing `0xef0100`-prefixed bytes via `EXTCODE*` is sufficient
+proof that the address is a delegated EOA, not a contract with
+spoofed bytecode. EIP-7702 didn't need to add any new check; it
+relies on the pre-existing EIP-3541 reservation.
 
-**Why this attack doesn't work**: ALL SIX clients reject the deployment via EIP-3541
-at the constructor return point. C never gets the 0xef0100 code. The EXTCODE* on C
-returns empty (or whatever's left after the failed deployment). The attack is
-blocked at the deployment step.
+The two paths cleanly compose:
 
-This is the **canonical defense-in-depth** for EIP-7702: the EIP-3541 check (which
-predates EIP-7702 by 4 years) automatically protects against designator-spoofing
-attacks via CREATE/CREATE2 deployment.
+- **CREATE / CREATE2 path**: gated by EIP-3541's first-byte
+  check. Deployment of `0xef`-prefixed code is impossible.
+- **Auth processing path**: writes designators directly via
+  state-level `SetCode` / `delegate` / `InsertCode`. Doesn't
+  invoke the deployment validator.
 
-## Cross-cuts
+The two paths are architecturally disjoint in every client.
 
-### with #79 (EXTCODE* on delegated)
+### Cross-cuts with prior audits
 
-EXTCODE* on a delegated EOA returns the 23-byte designator. The ONLY way that
-designator got into state is via EIP-7702 auth processing (per this audit). So
-EXTCODE* observing 0xef0100-prefixed code → attacker can be 100% sure it's a
-delegated EOA, not a contract with spoofed designator-shaped bytecode.
+- **Item #79 (EXTCODE* on delegated)**: confirmed `EXTCODE*`
+  surfaces the 23-byte designator. The fact that an attacker
+  cannot deploy `0xef`-prefixed code via CREATE (this audit)
+  means observing `0xef0100`-prefixed bytes is conclusive
+  evidence of a delegated EOA — no contract can spoof this.
+- **Item #82 (delegation cycles A→B→A)**: both `A`'s and `B`'s
+  designators are written via auth processing, both bypass
+  EIP-3541. The cycle is detectable but harmless because the
+  delegation resolver only follows one hop (item #146).
+- **Item #144 (CREATE2 collision check)**: even an attacker
+  who tries to `CREATE2` to a delegated EOA's address fails at
+  the EIP-684 collision check **before** the EIP-3541 check
+  fires (since the address has non-zero nonce / non-empty
+  code). The two checks form a defense ladder:
+  1. **EIP-684 collision** — fires first if the target address
+     is occupied by a delegated EOA.
+  2. **EIP-3541 first-byte** — fires if the target address is
+     fresh but the constructor returns `0xEF`-prefixed code.
+  3. **EIP-170 max-code-size** — well beyond the 23-byte
+     designator and irrelevant for this attack class.
+- **Items #44 / #45 (raw bytecode `0xef01` family)**: those
+  audits covered pre-Prague concerns about transaction
+  validation when an account's stored code starts with `0xef01`
+  in synthetic state. This audit (#148) confirms that at
+  Prague, the deployment-path enforcement is uniform and the
+  only legitimate source of `0xef`-prefixed stored code is
+  EIP-7702 auth processing.
 
-### with #82 (delegation cycles)
+## Empirical tests
 
-A delegation cycle A→B→A: A's code = `0xef0100||B`, B's code = `0xef0100||A`. Both
-written via auth processing, both bypass EIP-3541.
+### F1 — Mainline canonical
 
-### with #144 (CREATE2 collision check)
+- **F1.1** *(priority — `CREATE` returning `0xef0100`-prefixed
+  code)*.
+  - **Pre-state:** Sender with gas; deployer contract with a
+    constructor that returns `0xef0100 || any_address` (23
+    bytes).
+  - **Trigger:** Invoke the constructor.
+  - **Per-client expected outcome:** All six fail with
+    `ErrInvalidCode` / `INVALID_CODE` /
+    `InvalidContractPrefix` / `CreateContractStartingWithEF`
+    (per-client error name). The address has empty state
+    after the failed deployment.
+  - **Divergence claim:** none expected.
 
-Item #144 audited the EIP-684 collision check on CREATE2 to a delegated EOA's
-address. The collision check fires (nonce non-zero OR codeHash non-empty) BEFORE
-the EIP-3541 first-byte check. So even if the constructor returns 0xef0100-prefixed
-code, the deployment fails at the EARLIER collision check.
+- **F1.2** *(priority — `CREATE2` returning `0xef0100`-prefixed
+  code)*. Same as F1.1 with `CREATE2` and a chosen salt. All
+  six reject.
 
-Defense layers (in order):
-1. EIP-684 collision check (fires first if address occupied by delegated EOA).
-2. EIP-3541 first-byte check (fires if address is fresh but constructor returns 0xEF-prefixed code).
-3. EIP-170 max code size (24576 bytes — designator is 23 bytes, well under limit).
+- **F1.3** *(`CREATE` returning `0xef00`-prefixed code, the
+  EOF magic)*. All six reject — the first-byte check catches
+  every `0xEF` prefix, regardless of the second byte.
 
-### with #44/#45 (raw bytecode 0xef01 family)
+- **F1.4** *(`CREATE` returning code starting with a
+  non-`0xEF` byte, e.g. `0x60 …`)*. Standard deployment. All
+  six accept.
 
-Item #44 audited revm's raw bytecode decoding reserves the full `0xef01` prefix
-family. Item #45 audited transaction validation differences with malformed `0xef01`
-sender bytecode. Both are pre-Prague concerns; #148 confirms post-Prague the
-deployment-path enforcement is uniform.
+### F2 — Adversarial probes
 
-### with #109 (CREATE-as-type-4)
+- **F2.1** *(priority — designator-spoof attack)*.
+  - **Pre-state:** Attacker has a target `T` they want to
+    "delegate" to without `T`'s consent.
+  - **Trigger:** Deploy a contract `C` whose constructor
+    returns `0xef0100 || T`.
+  - **Per-client expected outcome:** Deployment fails. `C` has
+    empty code. `CALL C` returns empty (no delegation
+    resolution). Attack neutralised.
+  - **Divergence claim:** none expected — the canonical
+    cross-class verification of #148 + #79 + #146 + #147.
 
-Type-4 transactions cannot do CREATE (rejected at admission). So the attack path
-is via CREATE/CREATE2 inside an existing contract's execution, not via type-4 tx.
-But this contract-internal CREATE path ALSO enforces EIP-3541, blocking the attack.
+- **F2.2** *(priority — `CREATE2` to an address that's already
+  a delegated EOA)*.
+  - **Pre-state:** EOA `A` is delegated to `T` (auth applied).
+  - **Trigger:** Constructor returns `0xef0100 || other_target`;
+    `CREATE2` salt computed to derive address `A`.
+  - **Per-client expected outcome:** Fails at the EIP-684
+    collision check **first** (item #144), not at EIP-3541.
+    The error is `ContractAddressCollision` (or equivalent),
+    not `ErrInvalidCode`. Verifies the defense-ladder ordering.
+  - **Divergence claim:** none expected.
 
-## Fuzzing vectors
+- **F2.3** *(`CREATE` returning empty bytecode)*. No first byte
+  to check. All six accept; contract has empty code.
 
-### T1 — Mainline canonical
+- **F2.4** *(`CREATE` returning a single byte `0xEF`)*. Edge
+  case. The first-byte check still fires. All six reject.
 
-- **T1.1 (priority — CREATE returning 0xef0100-prefixed code).** Constructor
-  returns exactly `0xef0100||arbitrary_target`. ALL SIX REJECT with InvalidCode.
-- **T1.2 (priority — CREATE2 returning 0xef0100-prefixed code).** Same with
-  CREATE2. ALL SIX REJECT.
-- **T1.3 (CREATE returning 0xef00-prefixed code).** Per EIP-3540 reservation,
-  also rejected. ALL SIX REJECT.
-- **T1.4 (CREATE returning code starting with non-EF byte).** Standard deployment.
-  All six accept.
+### F3 — Cross-fork
 
-### T2 — Adversarial probes
-
-- **T2.1 (priority — designator-spoof attack).** Try to deploy 0xef0100||victim
-  via CREATE. Expected: deployment fails. C's slot has zero balance, zero code,
-  zero nonce. CALL C returns empty. EXTCODE* on C returns empty. ALL SIX uniform.
-- **T2.2 (priority — same address as auth-target).** Compute CREATE2 salt → A
-  where A is currently a delegated EOA. Constructor returns `0xef0100||other_target`.
-  Expected: EIP-684 collision check fires FIRST (A has nonce/code) before EIP-3541
-  has a chance. ALL SIX reject with collision error, not with InvalidCode.
-- **T2.3 (CREATE returning empty bytecode).** No bytes returned. Per EIP-3541,
-  empty is allowed (no first byte to check). All six accept; contract has no code.
-- **T2.4 (CREATE returning single byte 0xEF).** Edge case: 1-byte deployment with
-  byte 0xEF. ALL SIX REJECT.
-- **T2.5 (CREATE returning 0xef but no further bytes — "naked EF").** Same as T2.4.
-  ALL SIX REJECT.
-
-### T3 — Pre-fork / synthetic
-
-- **T3.1 (CREATE returning 0xef-prefix at synthetic pre-London block).** EIP-3541
-  inactive. All six accept (legacy behavior). Verify gating behavior preserved.
+- **F3.1** *(`CREATE` returning `0xEF`-prefixed code at
+  pre-London block)*. EIP-3541 inactive. All six accept
+  (legacy deployment behaviour). Verifies the fork-gating is
+  preserved on Prague checkouts and didn't accidentally drift
+  earlier or later.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients implement EIP-3541 (London) uniformly:
-first-byte `0xEF` rejection at deployment, regardless of whether the bytes look
-like a valid EIP-7702 designator (`0xef0100...`).
+**Hypothesis disconfirmed across H1–H4.** All six clients
+implement EIP-3541 (London) uniformly: first-byte `0xEF`
+rejection at deployment, regardless of whether the bytes look
+like a valid EIP-7702 designator (`0xef0100 …`). The auth-
+processing path that writes designators is architecturally
+disjoint — it goes through `SetCode` / `delegate` /
+`InsertCode` directly, bypassing the deployment validator.
 
-EIP-7702's design correctly composes with EIP-3541: the auth processing path
-writes designators via direct state SetCode (not deployment), bypassing EIP-3541's
-deployment check. The blanket 0xEF rejection at deployment automatically prevents
-designator-spoofing attacks without any EIP-7702-specific code.
+The composition is elegant: an EIP from 2021 (London) provides
+exact defense-in-depth for an EIP from 2025 (Prague), without
+either EIP referencing the other in its enforcement logic. The
+designator-spoof attack — deploy a contract whose code looks
+like a delegation designator and forge the EIP-7702 dispatch
+without an authority signature — is blocked at the deployment
+step on every client.
 
-**Architecturally elegant**: an EIP from 2021 (London) provides exact
-defense-in-depth for an EIP from 2025 (Prague), without either EIP referencing the
-other in its enforcement logic. The composition is implicit — EIP-7702's
-designator format relies on the fact that no contract can ever have such code.
+Cross-cuts with #44/#45 (raw bytecode `0xef01` family), #79
+(`EXTCODE*` on delegated), #144 (CREATE2 collision check), and
+#146 (`CODE*`/`EXTCODE*` asymmetry) are all consistent. The
+defense ladder for the designator-spoof class — EIP-684
+collision → EIP-3541 first-byte → EIP-170 size — is uniformly
+implemented in the same order across all six clients.
 
-The "obvious attack" (deploy a contract with designator-shaped code via CREATE2 to
-forge a delegation without an authority signature) is blocked by EIP-3541's
-deployment check across all six clients.
-
-No code changes warranted.
-
-## Adjacent untouched Prague-active consensus paths
-
-1. **EIP-3675 difficulty=0 nonce=0 ommers-empty enforcement** — header-level.
-2. **Tx-pool blob admission cap** — proposer-side.
-3. **secp256k1 curve edge cases** — out of pure consensus.
-4. **EOF (EIP-3540 family)** — currently still reserved by EIP-3541; will need a
-   re-audit of this composition if EOF activates at a future fork. EOF's
-   `0xEF00...` magic would conflict with EIP-3541's blanket `0xEF` rejection,
-   so EOF activation would require explicit relaxation of EIP-3541 for the
-   `0xEF00`-specific prefix. EIP-7702's `0xEF01` (specifically `0xef0100`) is
-   designed to coexist with future EOF activation.
+No code changes warranted. F2.1 (designator-spoof attack) is
+the canonical end-to-end verification — confirms that EIP-3541
++ EIP-7702's architecturally-disjoint paths compose without
+opening a security gap. F2.2 (`CREATE2` collision before
+EIP-3541) verifies the defense-ladder ordering.
