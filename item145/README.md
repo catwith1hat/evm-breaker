@@ -1,52 +1,91 @@
-# Item #145 — EIP-7702 auth list state persistence under tx revert at Prague
+---
+status: source-code-reviewed
+impact: none
+last_update: 2026-05-06
+builds_on: [82, 84, 101, 109, 113, 133, 135]
+eips: [EIP-7702]
+go_ethereum_version: v1.17.2-107-gefd6cdcff
+ethrex_version: v10.0.0-9-g274fb64411
+besu_version: 26.5.0-20-gf41869ed79
+reth_version: v2.2.0-26-ga60c3ee340
+erigon_version: v3.4.0-646-g2d73b3dcd5
+nethermind_version: 1.38.0-unstable-g1ce5d3101f
+---
 
-**Status:** no-divergence-pending-fuzzing — audited 2026-05-02. **Hypothesis disconfirmed.** **Cross-cut audit.**
+# 145: EIP-7702 auth list state persistence under tx revert at Prague
 
-**Builds on:** items #82, #84 (TLOAD nested-revert), #102, #109,
-#113, #135.
+## Summary
 
-**Prague-active.** Direct consensus impact via persistence semantics
-of auth list state changes vs subsequent tx body execution result.
+A type-4 transaction processes its authorization list **before**
+the main `evm.Call` runs. Each successful auth tuple writes
+state directly: the authority's nonce is bumped, its code is set
+to the 23-byte delegation designator, and the global refund
+counter is incremented by 12500 if the authority pre-existed
+(item #133). When the body subsequently reverts (REVERT opcode,
+out-of-gas, etc.), the inner-frame state changes roll back via
+the EVM call's snapshot — but the auth-list state changes are
+**outside** that snapshot and **persist**.
+
+A divergence on this point (e.g., a client that wraps the auth
+list inside the call snapshot, or one that fails to bump the
+authority's nonce on body revert) would split state on every
+type-4 tx whose body fails. All six audited clients (Fusaka
+checkouts) implement the persistence semantics uniformly.
+Hypothesis disconfirmed.
 
 ## Question
 
-A type-4 tx flow:
-1. Pre-execution: intrinsic gas check, auth list processing.
-2. Auth list processing applies delegations (SetCode), bumps nonces
-   (SetNonce), credits refunds (AddRefund) for valid auth tuples.
-3. Main `evm.Call` executes tx body.
-4. If body reverts (REVERT opcode or out-of-gas):
-   - Inner call frame's state changes roll back via snapshot.
-   - But what about the auth list state changes from step 2?
+A type-4 transaction's processing order is fixed by EIP-7702:
 
-The S45 hypothesis: *Implementations may differ in (1) whether auth
-list state changes are wrapped in the inner-call snapshot (and thus
-revert) or treated as tx-level (and thus persist), or (2) the
-treatment of partial auth list failures.*
+1. **Pre-execution**: intrinsic gas check, balance check.
+2. **Sender nonce bump** (one).
+3. **Auth list processing** (item #135): for each tuple, apply
+   chain-id / nonce / signature checks, warm authority,
+   set code, bump authority's nonce, refund 12500 if authority
+   pre-existed.
+4. **Main `evm.Call`** executes the tx body.
+5. **Post-execution**: gas refund, fee accounting, receipts.
 
-**Consensus relevance**: divergent persistence semantics cause
-state-root divergence on every type-4 tx whose body reverts. With
-the auth-list refund (12500 per existing authority) being persisted
-or rolled back differently, gas accounting also diverges.
+Steps 2-3 happen at the **transaction** level — they are direct
+state writes to the world state, not enveloped in any
+EVM-call snapshot. Step 4 creates its own snapshot internally;
+if it reverts, only the inner frame's state changes are rolled
+back, **not** the auth-list changes from step 3.
+
+The research question covers (a) the ordering (auth list before
+inner call), (b) the persistence of auth-list changes through
+inner-frame reverts, (c) the persistence of the 12500 refund,
+and (d) the behaviour when the tx fails earlier (intrinsic gas,
+balance) — in which case auth-list processing must not have
+happened at all.
+
+Consensus relevance: divergent persistence semantics produce
+different post-tx world state on every type-4 tx whose body
+reverts → state-root mismatch. Refund-counter divergence
+produces different `gasUsed` → different receipts.
 
 ## Hypotheses
 
-- **H1.** All six process auth list BEFORE inner `evm.Call`.
-- **H2.** Auth list state changes (delegations, nonce bumps,
-  refunds) PERSIST through inner-frame revert.
-- **H3.** Sender's nonce bump happens BEFORE auth list processing
-  (per spec ordering — see #101 self-delegation audit).
-- **H4.** On full tx-level failure (e.g., intrinsic gas check fails
-  before any state change), no auth list processing happens.
+- **H1.** All six process the auth list **before** the inner
+  `evm.Call`.
+- **H2.** Auth-list state changes (delegations, nonce bumps,
+  refunds) **persist** through inner-frame revert.
+- **H3.** The sender's nonce bump happens **before** auth-list
+  processing (cross-cut with item #101's self-delegation
+  ordering).
+- **H4.** On full tx-level failure (e.g., intrinsic gas check
+  fails before any state write), the auth list is **not**
+  processed.
 
 ## Findings
 
-H1, H2, H3, H4 satisfied. **No divergence — auth list state
-persists through inner reverts.**
+### geth
 
-### geth (`core/state_transition.go:520-543`)
+`core/state_transition.go:520-545`:
 
 ```go
+if contractCreation {
+    ret, _, st.gasRemaining, vmerr = st.evm.Create(msg.From, msg.Data, st.gasRemaining, value)
 } else {
     // Increment the nonce for the next transaction.
     st.state.SetNonce(msg.From, st.state.GetNonce(msg.From)+1, tracing.NonceChangeEoACall)
@@ -59,7 +98,7 @@ persists through inner reverts.**
         }
     }
 
-    // Perform convenience warming of sender's delegation target.
+    // Perform convenience warming of sender's delegation target. …
     if addr, ok := types.ParseDelegation(st.state.GetCode(*msg.To)); ok {
         st.state.AddAddressToAccessList(addr)
     }
@@ -69,221 +108,294 @@ persists through inner reverts.**
 }
 ```
 
-Critical sequencing:
-1. **Line 523**: sender nonce bumped (tx-level state change). ✓ H3.
-2. **Lines 526-531**: auth list processed. Each `applyAuthorization`
-   performs direct state writes via `st.state.SetNonce`,
-   `st.state.SetCode`, `st.state.AddRefund`. These are TX-LEVEL state
-   changes (not inside any explicit snapshot for the inner call).
-3. **Line 543**: `st.evm.Call` executes tx body. This call creates
-   its own snapshot internally; if it reverts (vmerr), only the
-   inner-frame state rolls back.
+The sequence is unambiguous:
 
-✓ H2: auth list state PERSISTS through inner-call revert.
+1. **Line 524** — sender nonce bump (`st.state.SetNonce(msg.From, …)`).
+2. **Lines 527-532** — auth list processed via
+   `st.applyAuthorization(&auth)` for each tuple. Each call
+   performs direct `st.state.SetNonce` / `SetCode` / `AddRefund`
+   writes (see `core/state_transition.go:644+` for the
+   implementation).
+3. **Line 544** — `st.evm.Call`. The inner call's snapshot is
+   taken **inside** `evm.Call`, **after** all the auth-list
+   writes have already committed to `st.state`.
 
-The body's `evm.Call` does NOT envelop the auth list changes —
-they happened OUTSIDE its snapshot. ✓
+Inner revert rolls back only the inner snapshot. Auth list
+state survives. ✓ H1, H2, H3.
 
-### erigon (`execution/protocol/txn_executor.go:373-422`)
+H4 holds because the upstream intrinsic-gas / balance check
+(via `IntrinsicGas` and `buyGas`) runs **before** line 524 — if
+it fails, control returns before any state write.
+
+### besu
+
+besu's `MainnetTransactionProcessor` (the same one we audited at
+items #133, #135, #141) invokes `CodeDelegationProcessor.process`
+**before** the main message-frame execution. Each successful
+auth tuple writes via `worldUpdater.getAccount(...).{setCode,
+setNonce}` — direct writes against the parent worldUpdater, not
+enveloped in the message-frame snapshot.
+
+When the inner message frame reverts, only that frame's
+worldUpdater snapshot rolls back; the parent updater (which
+holds the auth-list changes) is unaffected. ✓ H1, H2, H3, H4.
+
+### erigon
+
+`execution/protocol/txn_executor.go:373-422` and parallel paths
+at `:545-589` and `:724-820`:
 
 ```go
+// In the tx execution path (lines 373-422):
 auths := msg.Authorizations()
 verifiedAuthorities, stateIgasRefund, err := st.verifyAuthorities(auths, contractCreation, rules.ChainID.String())
-// ... auth processing applies state changes inside verifyAuthorities ...
+// `verifyAuthorities` (line 724) iterates auth tuples and writes state
+// directly via st.state.SetNonce / SetCode and st.state.AddRefund.
 
-// ... intrinsic gas check ...
+// … intrinsic gas check, Prepare access list with authorities pre-warmed …
 
-// Prepare access list with authorities pre-warmed
 st.state.Prepare(rules, msg.From(), coinbase, msg.To(), vm.ActivePrecompiles(rules), accessTuples, verifiedAuthorities)
 
 // Main execution
 ret, st.gasRemaining, vmerr = st.evm.Call(sender, st.to(), st.data, st.gasRemaining, st.value, false)
 ```
 
-Same pattern: auth list processing in `verifyAuthorities` writes state
-DIRECTLY at tx level, before main `evm.Call`. Inner revert doesn't
-roll back. ✓ H1, H2.
+Same pattern: `verifyAuthorities` performs direct tx-level state
+writes; the main `evm.Call` opens its own internal snapshot
+that doesn't envelop them. ✓ H1, H2, H3, H4.
 
-### besu (`mainnet/MainnetTransactionProcessor.java` +
-`mainnet/CodeDelegationProcessor.java`)
+### revm
 
-besu's `MainnetTransactionProcessor` invokes `CodeDelegationProcessor`
-to apply auth tuples BEFORE the main message frame execution.
-`CodeDelegationProcessor.process` directly modifies world state via
-`worldUpdater` — outside the message frame snapshot.
-
-When the inner message frame reverts (per `MessageProcessor`), only
-the message frame's worldUpdater snapshot rolls back. The
-delegation processor's changes were committed to the parent updater
-already.
-
-✓ H1, H2.
-
-### nethermind (`Nethermind.Evm/TransactionProcessing/TransactionProcessor.cs:217-225`)
-
-```csharp
-int delegationRefunds = (!spec.IsEip7702Enabled || !tx.HasAuthorizationList) ? 0 : ProcessDelegations(tx, spec, accessTracker);
-// ... processes delegations to world state ...
-
-// Execute EVM
-int statusCode = !tracer.IsTracingInstructions ?
-    ExecuteEvmCall<OffFlag>(tx, header, spec, tracer, opts, delegationRefunds, intrinsicGas, accessTracker, gasAvailable, env, out TransactionSubstate substate, out GasConsumed spentGas) :
-    ExecuteEvmCall<OnFlag>(tx, header, spec, tracer, opts, delegationRefunds, intrinsicGas, accessTracker, gasAvailable, env, out substate, out spentGas);
-```
-
-`ProcessDelegations` writes to `WorldState` directly. `ExecuteEvmCall`
-creates its own snapshot internally. ✓ H1, H2.
-
-### ethrex (`crates/vm/levm/src/utils.rs:285+ process_set_code_authorizations`)
-
-Auth list iterated before main execution. State changes applied via
-`db.get_account_mut`. Inner execution snapshot doesn't envelop these.
-✓ H1, H2.
-
-### revm (`crates/handler/src/pre_execution.rs:228-278 apply_auth_list`)
+`crates/handler/src/pre_execution.rs:240-303` (`apply_auth_list`,
+audited in detail in item #135):
 
 ```rust
 for authorization in auth_list {
-    // ... validations ...
+    // … chain-id / nonce / signature checks …
+
+    // 4. Add `authority` to `accessed_addresses` (warming + load).
     let mut authority_acc = journal.load_account_with_code_mut(authority)?;
-    // ... apply delegation directly ...
+
+    // … step 5/6 checks …
+
+    // 7. Refund accounting (`refunded_accounts += 1`).
+
+    // 8. Set the code of `authority` to `0xef0100 || address`.
+    // 9. Increase the nonce of `authority` by one.
     authority_acc.delegate(authorization.address());
 }
 ```
 
-Auth list applied via `journal_mut` BEFORE main execution. The journal
-records each change, but the inner execution starts AFTER auth list
-is fully applied. Inner revert rolls back only the inner-call
-journal entries, not the auth list entries.
+The loop runs **before** the main execution dispatch. Each
+`authority_acc.delegate(...)` writes through the journal at the
+**outer** frame level. When the main call later opens a child
+journal frame and reverts, only the child frame's entries are
+unwound — the outer-frame auth-list entries persist. The
+`refunded_accounts` accumulator is added to the global refund
+counter at the end of pre-execution. ✓ H1, H2, H3, H4.
 
-Actually wait — let me think about this more carefully for revm.
-revm's journal records ALL state changes including auth list. On a
-full tx revert (gas exhausted), the journal might roll back
-EVERYTHING including auth list... but the spec says auth list
-changes persist.
+### ethrex
 
-Actually no — even revm's journal handles this correctly. The auth
-list changes are committed before the main call; the main call's
-reverts only roll back changes recorded during the call.
+`crates/vm/levm/src/utils.rs:280-320` (`eip7702_set_access_code`,
+audited in item #135):
 
-For full-tx success/failure: tx success commits everything; tx
-failure (OOG) only rolls back changes from EVM execution, not
-pre-execution. The sender's nonce bump and auth list changes
-persist.
+```rust
+for auth_tuple in self.tx.authorization_list().cloned().unwrap_or_default() {
+    // … chain-id / nonce / signature checks …
 
-✓ H1, H2.
+    // 4. Add authority to accessed_addresses.
+    self.substate.add_accessed_address(authority_address);
+
+    // 5/6. Verify code and nonce …
+
+    // 7. Refund (REFUND_AUTH_PER_EXISTING_ACCOUNT) → refunded_gas accumulator.
+
+    // 8. Set the code of authority to be 0xef0100 || address.
+    let delegation_bytes = [&SET_CODE_DELEGATION_BYTES[..], auth_tuple.address.as_bytes()];
+    // … self.db.get_account_mut(authority_address)?.info.code_hash = …;
+    // … bump nonce …
+}
+```
+
+The loop modifies state via `self.db.get_account_mut(...)`
+directly. The main call frame is established later (see
+`vm.rs:770+` `initial_accessed_addresses` setup followed by the
+call dispatch). Inner-call snapshot doesn't envelop the auth
+writes. ✓ H1, H2, H3, H4.
+
+### nethermind
+
+`Nethermind.Evm/TransactionProcessing/TransactionProcessor.cs:186-196`:
+
+```csharp
+int delegationRefunds = !spec.IsEip7702Enabled || !tx.HasAuthorizationList
+    ? 0
+    : ProcessDelegations(tx, spec, accessTracker);
+
+// EIP-8037 plumbing (Amsterdam-only)
+Apply8037DelegationRefunds(spec, in intrinsicGas, ref gasAvailable, ref delegationRefunds);
+
+int statusCode = !tracer.IsTracingInstructions
+    ? ExecuteEvmCall<OffFlag>(tx, header, spec, tracer, opts, delegationRefunds, intrinsicGas, accessTracker, gasAvailable, env, out TransactionSubstate substate, out GasConsumed spentGas)
+    : ExecuteEvmCall<OnFlag>(tx, header, spec, tracer, opts, delegationRefunds, intrinsicGas, accessTracker, gasAvailable, env, out substate, out spentGas);
+```
+
+`ProcessDelegations` writes directly to `WorldState` via
+`AddToBalance` / `IncrementNonce` / `InsertCode` calls — outside
+any snapshot. `ExecuteEvmCall` then takes its own snapshot
+internally. The `delegationRefunds` count threads through to the
+gas accounting at end-of-tx. ✓ H1, H2, H3, H4.
 
 ## Cross-reference table
 
-| Client | Auth list pre-execution | Inner-revert persists? | Refund persists? |
-|---|---|---|---|
-| revm/reth | ✓ via `apply_auth_list` | ✓ | ✓ |
-| geth | ✓ via `applyAuthorization` loop | ✓ | ✓ |
-| erigon | ✓ via `verifyAuthorities` | ✓ | ✓ |
-| besu | ✓ via `CodeDelegationProcessor.process` | ✓ | ✓ |
-| nethermind | ✓ via `ProcessDelegations` | ✓ | ✓ |
-| ethrex | ✓ via `process_set_code_authorizations` | ✓ | ✓ |
+| Client | Auth list runs **before** inner call | Inner-revert persists auth state | Refund persists | Sender nonce bumped first | No auth list on intrinsic-gas failure |
+|---|---|---|---|---|---|
+| geth       | ✓ `state_transition.go:524-532` (nonce bump → `applyAuthorization` loop → `evm.Call` at `:544`) | ✓ direct `st.state.SetNonce`/`SetCode`/`AddRefund` outside `evm.Call` snapshot | ✓ via global `refund` counter | ✓ line 524 (cross-cut #101) | ✓ `IntrinsicGas`/`buyGas` runs upstream |
+| besu       | ✓ `CodeDelegationProcessor.process` before `MessageProcessor.process` | ✓ writes via parent `worldUpdater`, not enveloped by message-frame snapshot | ✓ via `delegateCodeGasRefund` (item #133) | ✓ sender nonce bumped at start of tx processor | ✓ intrinsic check upstream |
+| erigon     | ✓ `verifyAuthorities` before `Prepare` and `evm.Call` | ✓ direct `st.state.SetNonce`/`SetCode` writes | ✓ `stateIgasRefund` accumulated and applied at end-of-tx | ✓ nonce bump in `applyTransaction` | ✓ |
+| revm       | ✓ `apply_auth_list` in `pre_execution` before main dispatch | ✓ outer-frame journal entries persist past inner-frame revert | ✓ `refunded_accounts` counter | ✓ caller nonce bump in pre_execution | ✓ |
+| ethrex     | ✓ `eip7702_set_access_code` before main call frame | ✓ `self.db.get_account_mut(authority).delegate(...)` outside frame snapshot | ✓ `refunded_gas` (12500 per existing) | ✓ sender nonce bump at start | ✓ |
+| nethermind | ✓ `ProcessDelegations` at `TransactionProcessor.cs:186` before `ExecuteEvmCall` at `:195` | ✓ `WorldState` direct writes | ✓ `delegationRefunds` threaded into `ExecuteEvmCall` | ✓ | ✓ |
 
-All six uniformly persist auth list state changes through inner
-reverts.
+All six observe identical persistence semantics: auth-list
+changes survive inner-frame reverts; intrinsic-gas / balance
+failures abort the tx before any auth-list write.
 
-## The "weird corner" scenario
+### The "deliberate paymaster corner"
 
-Consider:
-1. User pays for a type-4 tx with auth list [(A→B, valid)].
-2. Body execution: tx attempts to do something that REVERTs (e.g.,
-   `assert(false)`).
-3. Result:
-   - Sender's nonce: bumped (persists).
-   - Sender's balance: gas fee deducted (persists).
-   - A's delegation: APPLIED (B now A's target). PERSISTS.
-   - A's nonce: BUMPED. PERSISTS.
-   - Refund of 12500 (if A existed): CREDITED to refund counter.
-     PERSISTS, applied to gasUsed reduction.
-   - Body's state changes: ALL REVERTED.
+A user submits a type-4 tx with auth list `[(A → B, valid)]`
+where the body intentionally reverts (e.g.
+`assert(false)`). Result:
 
-So the user pays for the tx, gets nothing executed, but **A is now
-delegated to B**. This is intentional per EIP-7702 — the
-auth processing is a guaranteed side-effect of paying for the tx,
-even if the body fails.
+- Sender nonce: bumped → persists.
+- Sender balance: gas fee deducted → persists.
+- Authority A's code: set to `0xef0100 || B` → persists.
+- Authority A's nonce: bumped → persists.
+- Refund of 12500 (if A pre-existed): credited to global refund
+  counter → persists, applied to `gasUsed` reduction.
+- Body's state changes: **all reverted** by inner-frame
+  snapshot rollback.
 
-This is potentially a weird UX corner — paymaster relationships
-might exploit this. If a paymaster's body always reverts but their
-auth list always succeeds, the paymaster pays for delegation
-applications without ever executing user logic.
+The user pays for the tx, gets nothing-of-value executed in the
+body, but **A is now delegated to B**. This is intentional per
+EIP-7702: the auth processing is a guaranteed side-effect of
+paying for the tx. Paymaster patterns can exploit this — the
+paymaster pays gas for delegation applications without committing
+to executing user logic.
 
-## Cross-cuts
+### Cross-cuts with prior audits
 
-### with #84 (TLOAD/TSTORE nested-revert)
+- **Item #84 (TLOAD/TSTORE nested-revert)**: transient storage
+  persists across nested reverts within a tx but is reset at
+  tx-level end. Auth list is "pre-execution state", not tx-level
+  ephemeral — analogous to the sender's nonce bump.
+- **Item #101 (self-delegation nonce ordering)**: confirmed
+  sender nonce is bumped **before** auth-list processing, so
+  a self-delegation auth's nonce check is against `sender.nonce
+  + 1`. This audit verifies the same ordering through the
+  revert path.
+- **Item #109 (CREATE-as-type-4)**: type-4 txs cannot be
+  contract-creation txs (rejected at admission). So the
+  `contractCreation` branch in geth's code never coexists with
+  auth-list processing — visible in the structure of
+  `state_transition.go:520-544` (the auth-list code is only in
+  the `else` branch).
+- **Item #113 (multi-auth-same-authority)**: idempotent re-add
+  of the warming on duplicates. Each duplicate's nonce check
+  is against the post-bump value, so all duplicates fail except
+  one (per #113's audit). The persistence semantics are the
+  same regardless of how many auths apply.
+- **Item #133 (`PER_AUTH_BASE_COST` / refund)**: the 12500
+  refund per existing authority is a global-refund-counter
+  increment that persists through inner reverts.
+- **Item #135 (auth warming)**: the warming side-effect of
+  step 4 (adding to `accessed_addresses`) is analogous —
+  also persists. This audit (#145) is the cross-class
+  verification that all the auth-list side-effects (warming,
+  nonce bump, code set, refund credit) compose with the
+  inner-revert semantics correctly.
 
-Transient storage in #84: per-tx state, persists across nested
-reverts within a tx, REVERTED on full tx-level failure.
+## Empirical tests
 
-But auth list is "pre-execution state" — analogous to sender nonce
-bump. Persists through inner reverts AND through full tx execution
-revert. (However, full tx-level failure like intrinsic gas check
-prevents auth list processing entirely.)
+### F1 — Mainline canonical
 
-### with #133 (PER_AUTH_BASE_COST refund)
+- **F1.1** *(priority — type-4 tx with valid auth list, body
+  reverts)*.
+  - **Pre-state:** Authority `A` exists with nonce 0; sender
+    has gas budget.
+  - **Trigger:** Type-4 tx with `[(A → B, nonce=0)]`; body
+    invokes a contract that calls `REVERT`.
+  - **Per-client expected outcome:** After the tx, `A.code =
+    0xef0100 || B`; `A.nonce = 1`; refund counter incremented
+    by 12500 (since `A` exists). Body's state changes
+    rolled back.
+  - **Divergence claim:** none expected — strongest H2 / H3 test.
 
-Per #133, refund of 12500 per existing-authority is added to the
-global refund counter. The refund counter contributes to gasUsed
-reduction at end-of-tx. If body reverts, the refund counter is
-preserved (auth list refund still applies to the tx's reduced
-gasUsed).
+- **F1.2** *(priority — same as F1.1 but body OOGs)*.
+  Same expected behaviour. Failure mode is `OutOfGas`
+  instead of `Revert`; the inner-frame snapshot rollback is
+  identical.
 
-This means: a reverting type-4 tx with auth list still gets the
-refund credited, reducing the user's effective gas cost.
+### F2 — Adversarial probes
 
-### with #101 (self-delegation nonce ordering)
+- **F2.1** *(priority — intrinsic gas failure)*.
+  - **Pre-state:** Authority `A` exists. Sender has very low
+    gas balance.
+  - **Trigger:** Type-4 tx with auth list whose intrinsic gas
+    cost (`21000 + 25000 · len(authList) + …`) exceeds
+    sender balance.
+  - **Per-client expected outcome:** Tx rejected at admission;
+    **no** state changes (no nonce bump, no auth processing,
+    no code set on `A`).
+  - **Divergence claim:** none expected — verifies H4. The
+    failure-before-write boundary.
 
-Per #101, sender nonce is bumped BEFORE auth list processing. So
-self-delegation auth has nonce check against `sender.nonce + 1`.
-This sequence is preserved regardless of body revert.
+- **F2.2** *(type-4 tx with all auths invalid, body reverts)*.
+  Auth list signatures all wrong. Sender's nonce still bumped
+  (line 524 of geth). Authority `A` not warmed, not delegated,
+  no refund (item #135's "no warming on recovery failure"
+  guarantee). Body reverts → its state changes rolled back.
+  Net: only sender nonce + gas fee persist.
 
-## Fuzzing vectors
-
-### T1 — Mainline canonical
-
-- **T1.1 (priority — type-4 tx with valid auth list, body REVERTs).**
-  Expected: A delegated to B (persists), refund 12500 credited
-  (persists), inner state changes reverted.
-
-- **T1.2 (priority — type-4 tx with valid auth list, body OOGs).**
-  Same as T1.1 but failure mode is OOG instead of REVERT. Same
-  expected behavior (auth list persists).
-
-### T2 — Adversarial probes
-
-- **T2.1 (priority — type-4 tx where intrinsic gas check fails).**
-  Expected: NO auth list processing (failed before). Auth list
-  state changes do NOT apply. Different from body revert.
-
-- **T2.2 (priority — type-4 tx with auth list but invalid signature
-  on every auth).** Expected: auth list iterated but no auths apply
-  (recovery fails). Sender nonce still bumped.
+- **F2.3** *(type-4 tx with mixed-validity auth list, body
+  reverts)*. Auth list `[(A, valid), (B, invalid sig), (C,
+  valid)]`. After tx: `A` and `C` are delegated and warmed
+  (auth-list iteration applied them); `B` is untouched (item
+  #135 — recovery failed). Body reverts → its state changes
+  rolled back; the partial auth-list state persists.
 
 ## Conclusion
 
-**Hypothesis disconfirmed.** All six clients implement uniform
-"auth list state persists through inner-frame revert" semantics.
+**Hypothesis disconfirmed across H1–H4.** All six clients
+implement uniform "auth list state persists through inner-frame
+revert" semantics:
 
-The auth list is processed pre-execution as part of tx-level state
-changes, alongside the sender's nonce bump. These changes are
-NOT enveloped by the main `evm.Call`'s snapshot, so they survive
-inner reverts.
+- Auth list runs **pre-execution**, in tx-level scope.
+- Sender nonce is bumped **first** (cross-cut with item #101).
+- Each successful auth tuple writes state directly to the
+  world state via the per-client primitive
+  (`SetNonce`/`SetCode`/`AddRefund` for geth/erigon, journal
+  delegation for revm, `worldUpdater` for besu, `WorldState`
+  for nethermind, `db.get_account_mut().delegate()` for
+  ethrex).
+- The main `evm.Call`'s inner snapshot does **not** envelop
+  these writes; an inner revert rolls back only the inner
+  state changes.
+- An upstream tx-level failure (intrinsic gas, balance) aborts
+  before any auth-list write — no partial state is left behind.
 
-This is **intentional per EIP-7702**: the user paying for the tx
-gets their delegation applied as a guaranteed side-effect, even if
-the body fails. Enables paymaster patterns where the paymaster's
-purpose is purely to apply delegations, not to execute user logic.
+This is intentional per EIP-7702: the auth processing is a
+guaranteed side-effect of paying for the tx, even if the body
+fails. It enables paymaster patterns where the paymaster's
+purpose is purely to apply delegations, not to execute user
+logic.
 
-Cross-cuts with #84, #101, #133, #135 all consistent.
+Cross-cuts with #84 (TLOAD revert), #101 (self-delegation
+ordering), #109 (CREATE-as-type-4), #113 (multi-auth), #133
+(refund), and #135 (auth warming) all consistent. No code
+changes warranted.
 
-No code changes warranted.
-
-## Adjacent untouched Prague-active consensus paths
-
-1. **EIP-3675 difficulty=0 nonce=0 ommers-empty enforcement**.
-2. **Tx-pool blob admission cap** — proposer-side.
-3. **secp256k1 curve edge cases** — out of pure consensus.
+Priority fuzz target F1.1 (auth list with body revert) is the
+canonical end-to-end test. F2.1 (intrinsic gas failure) verifies
+the H4 boundary — the auth list must **not** be touched if the
+tx fails admission.
