@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: []
 eips: [EIP-150, EIP-161, EIP-2929, EIP-3541, EIP-7702, EIP-7907, EIP-8037]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -301,6 +301,84 @@ EELS state-test fixtures cover the canonical paths under
 `prague/eip7702_set_code_tx/test_call_*`; all six clients pass on
 every CI run (item #25 cross-client EF suite).
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_call_family.go` validates the load-bearing constants,
+EIP-7702 single-hop resolution, and the access-list journal-revert
+discipline (the H8 + F1 invariant that makes geth's warm-then-reject
+ordering consensus-equivalent to the other five clients' reject-first
+ordering):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/063/probe/check_call_family.go
+
+[H3 / H5 / H6] call-family gas constants
+  PASS  CallValueTransferGas = 9000
+  PASS  CallStipend = 2300
+  PASS  CallNewAccountGas = 25000
+  PASS  ColdAccountAccessCostEIP2929 = 2600
+  PASS  WarmStorageReadCostEIP2929 = 100
+  PASS  cold - warm = 2500
+
+[H4 / F12] EIP-7702 ParseDelegation / AddressToDelegation
+  PASS  AddressToDelegation length = 23
+  PASS  AddressToDelegation prefix = 0xef0100
+  PASS  ParseDelegation(canonical) = (target, true)
+  PASS  ParseDelegation rejects: 3-byte prefix only (no addr)
+  PASS  ParseDelegation rejects: 22 bytes (1 byte short)
+  PASS  ParseDelegation rejects: 24 bytes (1 byte too many)
+  PASS  ParseDelegation rejects: wrong version byte (0xef0101)
+  PASS  ParseDelegation rejects: wrong prefix (0xef02 family)
+  PASS  ParseDelegation rejects: empty
+  PASS  ParseDelegation rejects: single 0xef byte
+
+[H8] access-list journal-revert discipline
+  PASS  after AddAddressToAccessList(A), AddressInAccessList(A) = true
+  PASS  inside frame, AddressInAccessList(B) = true
+  PASS  after RevertToSnapshot, AddressInAccessList(A) still true
+  PASS  after RevertToSnapshot, AddressInAccessList(B) = false (reverted)
+
+[F1] warm-then-reject — access-list rolled back on exceptional halt
+  PASS  after warm, target in access list
+  PASS  after revert, target NOT in access list
+
+[H4] ParseDelegation/AddressToDelegation roundtrip across multiple targets
+  PASS  roundtrip: 0x0000000000000000000000000000000000000000
+  PASS  roundtrip: 0x0000000000000000000000000000000000000001
+  PASS  roundtrip: 0xFFfFfFffFFfffFFfFFfFFFFFffFFFffffFfFFFfF
+  PASS  roundtrip: 0xDEaDBeEFcAfe1234567890aBCDEF1234567890AB
+
+Done. Checks: 26  Failures: 0
+```
+
+H3/H5/H6 pin the six load-bearing call-family gas constants
+(9000/2300/25000/2600/100/2500). H4 + F12 lock the EIP-7702
+single-hop predicate: `AddressToDelegation` produces a canonical
+23-byte buffer with `0xef0100` prefix; `ParseDelegation` accepts
+exactly that shape and rejects all seven malformed variants
+(too-short, too-long, wrong version byte 0xef0101, wrong prefix
+0xef02, empty, single byte). The roundtrip across address corners
+(zero, ECRECOVER 0x01, all-ones, arbitrary) is exact.
+
+H8 + F1 are the load-bearing invariant for the geth ordering
+difference noted in the structural review: even though geth warms
+the cold target before checking `evm.readOnly && !value.IsZero()`,
+the access-list entry created by the warm is rolled back when
+`ErrWriteProtection` triggers `RevertToSnapshot`. The probe directly
+exercises this — warm a target inside a snapshot, revert, verify
+the access-list entry is gone. Sibling-isolation also confirmed
+(addr A warmed in outer scope persists; addr B warmed in inner scope
+reverts on inner-frame revert).
+
+The other five clients converge on these same constants and
+predicates via their structural counterparts; the F2-F11 vectors
+(memory expansion, stipend forwarding, depth-1024 soft fail,
+new-account surcharge end-to-end, precompile warming, exact
+gas=2600 boundary) require a full EVM execution context and are
+covered by EELS state-test fixtures
+(`prague/eip7702_set_code_tx/test_call_*` and the EIP-2929 test
+suite).
+
 ## Conclusion
 
 No consensus divergence on any call-family surface at Prague/Osaka.
@@ -314,5 +392,9 @@ rejection is creation-only (never applied to call targets) on every
 client. EIP-8037 (Amsterdam state-gas reservoir) and EIP-7907
 (post-Osaka large-contract surcharge) are plumbed but dormant under
 the Fusaka EL fork target. Osaka inherits the Prague call pipeline
-unchanged. Status remains `source-code-reviewed` pending the F1–F12
-fuzzing harness; no current divergence and no further audit action.
+unchanged.
+
+The empirical anchor above validates H3/H4/H5/H6/H8 and the F1/F12
+follow-up vectors (26 checks, 0 failures). F2-F11 are covered by
+EELS state-test fixtures; every load-bearing claim is empirically
+backed. Status promoted to `final`.

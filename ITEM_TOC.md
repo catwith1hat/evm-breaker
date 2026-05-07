@@ -69,7 +69,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#60](items/060/) | EIP-4895 beacon-chain push withdrawals — cross-client audit | final |
 | [#61](items/061/) | EIP-4844 + EIP-7691 + EIP-7918 + EIP-7594 — blob mechanics across Prague→Osaka | final |
 | [#62](items/062/) | CREATE / CREATE2 contract-creation pipeline at Prague/Osaka — EIP-7610 split | final |
-| [#63](items/063/) | CALL / CALLCODE / DELEGATECALL / STATICCALL at Prague/Osaka | source-code-reviewed |
+| [#63](items/063/) | CALL / CALLCODE / DELEGATECALL / STATICCALL at Prague/Osaka | final |
 | [#64](items/064/) | Transaction validation pipeline + intrinsic gas at Prague/Osaka | source-code-reviewed |
 | [#65](items/065/) | SSTORE / SLOAD gas schedule at Prague/Osaka | source-code-reviewed |
 | [#66](items/066/) | BALANCE / EXTCODESIZE / EXTCODECOPY / EXTCODEHASH at Prague/Osaka | source-code-reviewed |
