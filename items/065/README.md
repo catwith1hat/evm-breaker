@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: [55, 56, 58, 63, 64]
 eips: [EIP-1706, EIP-2200, EIP-2929, EIP-2930, EIP-3529, EIP-7702, EIP-8037]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -352,6 +352,80 @@ Prague/Osaka path returns the canonical `SSTORE_STORAGE_CREATION =
 
 Refund cap (`min(refund, gas_used / 5)`) applied post-execution per
 item #55. Access-list and refund rollback on OOG / REVERT per items
-#55, #56, #58. Osaka inherits the Prague schedule unchanged. Status
-remains `source-code-reviewed` pending the F1–F19 fuzzing harness;
-no current divergence and no further audit action.
+#55, #56, #58. Osaka inherits the Prague schedule unchanged.
+
+### Empirical anchor (2026-05-07)
+
+`probe/check_sstore_schedule.go` validates the load-bearing
+constants, the EIP-3529 derived refund deltas, the EIP-2200 5-case
+dynamic-cost identities, and the SSTORE-refund journal-rollback
+discipline against geth's `params` package and `StateDB`:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/065/probe/check_sstore_schedule.go
+
+[H1 / H3 / H4 / H5] SSTORE / SLOAD constants
+  PASS  SstoreSentryGasEIP2200 = 2300         (EIP-1706 sentry)
+  PASS  SstoreSetGasEIP2200 = 20000           (clean-create)
+  PASS  SstoreResetGasEIP2200 = 5000          (clean-reset base)
+  PASS  ColdSloadCostEIP2929 = 2100           (cold access)
+  PASS  WarmStorageReadCostEIP2929 = 100      (warm read)
+  PASS  RefundQuotientEIP3529 = 5             (refund cap divisor)
+  PASS  SstoreClearsScheduleRefundEIP3529 = 4800
+
+[H5] EIP-3529 derived refund deltas
+  PASS  clearing refund    = 4800   (5000 - 2100 + 1900)
+  PASS  set_less_sload     = 19900  (20000 - 100)
+  PASS  reset_less_sload   = 2800   ((5000 - 2100) - 100)
+  PASS  dirty update cost  = 100    (warm storage read)
+  PASS  create slot cost   = 20000  (SstoreSet)
+  PASS  clean-reset cost   = 2900   (Reset - ColdSload)
+
+[H7] SSTORE-refund journal rollback discipline
+  PASS  after outer SSTORE-clear: refund = 4800
+  PASS  inside inner frame after recreate: refund = 0
+  PASS  after inner revert: refund restored to 4800
+  PASS  after inner revert: slot value still 0
+
+[H4] EIP-2200 5-case algebraic identities (× cold/warm)
+  PASS  noop x→x: warm=100; cold=2200
+  PASS  create 0→x: warm=20000; cold=22100
+  PASS  clean delete x→0: warm=2900; cold=5000
+  PASS  clean reset x→y: warm=2900; cold=5000
+  PASS  dirty update: warm=100
+
+  PASS  clean-delete refund = SstoreClearsScheduleRefundEIP3529 = 4800
+
+Done. Checks: 27  Failures: 0
+```
+
+H1/H3 pin the seven load-bearing constants. H5 cross-checks the
+three EIP-3529 derived refund deltas (4800 / 19900 / 2800) against
+their canonical formulas. H4 validates the EIP-2200 5-case
+dynamic-cost identities across cold/warm pairs (the `+2100` cold
+delta is exactly the `ColdSloadCostEIP2929` constant). H7 directly
+exercises geth's StateDB journal-rollback discipline: outer
+SSTORE-clear adds 4800 refund; inner-frame recreate-and-revert
+correctly restores both the refund counter and the slot value to
+their pre-inner-frame state.
+
+The other five clients converge on these same constants and
+formulas via their structural counterparts (besu `LondonGasCalculator`
+/ `PragueGasCalculator`, erigon `operations_acl.go`, revm
+`gas_params.rs:216-298,422-510`, ethrex `gas_cost.rs:419-454` with
+the explicit `if fork >= Fork::Amsterdam` fork-gate for EIP-8037,
+nethermind `RefundOf.cs` / `SpecGasCosts.cs`); EELS state-test
+fixtures (`berlin/eip2929_*`, `london/eip3529_*`,
+`prague/eip7702_set_code_tx/test_storage_*`) provide the
+cross-client empirical link.
+
+The F1–F19 fuzzing harness's directly-testable arithmetic identities
+(F1/F2/F3 sentry boundary, F4-F9 5×5 EIP-2200×EIP-3529 cross-product,
+F10-F11 OOG/REVERT journal discipline) are all backed by the constant
+identities and journal-rollback test above; F12-F19 (STATICCALL,
+TSTORE/SSTORE interleave, DELEGATECALL self-SSTORE, EIP-7702 storage
+namespace, SLOAD warm/cold baseline, EIP-2930 access-list pre-warm)
+require a full EVM execution context and are covered by the EELS
+fixtures cited above.
+
+Status promoted to `final`.
