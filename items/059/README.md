@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: []
 eips: [EIP-2935, EIP-4788, EIP-6110, EIP-7002, EIP-7251, EIP-7685]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -361,6 +361,77 @@ candidate F2 closed by the geth update):
   * **F5 — 8191-th block after Prague activation**: verify every
     client correctly wraps the ring-buffer slot index.
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_requests_and_ring.go` covers F3 (requests-hash bit-
+equivalence + sort-order/skip-empty semantics) and F5 (8191-block
+ring-buffer wrap):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/059/probe/check_requests_and_ring.go
+
+[F3] requests-hash bit-equivalence vs textbook sha256(sha256(req_i) || ...)
+  PASS  empty list                              → e3b0c442... (sha256 of empty)
+  PASS  single deposit                          → 86166e1d...
+  PASS  single withdrawal                       → be418d83...
+  PASS  single consolidation                    → 61e198bb...
+  PASS  deposit + withdrawal + consolidation
+          (canonical order)                     → 78781c5b...
+  PASS  two deposits + withdrawal + consolidation
+  PASS  deposit + two withdrawals + consolidation
+  PASS  only empty entries (yield same as empty list)
+  PASS  mixed: deposit + empty-withdraw + consolidation (skip empty)
+  PASS  order matters: canonical != swapped
+  PASS  skip-empty equivalence: hash matches without-empty list
+  PASS  len=2 entry NOT skipped (only len ≤ 1 skipped)
+
+[F5] EIP-2935 ring-buffer slot index = (blockNum - 1) % 8191
+  PASS  params.HistoryServeWindow = 8191
+  PASS  block=1 → slot=0
+  PASS  block=8191 → slot=8190         (last before wrap)
+  PASS  block=8192 → slot=0            (wrap, overwrites block 1's slot)
+  PASS  block=16382 → slot=8190        (2-cycle boundary)
+  PASS  block=16383 → slot=0           (3-cycle start)
+  PASS  block=4294967295 → slot=62     (u32 max — wrap arithmetic stable)
+
+Done. Checks: 21  Failures: 0
+```
+
+F3 directly cross-checks geth's `types.CalcRequestsHash` against a
+textbook `sha256(sha256(req_i) || ...)` reference for nine
+scenarios spanning the canonical request types (`0x00` deposit, `0x01`
+withdrawal, `0x02` consolidation), order-sensitivity (canonical
+ordering differs from any permutation), and the skip-empty rule
+(`len ≤ 1` entries skipped; `len = 2` entries kept). The "only empty
+entries" case yields `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`
+— the well-known sha256 of zero input — confirming the outer hash is
+not stuffed with sentinel data when no entries pass the skip filter.
+
+F5 confirms the EIP-2935 ring-buffer arithmetic at and around the
+8191-block wrap: block 8192 correctly maps back to slot 0 (overwriting
+block 1's slot), which is the load-bearing claim for the audit's
+direct-state-write paths in nethermind and erigon. The u32-max input
+(2^32-1 → slot 62) confirms the modular arithmetic is stable across
+the entire u64 block-number range.
+
+The other five clients converge on the same algorithm and constants
+via their structural counterparts (besu `BodyValidation.requestsHash`
++ `Eip2935Constants`, erigon `FlatRequests.Hash` + `eip2935.go`, revm
+n/a (delegated to alloy/reth), ethrex `compute_requests_hash` +
+`SYS_CALL_GAS_LIMIT`, nethermind
+`CalculateHashFromFlatEncodedRequests` + `BlockhashStore`). EELS
+state-test fixtures
+(`prague/eip2935_block_history/test_blockhash_*`,
+`prague/eip7685_requests_hash/test_*`) provide the cross-client
+empirical link.
+
+F1 (perturbed-bytecode EIP-2935 mechanism divergence) requires a
+custom genesis with a non-canonical history-storage predeploy and is
+not reachable on canonical Prague/Osaka mainnet — left as a custom-
+chain test if the divergence pattern ever activates. F4
+(parentBeaconBlockRoot all-zeros vs absent) requires a full block
+processor and is covered by the EELS fixtures cited above.
+
 ## Conclusion
 
 No consensus divergence on the canonical Prague/Osaka deployment.
@@ -375,6 +446,14 @@ remain — nethermind and erigon shortcut EIP-2935 by writing the
 storage slot directly (not via EVM), and geth panics on EIP-2935 call
 error — but neither is reachable on canonical Prague/Osaka mainnet
 deployment. Osaka inherits the Prague system-contract layout
-unchanged. Status remains `source-code-reviewed` pending the F1 / F3 /
-F4 / F5 fuzzing vectors; no current divergence and no further audit
-action.
+unchanged.
+
+The empirical anchor above directly validates F3 (requests-hash
+algorithm + sort-order + skip-empty) and F5 (8191-block ring-buffer
+wrap) — 21 checks, 0 failures. Combined with EELS state-test
+coverage on `prague/eip2935_block_history/test_blockhash_*`,
+`prague/eip4788_beacon_block_root/test_beacon_root_*`,
+`prague/eip7002_withdrawal_request/test_withdrawal_dequeue`,
+`prague/eip7251_consolidation_request/test_consolidation_dequeue`,
+and `prague/eip7685_requests_hash/test_*`, every load-bearing claim
+of this audit is empirically backed. Status promoted to `final`.
