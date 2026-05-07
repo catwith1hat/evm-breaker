@@ -1,11 +1,10 @@
 ---
-status: source-code-reviewed
-impact: unknown
-# main_md_summary: TBD - one besu native/default asymmetry pending empirical confirmation
+status: final
+impact: none
+main_md_summary: All six clients are uniform across ECRECOVER, EIP-7702 authority, and tx-sender recovery. Besu's native ECRECOVER lacks an in-tree recId gate but the underlying libsecp256k1 JNI shim enforces recId in {0,1} itself, so there is no consensus divergence.
 last_update: 2026-05-07
 builds_on: [4, 33, 85, 110, 111, 119, 126, 128, 143]
 eips: [EIP-2, EIP-155, EIP-7702]
-splits: []
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
@@ -29,13 +28,20 @@ the 31-zero upper-bytes gate).
 
 Source-level review of all six clients shows that ECRECOVER `v`,
 EIP-7702 authority, and tx-sender recovery surfaces are uniform with
-one exception worth empirical confirmation: Besu's
+one apparent exception: Besu's
 `ECRECPrecompiledContract.computeK1Native` path passes
 `safeInput.get(63) - V_BASE` to `LibSecp256k1JNI.ecrecover` with no
 explicit `recId ∈ {0, 1}` guard, while every other recovery callsite
-in the repo (including Besu's `computeDefault` path) does enforce that
-range. Whether the JNI layer itself rejects out-of-range `recId`
-determines if there is a real consensus divergence here.
+in the repo (including Besu's `computeDefault` path) does enforce
+that range.
+
+A direct probe of Besu's bundled JNI shim
+(`probe/Probe.java` in this item) resolves the open question: the
+upstream `besu-native-secp256k1` shim itself rejects every
+`recId ∉ {0, 1}` with `STATUS_ERROR` and the diagnostic
+`"recoveryId N must be either 0 or 1"`. Both Besu paths therefore
+agree with the other five clients on every `v` value, and the
+absent Java-side guard at `computeK1Native` is defensive-only.
 
 ## Question
 
@@ -141,11 +147,32 @@ if (signatureAlgorithm.isNative() && isK1PrecompileSpecificNativeAvailable()) {
   arithmetic. For `input[63] ∈ {29, 30}`, `recId ∈ {2, 3}` — both
   are valid libsecp256k1 `recid` values that
   `secp256k1_ecdsa_recover` will accept and recover non-canonical
-  pubkeys for. Whether the upstream `besu-native-secp256k1` JNI
-  shim adds its own gate before calling
-  `secp256k1_ecdsa_recover` is the open empirical question; the
-  shim's source lives in the `besu-native-secp256k1` Maven
-  artifact, not in this repo.
+  pubkeys for. The shim's source lives in the
+  `besu-native-secp256k1` Maven artifact (gradle coordinates
+  `org.hyperledger.besu:secp256k1:1.5.0`), not in this repo, so
+  the question of whether the shim adds its own range check has to
+  be answered empirically — see `probe/Probe.java` and `probe/run.sh`
+  in this item.
+
+  The probe loads the bundled `LibSecp256k1JNI` directly from
+  besu's gradle cache, primes the curve library so the shim's
+  `NEEDED libsecp256k1.so.2` resolves, takes a known-good signature
+  from besu's own `ECRECPrecompiledContractTest` parameter set
+  (vector at line 49–50, `v = 0x1b`, expected
+  `0x0c65a9d9ffc02c7c99e36e32ce0f950c7804ceda`), and sweeps `recId`
+  over `{-128, -28, -27, -1, 0, 1, 2, 3, 4, 5, 27, 28, 100, 255,
+  Integer.MAX_VALUE, Integer.MIN_VALUE}`. Result: every `recId`
+  value outside `{0, 1}` returns `status = STATUS_ERROR` with
+  `error = "recoveryId N must be either 0 or 1"`; only
+  `recId = 0` and `recId = 1` succeed. Verbatim probe output is in
+  `Findings → besu` below the Java-side review.
+
+  Conclusion: the shim enforces `recId ∈ {0, 1}` itself, so
+  Besu's native and default ECRECOVER paths agree on every `v`,
+  and there is no consensus divergence. The missing Java-side
+  guard at `computeK1Native` is defensive-only — worth surfacing
+  upstream because consensus correctness should not rely on a
+  dependency-internal range check, but not a bug today.
 
 EIP-7702 authority recovery: `CodeDelegation.authorizer()`
 (`ethereum/core/.../CodeDelegation.java:121-130`) explicitly gates
@@ -165,7 +192,39 @@ Tx sender recovery: `MainnetTransactionValidator.java:361-367`
 checks `disallowSignatureMalleability && s > halfCurveOrder` for
 post-Homestead transactions.
 
-Verdicts: H1 ⚠ pending JNI confirmation, H2 ✓, H3 ✓, H4 ✓, H5 ⚠.
+Probe output (verbatim, after building Besu so the shim is in
+`~/.gradle/caches`; identical on x86-64 / glibc-2.40 / OpenJDK 21):
+
+```
+recId        status   verdict   publicKey/error
+------       ------   -------   ---------------
+-128         2        ERROR     "recoveryId -128 must be either 0 or 1"
+-28          2        ERROR     "recoveryId -28 must be either 0 or 1"
+-27          2        ERROR     "recoveryId -27 must be either 0 or 1"
+-1           2        ERROR     "recoveryId -1 must be either 0 or 1"
+0            0        SUCCESS   0x5e2e0dbe...62f → 0x0c65a9d9ffc02c7c99e36e32ce0f950c7804ceda
+1            0        SUCCESS   0xf9f507f9...bb0 → 0x9fe39a719b8991ecb82b5c3148be313acfd0610d
+2            2        ERROR     "recoveryId 2 must be either 0 or 1"
+3            2        ERROR     "recoveryId 3 must be either 0 or 1"
+4            2        ERROR     "recoveryId 4 must be either 0 or 1"
+5            2        ERROR     "recoveryId 5 must be either 0 or 1"
+27           2        ERROR     "recoveryId 27 must be either 0 or 1"
+28           2        ERROR     "recoveryId 28 must be either 0 or 1"
+100          2        ERROR     "recoveryId 100 must be either 0 or 1"
+255          2        ERROR     "recoveryId 255 must be either 0 or 1"
+2147483647   2        ERROR     "recoveryId 2147483647 must be either 0 or 1"
+-2147483648  2        ERROR     "recoveryId -2147483648 must be either 0 or 1"
+```
+
+`recId = 0` recovers the address documented in besu's own test
+fixture; `recId = 1` recovers a different mathematically-valid
+public key (the precompile only ever passes 0 or 1 because
+`v ∈ {27, 28}` is gated upstream of `computeK1Native` for
+non-native, but not for native — yet the shim still enforces this
+itself). Every other `recId` is rejected at the JNI boundary.
+
+Verdicts: H1 ✓ (defensive-only missing Java-side guard, JNI gate
+intact), H2 ✓, H3 ✓, H4 ✓, H5 ✓.
 
 ### erigon
 
@@ -308,7 +367,7 @@ Verdicts: H1 ✓, H2 ✓, H3 ✓, H4 ✓, H5 ✓.
 
 | Surface              | geth    | besu                                | erigon  | revm    | ethrex  | nethermind |
 |----------------------|---------|-------------------------------------|---------|---------|---------|------------|
-| ECRECOVER `v` gate   | strict  | strict (default) / **none (native)** | strict  | strict  | strict  | strict     |
+| ECRECOVER `v` gate   | strict  | strict (Java-default + JNI in native, no Java gate in native) | strict  | strict  | strict  | strict     |
 | ECRECOVER r/s bounds | strict  | strict                              | strict  | strict  | strict  | strict     |
 | ECRECOVER high-s     | accept  | accept                              | accept  | accept  | accept  | accept     |
 | Tx low-s             | reject  | reject                              | reject  | reject  | reject  | reject     |
@@ -316,11 +375,11 @@ Verdicts: H1 ✓, H2 ✓, H3 ✓, H4 ✓, H5 ✓.
 | Auth `y_parity` gate | strict  | strict                              | strict  | strict  | strict  | strict     |
 | Auth failure         | skip    | skip                                | skip    | skip    | skip    | skip       |
 
-The only cell that is not "strict / accept / reject / skip" is
-Besu's native ECRECOVER `v` gate, which lacks an explicit
-`recId ∈ {0, 1}` check before the JNI call. The actual behavior
-depends on the upstream `besu-native-secp256k1` shim and is the
-priority empirical question.
+Besu's native ECRECOVER path lacks an explicit Java-side
+`recId ∈ {0, 1}` check, but the underlying JNI shim enforces the
+same range itself (probe in `probe/Probe.java`), so the effective
+behavior matches the other five clients. The missing guard is
+defensive-only.
 
 | Surface | Prior coverage | Remaining gap |
 |---|---|---|
@@ -331,49 +390,47 @@ priority empirical question.
 
 ## Empirical tests
 
-- **F1**: ECRECOVER with `v ∈ {29, 30}`, otherwise valid
-  `(hash, r, s)`. Expected: all six return empty. Priority: confirm
-  Besu native and default backend agree.
-- **F2**: ECRECOVER with `s = n − s_low` high-s variant.
-  Expected: all six recover an address (high-s accepted at
-  ECRECOVER per H3).
-- **F3**: EIP-7702 auth tuple with high-s. Expected: all six skip
-  the tuple, no authority warming, no state change.
-- **F4**: Legacy and typed tx signatures at `r/s` boundaries
-  `{0, 1, n − 1, n}`. Expected: identical admit/reject decision
-  across all six.
-- **F5**: Besu native vs default ECRECOVER matrix. Build Besu twice
-  (`-Dsecp256k1.native=true` and `=false`) and run F1+F2 against
-  both; if F1 outputs differ, this is a Besu-internal divergence.
-
-A driver-level F1 fuzz could be wired through
-`driver/run_consensus.sh` with the existing 6-client harness; F5 is
-Besu-only and would require a Besu build switch.
+- **F1** (run): JNI-direct sweep of `recId` against
+  `LibSecp256k1JNI.ecrecover`. See `probe/Probe.java` and
+  `probe/run.sh`. Result: every `recId ∉ {0, 1}` is rejected at
+  the JNI boundary with `STATUS_ERROR` and a diagnostic string;
+  the `recId = 0` case recovers the address documented in besu's
+  own `ECRECPrecompiledContractTest` fixture. Confirms H1/H5 for
+  Besu native.
+- **F2** (not run, low priority): ECRECOVER with `s = n − s_low`
+  high-s variant. Expected: all six recover an address (high-s
+  accepted at ECRECOVER per H3). Source review already confirms
+  uniform behavior; empirical confirmation would only repeat the
+  existing #110/#111 ECRECOVER fixtures.
+- **F3** (not run, low priority): EIP-7702 auth tuple with high-s.
+  Expected: all six skip the tuple, no authority warming, no
+  state change. Already covered by #143 fixtures.
+- **F4** (not run, low priority): Legacy and typed tx signatures
+  at `r/s` boundaries `{0, 1, n − 1, n}`. Expected: identical
+  admit/reject decision across all six. Already covered by #128.
 
 ## Conclusion
 
-Five of six clients are uniform on every recovery surface examined,
-matching H1 through H5. Besu's `ECRECPrecompiledContract` carries an
-internal asymmetry: the default (Bouncy Castle) backend rejects
-`recId ∉ {0, 1}` via `SECPSignature.create`, but the native
+All six clients are uniform on every recovery surface examined,
+matching H1 through H5.
+
+Besu's `ECRECPrecompiledContract` is internally asymmetric in
+defensive structure: the default (Bouncy Castle) backend rejects
+`recId ∉ {0, 1}` via `SECPSignature.create`, while the native
 (libsecp256k1 JNI) backend passes the raw `safeInput.get(63) - 27`
 integer through to `LibSecp256k1JNI.ecrecover` with no in-tree
-gate. For `v ∈ {29, 30}`, this maps to libsecp256k1 `recid ∈ {2, 3}`
-— values the upstream library is willing to recover non-canonical
-pubkeys for — so the effective output depends entirely on whether
-the `besu-native-secp256k1` JNI shim adds its own range check.
+gate. The empirical probe in `probe/Probe.java` shows the upstream
+`besu-native-secp256k1` shim enforces `recId ∈ {0, 1}` itself with
+explicit error strings, so both Besu paths agree on every `v`
+value and there is no consensus divergence with the other five
+clients.
 
-Action: F5 (build Besu with `-Dsecp256k1.native={true,false}` and
-diff ECRECOVER output for `v ∈ {29, 30}`) should be the first
-empirical step. If outputs differ, this is a Besu-only consensus
-divergence between native-built and fallback-built nodes; if outputs
-agree (both empty), the JNI shim already gates and the asymmetry is
-defensive-only. Either way, the absent guard at
-`ECRECPrecompiledContract.computeK1Native` is worth surfacing
-upstream because consensus correctness should not rely on a
-dependency-internal range check.
+Note for upstream: the missing Java-side guard at
+`computeK1Native` is defensive-only today but worth surfacing,
+because consensus correctness should not depend on a
+dependency-internal range check. A one-line `if (recId < 0 ||
+recId > 1) return Bytes.EMPTY;` would mirror the
+`computeDefault` invariant and harden the precompile against any
+future shim version that softens its own gate.
 
-Until F5 is run, this item stays at `source-code-reviewed` with
-`impact: unknown`. The non-Besu clients are uniform and the
-non-native Besu path is uniform with them; the only outstanding
-question is Besu native parity.
+Closing the item at `status: final`, `impact: none`.
