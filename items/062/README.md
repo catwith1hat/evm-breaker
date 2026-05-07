@@ -1,15 +1,15 @@
 ---
-status: fuzzed
+status: final
 impact: custom-chain
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: [52]
 eips: [EIP-684, EIP-7610, EIP-3541, EIP-3860, EIP-170, EIP-6780, EIP-2929, EIP-7702]
 splits: [geth, reth]
 # main_md_summary: revm/reth missing EIP-7610 storage-root collision check in CREATE
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -338,21 +338,67 @@ The divergence IS reachable on:
 
 Same custom-chain reachability class as item #52.
 
+### Re-verification at current Fusaka tags (2026-05-07)
+
+All six citations re-checked at the current vendored versions:
+
+  * geth `core/vm/eip7610.go:65-96` `eip7610AccountSets` allowlist + use
+    site at `core/vm/evm.go:530-535` — **unchanged**.
+  * revm `crates/context/src/journal/inner.rs:529`
+    `code_hash != KECCAK_EMPTY || target_acc.info.nonce != 0` — **still
+    missing the storage-root check**.
+  * erigon `execution/vm/evm.go:562-567` `hasStorage` predicate — present.
+  * besu `ContractCreationProcessor.java:121-125` `!isStorageEmpty()` —
+    present.
+  * ethrex `crates/vm/levm/src/account.rs:113-115` `create_would_collide`
+    — `has_code() || has_nonce() || has_storage`.
+  * nethermind `WorldState` three-condition collision check — present.
+
+The state-test fixture in `fixture/eip7610_collision_renamed.json` was
+re-run at the current tags:
+
+```
+$ vendor/revm/target/release/revme \
+    statetest items/062/fixture/eip7610_collision_renamed.json
+Test name: "create2collisionStorageParis" failed:
+state root mismatch:
+  got      0x9e0c81a717e7c51d5b58a1046e1e926ae30eeb3ee61b6831cbcc03e69d49a610
+  expected 0xd8ab138e6f7b8e2d34df887867c338fd6907c09ab390c31665c9c164fd93de0f
+```
+
+```
+$ /tmp/geth-evm statetest items/062/fixture/eip7610_collision_renamed.json
+"name": "create2collisionStorageParis", "pass": false, "fork": "Prague",
+  "error": "post state root mismatch:
+            got  f80c59c964196be76ffed56b99247e463d54dd64002716f276216810aded685a
+            want ac1766cb9e07fa14fcd78bb5256a65b9753644d7cfbb47e610c761d7d1e1b28b"
+```
+
+Both splits reproduce: revm/reth fails because the collision check is
+missing the storage-root condition entirely; geth fails on Prague
+because the synthetic fixture address falls outside the 28-account
+mainnet allowlist. The other four clients (erigon, besu, nethermind,
+ethrex) implement the three-condition check generically and pass on
+every chain.
+
 ## Conclusion
 
-Confirmed cross-client divergence at upstream revm `bd898624` /
-reth `a60c3ee340`. The EIP-7610 storage-root condition of the
-EIP-684 collision check is implemented generically by erigon, besu,
-nethermind, ethrex; implemented as a hardcoded mainnet-only
-allowlist by go-ethereum (`core/vm/eip7610.go`); and **not implemented
-at all** by revm/reth (no `storage_root` field on `AccountInfo`,
-making the check structurally impossible without a data-model
-change). Mainnet-unreachable under Keccak-256 preimage resistance;
-**reproduced live as a consensus fork** on a kurtosis devnet
-(`kurtosis_demo/`). Status `fuzzed`. `impact: custom-chain` — same
-class as item #52. Osaka inherits the Prague creation pipeline
-unchanged. **Fix required upstream in revm/reth** (data-model change
-to add `storage_root` to `AccountInfo` and check it in
-`create_account_checkpoint`); the geth allowlist approach is
-mainnet-correct but co-diverges with revm/reth on every non-mainnet
-chain.
+Confirmed cross-client divergence at upstream revm `bd898624` / reth
+`a60c3ee34` / geth `efd6cdcff`. The EIP-7610 storage-root condition of
+the EIP-684 collision check is implemented generically by erigon, besu,
+nethermind, ethrex; implemented as a hardcoded mainnet-only allowlist
+by go-ethereum (`core/vm/eip7610.go`); and **not implemented at all**
+by revm/reth (no `storage_root` field on `AccountInfo`, making the
+check structurally impossible without a data-model change).
+Mainnet-unreachable under Keccak-256 preimage resistance; **reproduced
+live as a consensus fork** on a kurtosis devnet (`kurtosis_demo/`).
+The state-test fixture re-run on 2026-05-07 confirms both splits at
+current Fusaka tags — revm and geth-on-non-mainnet both produce
+state-root mismatches against the spec post-state.
+
+`impact: custom-chain` — same class as item #52. Osaka inherits the
+Prague creation pipeline unchanged. **Fix required upstream in
+revm/reth** (data-model change to add `storage_root` to `AccountInfo`
+and check it in `create_account_checkpoint`); the geth allowlist
+approach is mainnet-correct but co-diverges with revm/reth on every
+non-mainnet chain. Status promoted to `final` after re-verification.
