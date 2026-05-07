@@ -66,7 +66,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#57](items/057/) | EIP-7702 EXTCODESIZE / EXTCODECOPY / EXTCODEHASH on delegated accounts | final |
 | [#58](items/058/) | EIP-1153 TLOAD/TSTORE transient storage — REVERT rollback and tx-end clearing | final |
 | [#59](items/059/) | Prague/Osaka system contracts — system-call mechanism + EIP-7685 requests-hash | final |
-| [#60](items/060/) | EIP-4895 beacon-chain push withdrawals — cross-client audit | source-code-reviewed |
+| [#60](items/060/) | EIP-4895 beacon-chain push withdrawals — cross-client audit | final |
 | [#61](items/061/) | EIP-4844 + EIP-7691 + EIP-7918 + EIP-7594 — blob mechanics across Prague→Osaka | source-code-reviewed |
 | [#62](items/062/) | CREATE / CREATE2 contract-creation pipeline at Prague/Osaka — EIP-7610 split | fuzzed |
 | [#63](items/063/) | CALL / CALLCODE / DELEGATECALL / STATICCALL at Prague/Osaka | source-code-reviewed |

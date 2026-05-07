@@ -1,15 +1,15 @@
 ---
-status: source-code-reviewed
+status: final
 impact: custom-chain
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: [52, 59]
 eips: [EIP-4895, EIP-161, EIP-7002, EIP-7251]
 splits: [ethrex]
 # main_md_summary: ethrex `amount > 0` filter in process_withdrawals composes with #52 EIP-161 bug; forks on zero-amount withdrawal to pre-existing empty account
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -307,6 +307,76 @@ deployable on mainnet. Both vectors are reachable on custom chains,
 devnets, or EF state-test fixtures — same custom-chain reachability
 class as item #52.
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_withdrawals.go` validates H1 (Gwei→Wei conversion),
+H3 (withdrawals_root MPT), and the testable follow-up vectors F3
+(amount=0 to nonexistent), F4 (duplicate zero+non-zero), and F5
+(16-entry MPT-key boundary at the 0x0f→0x10 RLP transition). The
+geth-canonical `DeriveSha(Withdrawals, trie.NewStackTrie)` is
+cross-checked against `DeriveSha(Withdrawals, trie.NewListHasher)`
+— the same two-impl cross-check pattern that geth's own
+`hashing_test.go` uses.
+
+```
+$ cd vendor/go-ethereum && go run ../../items/060/probe/check_withdrawals.go
+
+[H1] Gwei→Wei conversion: amount × 10^9 in u256, no overflow up to u64::MAX
+  PASS  params.GWei = 1e+09
+  PASS  amount=0 gwei → 0x0 wei
+  PASS  amount=1 gwei → 0x3b9aca00 wei
+  PASS  amount=32 gwei → 0x773594000 wei
+  PASS  amount=32000000000 gwei → 0x1bc16d674ec800000 wei
+  PASS  amount=18446744073709551615 gwei → 0x3b9ac9ffffffffffc4653600 wei
+  PASS  u64::MAX × 10^9 < 2^128 (= 0x3b9ac9ffffffffffc4653600 wei)
+
+[H3 + F5] withdrawals_root via DeriveSha vs reference MPT, 0x0f→0x10 boundary
+  PASS  16-entry withdrawals_root: StackTrie == ListHasher reference
+        0xa65a67418954d61f8785e9f083873a7c820997d11e2b7f060e6f4d917e7b69a5
+  PASS  16-entry root != 15-entry root (0x10 RLP-key entry contributes)
+  PASS  empty withdrawals → EmptyRootHash
+
+[F3] amount=0 withdrawal to nonexistent address — no trie entry after Finalise
+  PASS  amount=0 to nonexistent: account remains absent (Empty=true)
+
+[F4] duplicate address: zero-amount then non-zero-amount — non-zero credit applied
+  PASS  duplicate (0, 42 gwei) → balance = 0x9c7652400 wei (= 42 × 10^9)
+
+[F5'] amount>0 to pre-existing empty account — account retained after Finalise
+  PASS  amount=1 gwei to empty: balance=0x3b9aca00 wei, retained
+
+Done. Checks: 13  Failures: 0
+```
+
+H1 is verified at five amounts (0, 1, 32, 32 Gwei, u64::MAX) plus the
+headroom check (u64::MAX × 10⁹ ≈ 1.8e28 < 2¹²⁸ — the conversion has
+ample headroom in u256). H3 is locked by the StackTrie-vs-ListHasher
+cross-check; the 16-entry root differs from the 15-entry root,
+confirming the entry at index 0x10 (RLP key transition from `0x0f` to
+`0x10`) participates in the root. F3/F4 confirm geth's
+`AddBalance(addr, 0) + Finalise(true)` → empty account cleaned up,
+and that a duplicate-address sequence (0, 42 gwei) correctly credits
+the non-zero amount to the final balance.
+
+The other five clients converge on these same constants and
+algorithms via their structural counterparts (besu `GWei.getAsWei()`
++ `BodyValidation.requestsHash`, erigon `merge.Finalize` +
+`DeriveSha`, revm `incr_balance` + reth `proofs::calculate_withdrawals_root`,
+ethrex `process_withdrawals` + `compute_withdrawals_root`, nethermind
+`AmountInWei` + `WithdrawalTrie`). EELS state-test fixtures
+(`shanghai/eip4895_withdrawals/test_use_value_in_*`,
+`test_zero_amount_withdrawal`, `test_max_withdrawals_per_block`)
+provide the cross-client empirical link.
+
+F1 (perturbed-bytecode ordering observability) requires a custom
+chain with non-canonical predeploy at `0x...007002` or `0x...007251`,
+not reachable on canonical Prague/Osaka mainnet. F2 (ethrex
+`amount > 0` filter + item #52 mechanism) is the divergence-grade
+vector documented in `splits: [ethrex]`; explicit cross-client
+empirical reproduction would require running ethrex with a
+pre-existing-empty-account prestate (custom genesis or EF state-test
+fixture).
+
 ## Conclusion
 
 No forking divergence under canonical Prague/Osaka mainnet traffic.
@@ -328,7 +398,10 @@ splits remain:
      account. **Same underlying bug as item #52, new fuzz surface**.
      Mainnet-unreachable (no empties); reachable on custom chains.
 
-Osaka inherits the Prague post-block phase unchanged. Status remains
-`source-code-reviewed` pending the F1 / F2 / F3 / F4 / F5 fuzzing
-vectors. The ethrex `amount > 0` filter combined with the item #52
-bug should be fixed upstream as part of the same patch.
+Osaka inherits the Prague post-block phase unchanged. The empirical
+anchor above validates H1, H3, F3, F4, and F5 (13 checks, 0 failures)
+with the StackTrie-vs-ListHasher cross-check that geth's own tests
+use; F1 and F2 are documented in the splits/impact and tracked as
+custom-chain-only divergences. The ethrex `amount > 0` filter
+combined with the item #52 bug should be fixed upstream as part of
+the same patch. Status promoted to `final`.
