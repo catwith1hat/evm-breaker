@@ -1,9 +1,12 @@
 ---
 status: final
-impact: none
-last_update: 2026-05-04
+impact: mainnet-everyone
+last_update: 2026-05-07
 builds_on: []
 eips: [EIP-2537]
+splits: [ethrex]
+# main_md_summary: ethrex BLS12-381 `from_uncompressed` misinterpreted byte[0]=0x40 as the infinity flag, returning the identity point instead of rejecting coords ≥ p (5-vs-1; fixed upstream in ethrex 28f3e58677)
+remediated: true
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
@@ -181,6 +184,24 @@ At the current ethrex version (`v10.0.0-9-g274fb64411`):
 
 The `fork_demo/` Rust crate demonstrates the original bls12_381 vs blst
 difference. The `verify_fork/` crate is the EF-style reproducer.
+
+## Mainnet reachability
+
+Pre-fix: **mainnet-everyone**. Any sender could call G1MSM (`0x0c`),
+G2MSM (`0x0e`), or PAIRING (`0x0f`) with an EIP-2537-shaped input where
+some 48-byte coordinate had `byte[0] = 0x40` (a value ≥ p, which the
+spec mandates be rejected). Other clients returned the
+`InvalidFieldElement` error; ethrex's `parse_coordinate` →
+`G1Affine::from_uncompressed` interpreted the `0x40` bit as the BLS
+serialization "infinity" flag and returned the identity point. The
+diverging precompile result propagated to the calling frame's stack →
+diverging gas accounting → diverging state root.
+
+Post-fix: section retained for historical reference. ethrex commit
+`28f3e58677` replaced the offending decoder with `Fp::from_bytes`
+(strict < p check). Confirmed in current ethrex (`v10.0.0-9-g274fb64411`)
+at `crates/common/crypto/provider.rs:724`. Audit role on this item is
+closed (`remediated: true`).
 
 ## Conclusion
 

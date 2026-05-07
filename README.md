@@ -40,7 +40,9 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 ## Remediated findings
 
-_(none)_
+| # | Finding | Split | Mainnet reach |
+|---|---|---|---|
+| [#15](items/015/) | ethrex BLS12-381 `from_uncompressed` misinterpreted byte[0]=0x40 as the infinity flag, returning the identity point instead of rejecting coords ≥ p (5-vs-1; fixed upstream in ethrex 28f3e58677) | ethrex (1-vs-5) | Active — anyone |
 
 ## Cross-cutting observations
 
