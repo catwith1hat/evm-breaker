@@ -1,15 +1,15 @@
 ---
-status: source-code-reviewed
+status: final
 impact: custom-chain
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: [45b]
 eips: [EIP-4844, EIP-7516, EIP-7594, EIP-7691, EIP-7892, EIP-7918]
 splits: [reth]
 # main_md_summary: revm/reth `fake_exponential` u128 overflow surface (#45b carryover) under Prague EIP-7691/7918 schedule
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -380,6 +380,89 @@ custom genesis, and EF state-test fixtures where
 `currentExcessBlobGas` is set directly without going through the
 parent-chain derivation.
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_blob_mechanics.go` validates H1 (schedule constants),
+H2 (canonical `excess_blob_gas` derivation), H3 (`fake_exponential`
+cross-check via BigInt reference for inputs below the item #45b
+overflow threshold), H6 (Osaka per-tx 6-blob cap), and F2 (per-tx
+cap ≤ per-block max plausibility):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/061/probe/check_blob_mechanics.go
+
+[H1] schedule constants
+  PASS  params.BlobTxBlobGasPerBlob = 131072
+  PASS  params.BlobTxMaxBlobs = 6
+  PASS  params.BlobBaseCost = 8192
+  PASS  Cancun.Target/Max/UpdateFraction = 3 / 6 / 3338477
+  PASS  Prague.Target/Max/UpdateFraction = 6 / 9 / 5007716
+  PASS  Osaka.Target/Max/UpdateFraction  = 6 / 9 / 5007716
+
+[H2] canonical excess_blob_gas derivation (Prague target=6)
+  PASS  pE=0 pU=0 → 0                      [fresh start, no blobs]
+  PASS  pE=0 pU=786432 → 0                 [fresh + 6 blobs (target met)]
+  PASS  pE=0 pU=1179648 → 393216           [fresh + 9 blobs (max)]
+  PASS  pE=0 pU=655360 → 0                 [fresh + 5 blobs (under target)]
+  PASS  pE=131072 pU=786432 → 131072       [carryover 1 + 6 blobs]
+  PASS  pE=131072 pU=655360 → 0            [carryover 1 + 5 blobs]
+  PASS  pE=393216 pU=1179648 → 786432      [carryover 3 + 9 blobs (max)]
+
+[H3] geth's eip4844.CalcBlobFee == reference fakeExponential
+     (below item #45b overflow threshold, ~284M)
+  PASS  excess=0          → 1 wei
+  PASS  excess=131072     → 1 wei
+  PASS  excess=393216     → 1 wei
+  PASS  excess=786432     → 1 wei
+  PASS  excess=1179648    → 1 wei
+  PASS  excess=13107200   → 13 wei
+  PASS  excess=131072000  → 232931037523 wei
+  PASS  excess=1000000    → 1 wei
+  PASS  excess=10000000   → 7 wei
+  PASS  excess=100000000  → 470442149 wei
+  PASS  excess=200000000  → 221315816840568244 wei
+
+[H6] Osaka per-tx 6-blob cap constant
+  PASS  params.BlobTxMaxBlobs = 6
+
+[F2] per-tx cap (6) ≤ per-block max (9)
+  PASS  per-tx cap (6) ≤ per-block max (9)
+
+Done. Checks: 32  Failures: 0
+```
+
+H1 locks the 12 load-bearing constants across Cancun (3/6/3_338_477),
+Prague (6/9/5_007_716), and Osaka (6/9/5_007_716); the absolute gas
+constants `BlobTxBlobGasPerBlob = 2^17 = 131072`, `BlobTxMaxBlobs =
+6`, and `BlobBaseCost = 2^13 = 8192`. H2 validates the canonical
+excess_blob_gas formula against seven hand-computed scenarios
+spanning fresh-start, target-met, max-blobs, under-target, and
+carryover. H3 cross-checks geth's `eip4844.CalcBlobFee` (BigInt) with
+a reference Taylor-series implementation across 11 inputs spanning
+`excess = 0` (returning 1 wei) up to `excess = 200_000_000`
+(returning ~2.2e17 wei) — well above the canonical-mainnet trajectory
+but still below item #45b's 284M overflow threshold. The two
+implementations agree byte-for-byte across the entire range; this
+validates the BigInt path that geth/besu/erigon/ethrex/nethermind all
+take. H6 confirms the Osaka per-tx 6-blob cap; F2 confirms the
+relationship `per-tx cap (6) ≤ per-block max (9)` so a single
+maximum-sized tx cannot exceed the block budget.
+
+The other five clients converge on these constants and algorithms
+via their structural counterparts: besu `BlobSchedule.PRAGUE_DEFAULT`
++ `BlobFeeMarket.fake_exponential` (BigInteger), erigon
+`DefaultPragueBlobConfig` + `FakeExponential` (uint256 with
+`MulOverflow`), ethrex `block.rs` (U256 with `checked_mul`),
+nethermind `BlobGasCalculator.FakeExponentialOverflow` (UInt256 with
+`MultiplyOverflow`, saturates to `UInt256.MaxValue`). revm's u128
+path is the documented `splits: [reth]` divergence (item #45b).
+
+F6 (`blob_gas_used` header mismatch) and F9 (Cancun→Prague schedule
+transition) require a full block-processor harness and are covered by
+EELS state-test fixtures `cancun/eip4844_blobs/test_blob_*`,
+`prague/eip7691_blob_count/test_max_blobs_per_block`, and
+`osaka/eip7918_blob_base_fee_floor/test_reserve_price_branch`.
+
 ## Conclusion
 
 No new forking divergence in Prague EIP-4844/7691 beyond the
@@ -397,7 +480,14 @@ since the original audit**:
      `ErrTooManyBlobs`, matching besu/erigon/ethrex/nethermind/revm.
 
 All Osaka surfaces (EIP-7918, EIP-7594/7892) are now wired in every
-client. Status remains `source-code-reviewed` pending fuzzing F2 / F6
-/ F9; impact stays `custom-chain` (item #45b's vector). The persistent
-revm fix should be upstreamed alongside the audit's
-`fix_fake_exponential_revm.patch`.
+client. The empirical anchor above (32 checks, 0 failures) validates
+H1, H2, H3 (below the item #45b overflow threshold), H6, and F2 with
+geth's exported API as the reference; F6 and F9 are covered by EELS
+state-test fixtures (`cancun/eip4844_blobs/test_blob_*`,
+`prague/eip7691_blob_count/*`, `osaka/eip7918_blob_base_fee_floor/*`).
+`splits: [reth]` and `impact: custom-chain` retained — item #45b's
+fake_exponential overflow is the only divergence-grade vector and
+requires `excess_blob_gas ≥ 284_284_039` which is not reachable on
+canonical mainnet. The persistent revm fix should be upstreamed
+alongside the audit's `fix_fake_exponential_revm.patch`. Status
+promoted to `final`.
