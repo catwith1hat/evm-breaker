@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: [43, 45, 45a, 53, 55, 61]
 eips: [EIP-155, EIP-1559, EIP-2028, EIP-2930, EIP-3529, EIP-3607, EIP-3860, EIP-4844, EIP-7623, EIP-7702, EIP-7825, EIP-8037]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -314,5 +314,89 @@ EIP-7825 (Osaka per-tx gas cap = 16,777,216) is now wired in geth
 `core/state_transition.go:350–352` (item #45a) gated on `isOsaka &&
 !isAmsterdam`. All six clients enforce it at the Osaka fork target.
 
-Status remains `source-code-reviewed` pending the F1–F18 fuzzing
-harness; no current divergence and no further audit action.
+### Empirical anchor (2026-05-07)
+
+`probe/check_tx_validation.go` validates the 13 numeric constants and
+the IntrinsicGas + FloorDataGas formulas against geth's exported API:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/064/probe/check_tx_validation.go
+
+[H1] tx-validation numeric constants
+  PASS  TxGas = 21000
+  PASS  TxGasContractCreation = 53000
+  PASS  TxDataZeroGas = 4
+  PASS  TxDataNonZeroGasEIP2028 = 16
+  PASS  InitCodeWordGas = 2
+  PASS  TxAccessListAddressGas = 2400
+  PASS  TxAccessListStorageKeyGas = 1900
+  PASS  CallNewAccountGas = 25000
+  PASS  TxAuthTupleGas = 12500
+  PASS  CallNewAccountGas - TxAuthTupleGas = 12500
+  PASS  TxTokenPerNonZeroByte = 4
+  PASS  TxCostFloorPerToken = 10
+  PASS  MaxTxGas (EIP-7825) = 16777216
+
+[H3] IntrinsicGas formula across canonical tx shapes
+  PASS  legacy empty tx = 21000
+  PASS  legacy with 100-byte calldata, 50 zero / 50 nonzero = 22000
+  PASS  contract-create empty initcode (legacy) = 53000
+  PASS  contract-create 64-byte initcode (Shanghai EIP-3860, 2 words) = 54028
+        (53000 + 64×16 + 2×2)
+  PASS  EIP-2930 access list (2 addrs + 3 keys) = 31500
+        (21000 + 2×2400 + 3×1900)
+  PASS  EIP-7702 type-4 with 3 auths = 96000
+        (21000 + 3×25000)
+  PASS  EIP-7702 type-4 with 5 auths and 32 bytes calldata (16z+16nz) = 146320
+        (21000 + 16×4 + 16×16 + 5×25000)
+
+[H4] FloorDataGas formula (Prague EIP-7623)
+  PASS  empty calldata → 21000
+  PASS  100 zero bytes → 22000          (21000 + 100×10)
+  PASS  100 nonzero bytes → 25000       (21000 + 100×4×10)
+  PASS  50z+50nz → 23500                (21000 + (50 + 50×4)×10)
+
+[H6] EIP-7825 Osaka per-tx cap = 16_777_216 = 1 << 24
+  PASS  MaxTxGas = 16777216
+  PASS  MaxTxGas binary representation = 1 << 24
+
+[H5] post-execution floor invariant (max(used, floor))
+  PASS  used=30000 floor=22000 → 30000
+  PASS  used=22000 floor=30000 → 30000  (clamps up)
+  PASS  used=22000 floor=22000 → 22000
+  PASS  used=22001 floor=22000 → 22001
+  PASS  used=21999 floor=22000 → 22000  (clamps to floor)
+
+[H7 spot] geth has no PER_AUTH_BASE_COST = 7500 (Amsterdam-only constant)
+  PASS  geth uses 12500 (refund) and 25000 (intrinsic), no 7500
+
+Done. Checks: 32  Failures: 0
+```
+
+H1 pins all 13 numeric constants; the math identity
+`CallNewAccountGas − TxAuthTupleGas = 12500` is the EIP-7702 refund
+amount. H3 cross-checks geth's `core.IntrinsicGas` against
+hand-computed expected values for seven canonical tx shapes spanning
+legacy, contract-create with EIP-3860 word gas, EIP-2930 access lists,
+and EIP-7702 auth lists with mixed calldata. H4 cross-checks
+`core.FloorDataGas` against four calldata shapes (empty / 100 zero /
+100 nonzero / mixed). H5 validates the post-execution floor invariant
+arithmetically across five scenarios. H6 confirms `MaxTxGas = 1 << 24
+= 16_777_216`. H7 spot-checks that geth has no `7500` constant (the
+Amsterdam-only EIP-8037 value present in ethrex but correctly
+fork-gated there).
+
+The other five clients converge on these same constants and formulas
+via their structural counterparts (besu `PragueGasCalculator`, erigon
+`txn_executor.go`, revm `eip7702.rs` + `gas_params.rs`, ethrex
+`utils.rs:515-531` with the explicit `if fork >= Fork::Amsterdam`
+fork-gate, nethermind `EthereumGasPolicy.cs` + `GasCostOf.cs`); EELS
+state-test fixtures
+(`prague/eip7702_set_code_tx/test_*` and
+`prague/eip7623_increase_calldata_cost/test_*`) provide the
+cross-client empirical link. The F1–F18 fuzzing harness is partially
+covered by the EELS fixtures (every CI run); the remaining
+self-delegation (F18) and gas-limit-boundary (F3/F4) cases require a
+full block-processor and would extend the empirical coverage but are
+not divergence-grade today.
+
