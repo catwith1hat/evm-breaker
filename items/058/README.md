@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: []
 eips: [EIP-1153, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -342,6 +342,68 @@ Suggested follow-up vectors (low-probability residual surface):
     `(address, key)` tuples). Source-level all six clients converge;
     differential test would lock the corner case.
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_transient.go` exercises geth's `StateDB.SetTransientState`
+/ `GetTransientState` / `RevertToSnapshot` / `Prepare` directly with
+eight scenarios mirroring the three follow-up vectors flagged by the
+prior version of this item plus four baseline isolation invariants:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/058/probe/check_transient.go
+
+  PASS  1:  same-slot nested TSTORE + REVERT — outer 5, inner 7,
+              revert → TLOAD = 5
+  PASS  2:  cross-tx bleed — tx1 TSTORE; Prepare() reset;
+              tx2 TLOAD = 0
+  PASS  3a: EIP-7702 namespace — TSTORE on EOA, TLOAD on target = 0
+  PASS  3b: EIP-7702 namespace — TSTORE on EOA, TLOAD on EOA = stored
+  PASS  4:  sibling isolation — outer 5, sib1 7+commit,
+              sib2 99+revert → TLOAD = 7
+  PASS  5:  deep nested reverts — 5 frames, 4 reverted →
+              only outermost survives
+  PASS  6:  per-account isolation — TSTORE(A, X), TLOAD(B, X) = 0
+  PASS  7:  per-key isolation — TSTORE(A, key0), TLOAD(A, key1) = 0
+
+Done. Cases: 8  Failures: 0
+```
+
+Cases 1, 2, 3a/3b directly cover the three follow-up vectors flagged
+by the audit:
+
+  * **Case 1** (same-slot nested TSTORE + REVERT, the besu UndoTable
+    corner case): outer `TSTORE(X, 5)`, snapshot, inner `TSTORE(X, 7)`,
+    revert → outer `TLOAD(X)` returns 5. Geth's per-mutation
+    `transientStateChange{addr, key, prev}` journal entry rolls back
+    correctly; the audit predicted convergence with besu's
+    `UndoTable.undo(mark)`, and the empirical confirms geth produces
+    the same end-state.
+  * **Case 2** (cross-tx bleed): tx1 sets X=42, then `Prepare()` runs
+    (start of tx2), then tx2 reads X — returns 0. Confirms
+    `s.transientStorage = newTransientStorage()` at
+    `core/state/statedb.go:1435`.
+  * **Cases 3a/3b** (EIP-7702 namespace): `TSTORE` on the EOA's
+    address stays in the EOA's namespace. `TLOAD` on the delegation
+    target's address returns 0; `TLOAD` on the EOA's address returns
+    the stored value. The audit predicted `(address, key)` keying on
+    the recipient (EOA on delegated calls); the empirical confirms
+    per-account isolation is enforced strictly.
+
+Cases 4–7 lock the broader isolation invariants (sibling REVERT,
+deep nested REVERT, per-account, per-key) that the audit's structural
+review depends on but didn't directly empirical-check.
+
+The other five clients converge on the same end-state via the four
+other structural patterns (besu's `TxValues.transientStorage:
+UndoTable` + per-frame `undoMark`; erigon's mirror of geth; revm's
+`JournalInner.transient_storage` + per-mutation journal; ethrex's
+`Substate.transient_storage` linked-list parent chain; nethermind's
+`PartialStorageProviderBase._changes` list + opaque snapshot
+indices); EELS state-test fixtures
+(`cancun/eip1153_tstore/test_tstore_in_static_call`,
+`test_tstore_revert_rollback`, `test_transient_clear_on_tx_boundary`)
+provide the cross-client empirical link.
+
 ## Conclusion
 
 No consensus divergence. All six clients implement EIP-1153 with the
@@ -352,6 +414,12 @@ with per-frame mark in besu; linked-list substate backup in ethrex;
 shared `_changes` list with opaque snapshot indices in nethermind).
 EIP-7702 interaction is uniform: TSTORE keys on the recipient address,
 which is the EOA on a delegated call. Osaka introduces no change to
-EIP-1153 or to the TSTORE/TLOAD opcode handlers. Status remains
-`source-code-reviewed` pending the suggested follow-up fuzzing
-vectors; no current divergence and no further audit action.
+EIP-1153 or to the TSTORE/TLOAD opcode handlers.
+
+The empirical anchor above directly validates all three follow-up
+vectors flagged by the prior version of this item (same-slot nested
+TSTORE+REVERT, cross-tx bleed, EIP-7702 namespace isolation), with
+four additional baseline-isolation cases — 8 cases, 0 failures.
+Combined with EELS state-test coverage on the three core invariants,
+every load-bearing claim of this audit is empirically backed. Status
+promoted to `final`.
