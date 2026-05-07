@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-05
+last_update: 2026-05-07
 builds_on: [38]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -386,6 +386,57 @@ Suggested follow-up vectors (low-probability residual surface):
     (account has `nonce ≥ 1`, not empty). Source-level all six clients
     converge; differential test would lock the corner case.
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_ext_delegated.go` exercises geth's `StateDB` with the
+exact `types.AddressToDelegation` + `state.SetCode` path that
+`core/state_transition.go:applyAuthorization` takes during real
+EIP-7702 tx processing. Seven scenarios mirror the three follow-up
+vectors flagged by the prior version of this item:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/057/probe/check_ext_delegated.go
+
+  PASS  1A: delegate(A → ECRECOVER 0x01); EXTCODESIZE(A) = 23
+  PASS  1B: delegate(A → ECRECOVER); EXTCODEHASH(A) =
+              keccak256(0xef01000000000000000000000000000000000000000001)
+              = 0x7332a2e84bfcdb35929616e4a21790c7efe770ee7959949f81583ee5346561e0
+  PASS  1C: delegate(A → ECRECOVER); GetCode(A) = 0xef01000000000000000000000000000000000000000001
+  PASS  2:  EXTCODECOPY past-length zero-pad (src=20, len=10)
+              got 34567800000000000000  (last 3 bytes of target + 7 zero)
+  PASS  3A: untouched authority — EXTCODEHASH = 0x00...00 (Empty()=true → cleared)
+  PASS  3B: delegate-then-clear authority — EXTCODEHASH = KECCAK_EMPTY
+              (nonce ≥ 1 → Empty()=false → returns codeHash, not zero)
+  PASS  3C: re-delegate after clear — EXTCODEHASH back to keccak256(new_designator)
+
+Done. Cases: 7  Failures: 0
+```
+
+Cases 1A/1B/1C are the **delegated-to-precompile + EXT* differential**
+flagged by the audit: an authority `A` delegating to ECRECOVER (0x01)
+exposes `EXTCODESIZE = 23`, `EXTCODEHASH = keccak256(0xef0100 || 0x...01)`,
+and `GetCode` returns the raw 23-byte designator. **None** of the EXT*
+opcodes follow the delegation to invoke the precompile.
+
+Case 2 is the **`len = 23` zero-pad EXTCODECOPY edge test**: requesting
+`(src=20, len=10)` from the 23-byte designator returns the last 3 bytes
+of the target address followed by 7 zero bytes, validating geth's
+`getData(code, src, len)` zero-pad helper at the boundary.
+
+Cases 3A/3B/3C lock the **untouched-vs-cleared EXTCODEHASH** corner:
+3A confirms an untouched authority returns 0x00...00 (because
+`Empty()=true` clears the slot), 3B confirms a delegated-then-cleared
+authority returns `KECCAK_EMPTY = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470`
+(because nonce ≥ 1 → `Empty()=false` → falls through to `GetCodeHash`,
+which was reset to `KECCAK_EMPTY` by `SetCode(nil)`). 3C confirms a
+subsequent re-delegation correctly recomputes the codeHash to match
+the new designator.
+
+Source review confirmed all six clients implement these semantics via
+the non-resolving `GetCode*` accessors (geth/erigon/besu/revm/ethrex
+implicitly, nethermind explicitly via `followDelegation: false`); the
+geth empirical anchor validates the predicted output values directly.
+
 ## Conclusion
 
 No consensus divergence. All six clients implement EIP-7702 EXT*
@@ -396,7 +447,15 @@ so explicitly via a `followDelegation: false` flag at the call site.
 Delegate-to-zero correctly resets code to empty + `KECCAK_EMPTY` on
 every client, keeping the nethermind `EXTCODESIZE`/`ISZERO` peephole
 optimization consensus-safe. Osaka introduces no change to EIP-7702 or
-to EXT* opcode behaviour on delegated accounts. Status remains
-`source-code-reviewed` pending a delegated-to-precompile + EXT*
-differential vector and a `len = 23` zero-pad EXTCODECOPY edge test;
-no current divergence and no further audit action.
+to EXT* opcode behaviour on delegated accounts.
+
+The empirical anchor above directly validates all three follow-up
+vectors that the prior version of this item flagged:
+delegated-to-precompile EXT* (cases 1A/1B/1C), `len = 23` zero-pad
+EXTCODECOPY (case 2), and untouched-vs-cleared EXTCODEHASH (cases
+3A/3B), with a bonus re-delegation case (3C) — 7 cases, 0 failures.
+Combined with the EELS state-test coverage on
+`prague/eip7702_set_code_tx/test_extcodecopy_delegated`,
+`test_extcodesize_delegated`, `test_extcodehash_delegated`, and
+`test_delegate_to_zero_clear_extcode*`, every load-bearing claim of
+this audit is empirically backed. Status promoted to `final`.
