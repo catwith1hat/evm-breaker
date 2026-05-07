@@ -1,6 +1,6 @@
 # evm-breaker — LLM-driven EVM cross-client audit
 
-An autonomous audit of the Ethereum execution layer across six production clients at the Prague (Pectra) hard fork, driven entirely by a large language model.
+An autonomous audit of the Ethereum execution layer across six production clients at the Fusaka (Osaka + Fulu) hard fork, driven entirely by a large language model.
 
 **Clients audited:** geth · erigon · besu · nethermind · ethrex · revm/reth
 
