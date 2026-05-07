@@ -14,7 +14,7 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 ---
 
-## Findings
+## Active findings (as of 2026-05-07)
 
 | # | Finding | Split | Mainnet reach |
 |---|---|---|---|
@@ -37,6 +37,10 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | [#108](items/108/) | T2.2 pre-Prague-disallow of `requestsHash` header missing in geth/besu (T2.1 closed; unreachable on post-Pectra) | besu, geth (2-vs-4) | D — synthetic state |
 | [#121](items/121/) | `withdrawalsRoot` absent from header: ethrex lacks fork-gating check | ethrex (1-vs-5) | D — synthetic state |
 | [#122](items/122/) | `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks | besu (1-vs-5) | D — synthetic state |
+
+## Remediated findings
+
+_(none)_
 
 ## Cross-cutting observations
 

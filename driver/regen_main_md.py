@@ -1,12 +1,18 @@
-"""Regenerate the Findings table in the project-root README.md.
+"""Regenerate the Findings tables in the project-root README.md.
 
-Walks every `itemN[suffix]/` directory under the repo root, reads each
-`README.md`'s front matter, filters for `impact != none`, and rewrites
-the section between `## Findings` and the next `## ` heading with a
-four-column table:
+Walks every `items/<NNN>[suffix]/` directory, reads each `README.md`'s
+front matter, filters for `impact != none`, splits into two buckets by
+the optional `remediated:` flag, and rewrites two sections:
 
-    | # | Finding | Split | Mainnet reach |
+  ## Active findings (as of YYYY-MM-DD)
+      | # | Finding | Split | Mainnet reach |
+      …rows for impact != none AND remediated unset…
 
+  ## Remediated findings
+      | # | Finding | Split | Mainnet reach |
+      …rows for items with `remediated: true`…
+
+Column semantics:
 - `#`              — `[#<designation>](items/<NNN>[suffix]/)` link.
 - `Finding`        — content of the `# main_md_summary:` YAML-comment
                      line in the item's front matter.
@@ -15,12 +21,16 @@ four-column table:
                      six-client total.
 - `Mainnet reach`  — derived from the front-matter `impact` value.
 
-Run from the repo root or anywhere; it locates the project via the
-script's parent directory.
+The "as of" date is today's date when the script runs. Both tables sort
+by impact severity then by item number.
+
+Run from the repo root or anywhere; locates the project via the script's
+parent directory.
 """
 
 from __future__ import annotations
 
+import datetime
 import logging
 import re
 import sys
@@ -60,6 +70,7 @@ class Finding(NamedTuple):
     impact: str
     splits: list[str]
     summary: str
+    remediated: bool
 
     @property
     def designation(self) -> str:
@@ -133,7 +144,8 @@ def gather_findings(root: Path) -> list[Finding]:
             logger.warning("%s: impact=%s but no main_md_summary, skipping",
                            item.name, impact)
             continue
-        findings.append(Finding(item, impact, splits, summary))
+        remediated = fm.get("remediated", "").strip() == "true"
+        findings.append(Finding(item, impact, splits, summary, remediated))
     return findings
 
 
@@ -147,7 +159,9 @@ def split_cell(splits: list[str]) -> str:
 
 
 def render_table(findings: list[Finding]) -> str:
-    """Render the four-column Findings table as GitHub-flavored Markdown."""
+    """Render the four-column table. Returns an em-dash placeholder if empty."""
+    if not findings:
+        return "_(none)_"
     rows = ["| # | Finding | Split | Mainnet reach |",
             "|---|---|---|---|"]
     findings_sorted = sorted(
@@ -164,27 +178,80 @@ def render_table(findings: list[Finding]) -> str:
     return "\n".join(rows)
 
 
-# Match the Findings section: from the heading line through everything up
-# to (but not including) the next `## ` heading. Replaced wholesale.
-_FINDINGS_RE = re.compile(
-    r"(?m)^## Findings\b.*?(?=^## )",
-    re.DOTALL,
+# Heading lines that the regenerator owns. When walking the README, any of
+# these starts the findings region; the region ends at the next H2 that is
+# NOT one of these.
+_OWNED_HEADINGS = (
+    "## Findings",                # legacy
+    "## Active findings",         # current
+    "## Remediated findings",
 )
 
 
-def replace_findings_section(readme_path: Path, table: str) -> bool:
-    """Replace the body between `## Findings` and the next H2 with `table`.
+def _is_owned_h2(line: str) -> bool:
+    return any(line.startswith(h) for h in _OWNED_HEADINGS)
+
+
+def replace_findings_section(
+    readme_path: Path,
+    active_table: str,
+    remediated_table: str,
+    today: str,
+) -> bool:
+    """Replace the entire findings region with two regenerated sections.
+
+    Region = from the first `## Findings`/`## Active findings`/
+    `## Remediated findings` heading through to (but not including) the
+    next H2 heading that isn't one of those. Replaced wholesale by:
+
+        ## Active findings (as of <today>)
+
+        <active_table>
+
+        ## Remediated findings
+
+        <remediated_table>
 
     Returns True if the file changed on disk.
     """
     text = readme_path.read_text(encoding="utf-8")
-    replacement = f"## Findings\n\n{table}\n\n"
-    new_text, n = _FINDINGS_RE.subn(replacement, text)
-    if n != 1:
+    lines = text.splitlines()
+
+    # Find the first owned-H2.
+    start = next(
+        (i for i, line in enumerate(lines) if _is_owned_h2(line)),
+        None,
+    )
+    if start is None:
         raise RuntimeError(
-            f"expected exactly one '## Findings' section followed by an H2; "
-            f"found {n} match(es) in {readme_path}"
+            f"no '## Findings' / '## Active findings' / '## Remediated findings' "
+            f"heading found in {readme_path}"
         )
+
+    # Find the end: the first H2 after `start` that isn't one of ours.
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if lines[i].startswith("## ") and not _is_owned_h2(lines[i]):
+            end = i
+            break
+
+    # Build replacement.
+    replacement_lines = [
+        f"## Active findings (as of {today})",
+        "",
+        active_table,
+        "",
+        "## Remediated findings",
+        "",
+        remediated_table,
+        "",
+    ]
+
+    new_lines = lines[:start] + replacement_lines + lines[end:]
+    new_text = "\n".join(new_lines)
+    if text.endswith("\n"):
+        new_text += "\n"
+
     if new_text == text:
         return False
     readme_path.write_text(new_text, encoding="utf-8")
@@ -201,12 +268,16 @@ def main() -> int:
         return 1
 
     findings = gather_findings(project_root)
-    table = render_table(findings)
-    changed = replace_findings_section(readme, table)
+    active = [f for f in findings if not f.remediated]
+    remediated = [f for f in findings if f.remediated]
+    today = datetime.date.today().isoformat()
+
+    active_table = render_table(active)
+    remediated_table = render_table(remediated)
+    changed = replace_findings_section(readme, active_table, remediated_table, today)
     logger.info(
-        "%d finding(s) written to %s (%s)",
-        len(findings),
-        readme,
+        "%d active + %d remediated written to %s (%s)",
+        len(active), len(remediated), readme,
         "modified" if changed else "no changes",
     )
     return 0
