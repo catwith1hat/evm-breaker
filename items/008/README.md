@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: [129, 130, 131, 132]
 eips: [EIP-2537, EIP-7951]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -403,3 +403,15 @@ items #129 (G1/G2 ADD), #130 (PAIRING_CHECK), #131 (MAP_FP /
 MAP_FP2), and #132 (MSM gas discount table). Together they
 verify the full Prague-active precompile surface is uniform
 across all six clients.
+
+Code citations re-verified against current Fusaka checkouts on
+2026-05-07: geth `core/vm/contracts.go:938-939` (G1_ADD strict
+equality), besu
+`AbstractBLS12PrecompiledContract.java:90` (`inputLimit = inputLen
++ 1`), erigon `execution/vm/contracts.go:910` (G1_ADD), revm
+`bls12_381/g1_add.rs:25` + `bls12_381_const.rs:141-145`, ethrex
+`crates/vm/levm/src/precompiles.rs:35-36,1409,1441`, nethermind
+`Bls12381G1AddPrecompile.cs:29` (`ValidateInputLength`). besu test
+fixture at `evm/src/test/resources/.../precompile/g1_add.csv`
+still present with the 255/256/257-byte boundary cases. No
+regressions; status promoted to `final`.

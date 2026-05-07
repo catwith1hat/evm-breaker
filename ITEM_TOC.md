@@ -11,7 +11,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#5](items/005/) | P256VERIFY (EIP-7951, Osaka secp256r1 precompile) | final |
 | [#6](items/006/) | BN254 ecAdd / ecMul / ecPairing (alt_bn128, EIP-196/197) | final |
 | [#7](items/007/) | EIP-7823 / EIP-7883 — Osaka ModExp gas and input-size changes | final |
-| [#8](items/008/) | Precompile input length handling | source-code-reviewed |
+| [#8](items/008/) | Precompile input length handling | final |
 | [#9](items/009/) | BLS12-381 G2Add — affine y=0 division-by-zero (ethrex) | final |
 | [#10](items/010/) | EIP-7702 set-code transaction handling | final |
 | [#11](items/011/) | EIP-7623 floor data gas | final |
