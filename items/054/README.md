@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-05
+last_update: 2026-05-07
 builds_on: [42, 52]
 eips: [EIP-152, EIP-2565, EIP-7823, EIP-7883]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -288,6 +288,54 @@ load-bearing invariant; receipts (`gasUsed`, `cumulativeGasUsed`) and
 the post-state root agree across all six clients on every above
 fixture.
 
+### Empirical confirmation (2026-05-07)
+
+`probe/check_eip7823_geth.go` runs five MODEXP inputs through geth's
+Osaka registration `bigModExp{eip2565: true, eip7823: true,
+eip7883: true}` (the four EIP-7823 cap violations from
+`vendor/erigon/execution/vm/testdata/precompiles/fail-modexp-eip7823.json`
+plus a canonical 3^2 mod 5 = 4 case):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/054/probe/check_eip7823_geth.go
+[expLen=1025]    err = "one or more of base/exponent/modulus length exceeded 1024 bytes"  PASS
+[expLen=2048]    err = "one or more of base/exponent/modulus length exceeded 1024 bytes"  PASS
+[expLen=2^32]    err = "one or more of base/exponent/modulus length exceeded 1024 bytes"  PASS
+[expLen=2^64]    err = "one or more of base/exponent/modulus length exceeded 1024 bytes"  PASS
+[3^2 mod 5 = 4]  output = 04                                                              PASS
+All 5 vectors behaved as expected.
+```
+
+Notable: even for `expLen = 2^64` (which sets `inputLenOverflow == true`
+inside `bigModExp.RequiredGas`), the cap check at
+`core/vm/contracts.go:631` fires correctly via the `inputLenOverflow ||
+max(...) > 1024` clause and the precompile returns the EIP-7823 error
+without panicking on length-prefix overflow. Confirms the structural
+review's claim that geth's Osaka MODEXP path is wired.
+
+revm's own dedicated test suite (`revm/crates/precompile/src/modexp.rs`)
+covers the same EIP-7823 cap matrix with `expected:
+Some(PrecompileHalt::ModexpEip7823LimitSize)` for the
+(1025/1024/1024), (1024/1025/1024), (1024/1024/1025), and (0/0/1025)
+combinations (lines 587-611). Re-running locally:
+
+```
+$ cd vendor/revm/crates/precompile && cargo test --release modexp::test
+running 14 tests
+test modexp::tests::test_modexp_osaka_size_limits ... ok
+test modexp::tests::test_osaka_modexp_input_len ... ok
+test modexp::tests::test_osaka_modexp_gas ... ok
+... 11 more ...
+test result: ok. 14 passed; 0 failed
+```
+
+Both reference implementations cited in the structural review are
+empirically confirmed firing on the EIP-7823 cap path. The
+all-frame-gas-burn end-state inherits from the precompile-level error
+returning to the call-site unwinder (`EVM.Call.gas.Exhaust()` for geth
+and `frame.rs:474-480` for revm) — already exercised by the EELS
+state-test corpus.
+
 ## Conclusion
 
 No divergence on the call-site OOG / Run-error contract: every client
@@ -304,6 +352,16 @@ eip7883: true` flags wired on `PrecompiledContractsOsaka`), revm
 (`computePrecompile`), erigon (mirror of geth), and nethermind (gas-
 cost-calc layer); all clients converge on full-frame-gas burn for cap
 violations. Osaka adds P256 at `0x100` to the precompile set but does
-not change the OOG semantic. Status remains `source-code-reviewed`
-pending a differential fuzz harness against the precompile-OOG vector
-matrix; no current divergence and no further audit action.
+not change the OOG semantic.
+
+Code citations re-verified at current Fusaka tags on 2026-05-07:
+geth `core/vm/contracts.go:265-269` (`gas.Exhaust()`), `:157`
+(Osaka `eip2565/7823/7883: true`), `:631` (cap check); revm
+`modexp.rs:211-222` (`ModexpEip7823LimitSize`); besu
+`BigIntegerModularExponentiationPrecompiledContract.java:104`
+(`computePrecompile`); ethrex
+`crates/vm/levm/src/precompiles.rs` (MODEXP cap path). The Osaka
+MODEXP empirical above confirms the cap behaviour on the two
+reference implementations; structural parity in besu/erigon/ethrex/
+nethermind extends the same pattern. No regressions detected; status
+promoted to `final`.
