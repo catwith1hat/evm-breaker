@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: []
 eips: [EIP-2537]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -174,9 +174,11 @@ revm; BLST handles zero Fp2 correctly. ✓ H2.
     against ethrex's `FP2_ZERO_MAPPED_TO_G2`.
   - **Per-client expected outcome:** Both byte sequences are
     256 bytes and byte-identical.
-  - **Empirical result (2026-05-06)**: **MATCH —
-    ethrex `FP2_ZERO_MAPPED_TO_G2` is correct. No consensus
-    risk.** Output:
+  - **Empirical result (re-confirmed 2026-05-07 against
+    ethrex `v11.0.0-4-g3aaeae948` and go-ethereum
+    `v1.17.2-107-gefd6cdcff`)**: **MATCH — ethrex
+    `FP2_ZERO_MAPPED_TO_G2` is correct. No consensus risk.**
+    Output:
 
     ```
     canonical (256 bytes): 00000000000000000000000000000000018320896ec9eef9d5e619848dc29ce266f413d02dd31d9b9d44ec0c79cd61f18b075ddba6d7bd20b7ff27a4b324bfce…

@@ -5,7 +5,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | # | Title | Status |
 |---|---|---|
 | [#1](items/001/) | BLS12-381 G1Add / G2Add cross-client correctness | final |
-| [#2](items/002/) | BLS12-381 MAP_FP2_TO_G2 with zero input — ethrex hardcoded constant | source-code-reviewed |
+| [#2](items/002/) | BLS12-381 MAP_FP2_TO_G2 with zero input — ethrex hardcoded constant | final |
 | [#3](items/003/) | ModExp gas — adjusted exponent length with exponent=0 | final |
 | [#4](items/004/) | ECRecover v-value validation | final |
 | [#5](items/005/) | P256VERIFY (EIP-7951, Osaka secp256r1 precompile) | final |
