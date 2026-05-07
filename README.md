@@ -18,7 +18,6 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 
 | # | Finding | Split | Mainnet reach |
 |---|---|---|---|
-| [#127](items/127/) | ethrex accepts blob versioned hash with 0x02 prefix | ethrex (1-vs-5) | Active — proposer |
 | [#44](items/044/) | revm/reth bytecode-decoder rejects malformed `0xef01...` prefixes as bad EIP-7702 designators; 5 strict clients accept as legacy bytecode | reth (1-vs-5) | D — custom chain |
 | [#45](items/045/) | tx-level consequence of #44: revm/reth refuse state with malformed `0xef01...` sender bytecode; 5 strict clients reject the tx instead | reth (1-vs-5) | D — custom chain |
 | [#45b](items/045b/) | revm/reth `fake_exponential` u128 overflow → wrong BLOBBASEFEE | reth (1-vs-5) | D — custom chain |
@@ -43,6 +42,7 @@ Full methodology, prompt templates, and repository conventions: [METHODOLOGY.md]
 | # | Finding | Split | Mainnet reach |
 |---|---|---|---|
 | [#15](items/015/) | ethrex BLS12-381 `from_uncompressed` misinterpreted byte[0]=0x40 as the infinity flag, returning the identity point instead of rejecting coords ≥ p (5-vs-1; fixed upstream in ethrex 28f3e58677) | ethrex (1-vs-5) | Active — anyone |
+| [#127](items/127/) | ethrex accepted blob versioned hash with 0x02 prefix (5-vs-1; fixed upstream in ethrex 0458d5e67) | ethrex (1-vs-5) | Active — proposer |
 
 ## Cross-cutting observations
 

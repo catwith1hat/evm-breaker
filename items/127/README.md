@@ -1,11 +1,12 @@
 ---
 status: fuzzed
 impact: mainnet-proposer
-last_update: 2026-05-06
+last_update: 2026-05-07
 builds_on: [104, 117, 119, 126]
 eips: [EIP-4844, EIP-7594]
 splits: [ethrex]
-# main_md_summary: ethrex accepts blob versioned hash with 0x02 prefix
+# main_md_summary: ethrex accepted blob versioned hash with 0x02 prefix (5-vs-1; fixed upstream in ethrex 0458d5e67)
+remediated: true
 go_ethereum_version: v1.17.2-107-gefd6cdcff
 ethrex_version: v10.0.0-9-g274fb64411
 besu_version: 26.5.0-20-gf41869ed79
@@ -20,16 +21,24 @@ nethermind_version: 1.38.0-unstable-g1ce5d3101f
 
 EIP-4844 mandates that every blob versioned hash starts with the
 single fixed byte `KZG_COMMITMENT_VERSION = 0x01`. Five of the six
-audited clients enforce this strictly at tx admission. **ethrex
-accepts both `0x01` and `0x02`** via the constant
-`VALID_BLOB_PREFIXES = [0x01, 0x02]` (`crates/vm/levm/src/constants.rs:69`),
-making it the lone permissive client.
+audited clients enforce this strictly at tx admission. At the audit
+pin (`v10.0.0-9-g274fb64411`), **ethrex accepted both `0x01` and
+`0x02`** via the constant `VALID_BLOB_PREFIXES = [0x01, 0x02]`
+(`crates/vm/levm/src/constants.rs:69`), making it the lone permissive
+client.
 
 A live cross-client fork was empirically confirmed on a Kurtosis
 ethrex+geth devnet (`items/127/kurtosis/prove_fork.py`): the same
 `engine_newPayloadV4` request returns `VALID` from ethrex and
 `INVALID (blob 0 has invalid hash version)` from geth. **Hypothesis
 confirmed; 5-vs-1 split.**
+
+**Remediated upstream** in ethrex commit `0458d5e67` (PR #6568, *fix(l1):
+reject blob versioned hash with non-0x01 prefix in LEVM tx validation*),
+post-dating the audit pin. The constant is now
+`VALID_BLOB_PREFIXES: [u8; 1] = [VERSIONED_HASH_VERSION_KZG]` (just
+0x01), so ethrex aligns with the other five clients. Verified locally
+against ethrex `main` HEAD `3aaeae948`.
 
 ## Question
 
@@ -403,14 +412,20 @@ emerges only at admission.
 
 ## Conclusion
 
-**Active divergence confirmed.** ethrex's `VALID_BLOB_PREFIXES = [0x01,
-0x02]` accepts blob versioned hashes with first byte `0x02` in
-addition to the spec-mandated `0x01`. The other five clients (geth,
-erigon, besu, nethermind, revm/reth) strictly reject any version
-byte other than `0x01`. The divergence is `mainnet-proposer`
-reachable: any validator running ethrex can propose a block with a
-`0x02`-prefixed blob tx and split the chain along EL-implementation
-lines.
+**Remediated upstream (2026-05-07).** At the audit pin
+(`v10.0.0-9-g274fb64411`), ethrex's `VALID_BLOB_PREFIXES = [0x01, 0x02]`
+accepted blob versioned hashes with first byte `0x02` in addition to
+the spec-mandated `0x01`. The other five clients (geth, erigon, besu,
+nethermind, revm/reth) strictly reject any version byte other than
+`0x01`. The divergence was `mainnet-proposer` reachable: any validator
+running ethrex could propose a block with a `0x02`-prefixed blob tx and
+split the chain along EL-implementation lines.
+
+ethrex commit `0458d5e67` (PR #6568, *fix(l1): reject blob versioned
+hash with non-0x01 prefix in LEVM tx validation*) tightened the
+constant to `VALID_BLOB_PREFIXES: [u8; 1] = [VERSIONED_HASH_VERSION_KZG]`
+(just 0x01). Verified locally against ethrex `main` HEAD `3aaeae948`.
+Audit role on this item is closed (`remediated: true`).
 
 The live fork has been demonstrated empirically on a Kurtosis
 ethrex+geth devnet with Prague active from genesis; see
