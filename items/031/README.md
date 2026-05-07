@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-04
+last_update: 2026-05-07
 builds_on: [32, 37, 41, 46, 47]
 eips: []
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -121,15 +121,55 @@ Original audit: ~25,000 differential checks — zero mismatches (items #32, #37,
 #41, #46, #47). EF state-test corpus covers ADD/SUB/SAR/SHR/SHL; Besu 26.5.0
 passes the full corpus, providing empirical coverage of the new operations.
 
-Recommended follow-up: targeted differential testing of `UInt256.add`,
-`UInt256.sub`, `UInt256.sar`/`shr`/`shl` against Java `BigInteger` — same
-methodology as items #32 and #46. Lower priority than the original Knuth audit
-due to simpler algorithms.
+### F1 — ADD/SUB/SAR/SHR/SHL differential closure (2026-05-07)
+
+`TestAddSubShift.java` in this directory — extends the same `BigInteger`
+differential pattern from `items/032/TestDivMod.java` to the five new
+operations added in besu 26.5.0. Section coverage:
+
+1. trivial edges: 14 boundary values × 14 boundary values for ADD/SUB
+2. ADD wrap-around: max+1=0, complement, doubling, x+max identity
+3. SUB underflow: 0-1=max, x-x=0, x-max=x+1
+4. carry/borrow propagation across all four limb boundaries (u0/u1/u2/u3)
+5. shift-amount sweep 0..256 × 5 representative values per shift for
+   SHL/SHR/SAR
+6. shift ≥ 256 clamp (SHL/SHR → 0; SAR → 0 if positive, MAX_U256 if negative)
+7. 4000 random ADD/SUB pairs + 4000 random shift triplets (biased toward
+   the [0, 256) and near-256 ranges where the limb-shift code branches)
+8. algebraic identities: (x+y)-y == x and (x<<k)>>k == x mod 2^(256-k)
+
+Run from this directory:
+
+```bash
+cd items/031
+javac -cp . TestAddSubShift.java
+java  -cp . TestAddSubShift
+```
+
+Result on besu `26.5.0-20-gf41869ed79`:
+
+```
+Done. Checks: 25183  Failures: 0
+```
+
+The new ADD/SUB/SAR/SHR/SHL surface in besu 26.5.0 is now empirically
+covered at the same depth as the original Knuth division audit.
+Combined with the original closure, every UInt256 EVM-arithmetic
+operation (ADD, SUB, ADDMOD, MULMOD, DIV, MOD, SDIV, SMOD,
+SAR, SHR, SHL) has been differentially validated against Java
+`BigInteger`.
 
 ## Conclusion
 
 No active divergence. H1–H4 satisfied. The original audit coverage remains
 valid. Three new operation categories (ADD, SUB, SAR/SHR/SHL) extend the
-UInt256 surface in 26.5.0 and represent untested differential surface, but use
-simpler algorithms and pass the EF corpus. The "latent arithmetic bug" hypothesis
-is weakened further. Recommended: differential testing of ADD/SUB/SAR/SHR/SHL.
+UInt256 surface in 26.5.0; F1 above closes the differential gap that the
+prior version of this item flagged as a recommended follow-up. The "latent
+arithmetic bug" hypothesis is now empirically dismissed across the full
+UInt256 EVM surface.
+
+Code citations re-verified against besu `26.5.0-20-gf41869ed79` on
+2026-05-07: `UInt256.java:462` (`add`), 474 (`sub`), 667 (`sar`), 691
+(`shr`), 765 (`shl`); the Knuth division core at lines 1107-1234 is
+unchanged from the original audits in #32/#37/#41/#46/#47. No regressions
+detected; status promoted to `final`.

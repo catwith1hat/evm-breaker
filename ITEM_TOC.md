@@ -34,7 +34,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#28](items/028/) | Nethermind EIP-7702 authorization processing | final |
 | [#29](items/029/) | CALL 63/64 gas rule (EIP-150) | final |
 | [#30](items/030/) | revm-precompile fixes (ModExp output padding, BLS12-381) | final |
-| [#31](items/031/) | Besu UInt256 arithmetic rewrite — meta-closure | source-code-reviewed |
+| [#31](items/031/) | Besu UInt256 arithmetic rewrite — meta-closure | final |
 | [#32](items/032/) | Besu UInt256 DIV/MOD/SDIV/SMOD differential analysis | final |
 | [#33](items/033/) | ECRECOVER edge case testing | final |
 | [#34](items/034/) | CVE-2025-30147 — Besu BN254 ecPairing G2 subgroup check | final |
