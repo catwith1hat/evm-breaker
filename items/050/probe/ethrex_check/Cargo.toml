@@ -1,0 +1,15 @@
+[package]
+name = "ethrex-blake2f-probe"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "verify"
+path = "src/bin/verify.rs"
+
+[features]
+default = ["std"]
+std = []

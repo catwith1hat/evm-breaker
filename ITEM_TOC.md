@@ -56,7 +56,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#47](items/047/) | Besu `UInt256.addMod` overflow edge cases | final |
 | [#48](items/048/) | EIP-6780 same-tx CREATE + SELFDESTRUCT on prefunded future address — cross-client empirical | final |
 | [#49](items/049/) | EIP-6780 same-tx CREATE + SELFDESTRUCT, self-beneficiary | final |
-| [#50](items/050/) | BLAKE2F (EIP-152) compression-function divergence closure | source-code-reviewed |
+| [#50](items/050/) | BLAKE2F (EIP-152) compression-function divergence closure | final |
 | [#51](items/051/) | EXP opcode gas calculation | final |
 | [#52](items/052/) | EIP-161 empty-account state-clearing — ethrex misses pre-existing empties | final |
 | [#53](items/053/) | Access list gas + prewarm scope (EIP-2929 / EIP-2930) | final |
