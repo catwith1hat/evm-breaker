@@ -22,6 +22,7 @@ builds_on: [<item-number>, <item-number>, ...]
 eips: [EIP-<number>, EIP-<number>, ...]
 splits: [<client>, <client>, ...]   # only when impact != none
 # main_md_summary: <one-line summary>   # YAML comment, only when impact != none
+remediated: true                     # optional; set when the divergence is fixed upstream
 go_ethereum_version: <version_tag>
 ethrex_version: <version_tag>
 besu_version: <version_tag>
@@ -81,6 +82,9 @@ Notes on the front matter:
   as a YAML comment line `# main_md_summary: <text>` inside the front
   matter, so GitHub's metadata-table renderer skips it. Required when
   `impact != none`; omitted when `impact: none`.
+* `remediated` is an optional flag; set to `true` (the only allowed value)
+  when the divergence has been fixed upstream and the audit's role on this
+  item is closed. Omit otherwise.
 * `splits` lists the clients (not codebases — use `reth` rather than `revm`)
   that would follow a divergent path away from correct mainnet behaviour.
   They don't all have to follow the same divergent path — just split off.

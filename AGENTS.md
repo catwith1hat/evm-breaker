@@ -125,6 +125,11 @@ rather than `revm` is used: H3 client subsections under `## Findings`
 use `revm` because the EVM-level divergence lives in revm; `splits:`
 talks consensus, which is at the client level.)
 
+An optional `remediated: true` flag in the front matter marks an item
+whose divergence has been fixed upstream and the audit's role is closed.
+The presubmit accepts the field if absent; if present, the only allowed
+value is `true`.
+
 Cross-references to prior items live in `builds_on:` (front matter), not
 prose. The relevant EIPs go in `eips:`.
 

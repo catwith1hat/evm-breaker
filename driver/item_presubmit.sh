@@ -27,6 +27,9 @@
 #                                            impact != none; one-line summary
 #                                            in the shape of the main
 #                                            README.md's Findings-table cell.
+#       remediated:  true                    optional; when present must be
+#                                            `true`. Marks an item whose
+#                                            divergence was fixed upstream.
 #       go_ethereum_version:
 #       ethrex_version:
 #       besu_version:
@@ -327,6 +330,25 @@ check_item() {
             echo "$label: '# main_md_summary:' must have non-empty text" >&2
             rc=1
         fi
+    fi
+
+    # `remediated:` — optional flag. When present, value must be `true`.
+    if (( fm_close >= 0 )); then
+        local i
+        for ((i=1; i<fm_close; i++)); do
+            if [[ "${lines[$i]}" == "remediated:"* ]]; then
+                local rem_value=""
+                if [[ "${lines[$i]}" =~ ^[^:]+:[[:space:]]*(.*)$ ]]; then
+                    rem_value="${BASH_REMATCH[1]}"
+                    rem_value="${rem_value%"${rem_value##*[![:space:]]}"}"
+                fi
+                if [[ "$rem_value" != "true" ]]; then
+                    echo "$label: 'remediated:' must be 'true' if present (got: '$rem_value')" >&2
+                    rc=1
+                fi
+                break
+            fi
+        done
     fi
 
     # Build the required H2 sequence based on impact.
