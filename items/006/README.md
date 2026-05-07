@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-04
+last_update: 2026-05-07
 builds_on: []
 eips: [EIP-196, EIP-197]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -207,3 +207,10 @@ No divergence at the versions above. CVE-2024-25108 and CVE-2025-30147 are
 patched across all clients. No Osaka/Fusaka changes affect these precompiles.
 The two monitoring items above (substrate-bn, besu Java fallback) are
 lower-priority follow-ups, not active risks.
+
+Code citations re-verified against current Fusaka checkouts on 2026-05-07:
+geth `cloudflare/twist.go:47-64`, besu
+`AltBN128PairingPrecompiledContract.java:165` and `AltBn128Fq2Point.java:107`,
+erigon `gnark_bn254.go:101`, revm `arkworks.rs:92`, ethrex `provider.rs:321`,
+nethermind `Nethermind.Evm.Precompiles/BN254.cs:210` — all unchanged. No
+regressions detected; status promoted to `final`.
