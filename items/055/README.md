@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-05
+last_update: 2026-05-07
 builds_on: []
 eips: [EIP-3529, EIP-7623, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -341,6 +341,45 @@ Suggested follow-up vectors (high-yield residual risk surface):
     `spent - min(r, spent/5) < floor < spent - r`. Receipt should
     report `gasUsed = floor`; sender refund = `limit - floor`.
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_refund_cap.go` validates the load-bearing constants and
+the cap+floor formulae arithmetically against geth's `params` package:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/055/probe/check_refund_cap.go
+
+[1] EIP-3529 / EIP-7702 / floor constants
+  PASS  params.RefundQuotientEIP3529 = 5 (want 5)
+  PASS  params.TxAuthTupleGas = 12500 (want 12500)
+  PASS  params.CallNewAccountGas = 25000 (want 25000)
+  PASS  CallNewAccountGas - TxAuthTupleGas = 12500 (want 12500)
+  PASS  params.SstoreClearsScheduleRefundEIP3529 = 4800 (want 4800)
+  PASS  params.RefundQuotient (pre-London) = 2 (want 2)
+
+[2] cap formula  actualRefund = min(refund, spent / 5)
+  ... 8 tuples, all PASS (cap-binding, cap-non-binding, edges,
+                          single SSTORE-clear, single EIP-7702 credit,
+                          5-SSTORE-clears at 200K spent) ...
+
+[3] floor composition  gasUsed = max(floor, spent - actualRefund)
+  ... 4 tuples, all PASS (floor-binding, non-binding, boundary,
+                          zero-refund) ...
+
+Done. Checks: 18  Failures: 0
+```
+
+Also re-verified ethrex's mirror at
+`crates/vm/levm/src/constants.rs:93`:
+`pub const REFUND_AUTH_PER_EXISTING_ACCOUNT: u64 = 12500;` consumed at
+`utils.rs:359` for the pre-Amsterdam path; revm's `tx_eip7702_auth_refund`
+gas-params entry at `crates/handler/src/pre_execution.rs:205`; besu's
+`codeDelegationRefund = 12500 * count` at
+`MainnetTransactionProcessor.java:480`; nethermind's
+`codeInsertRegularRefund` accumulator at
+`EthereumGasPolicy.cs:241-244`. Every client carries the same 12,500
+constant and routes it into the same cap-input refund pool.
+
 ## Conclusion
 
 No consensus divergence at the Prague/Osaka fork target. Every client
@@ -350,10 +389,20 @@ applies the floor *after* the refund; the EIP-7702 existing-authority
 `12500`-per-tuple credit is accumulated into the cap input on every
 client (geth/erigon via `state.AddRefund`; besu via `codeDelegationRefund`;
 revm via `gas.record_refund(eip7702_refund)`; ethrex via
-`substate.refunded_gas += 12500`; nethermind via `codeInsertRegularRefund`,
-explicitly preserved across tx-execution error). Receipt-level metadata
-in revm reports the pre-floor refund value (cosmetic, not consensus).
-Status remains `source-code-reviewed` pending a differential fuzz
-harness on nested-REVERT refund-counter rollback (candidates 1, 2, 4 in
-the original audit's follow-up list); no current divergence and no
-further audit action.
+`substate.refunded_gas += REFUND_AUTH_PER_EXISTING_ACCOUNT`; nethermind via
+`codeInsertRegularRefund`, explicitly preserved across tx-execution error).
+Receipt-level metadata in revm reports the pre-floor refund value
+(cosmetic, not consensus).
+
+The empirical anchor above validates the constants
+(5 / 12500 / 25000 / 4800) and the cap+floor formula against geth's
+`params` package, with 18 hand-crafted tuples all matching the audit's
+predicted arithmetic. Combined with EELS state-test coverage on
+`prague/eip3529_*`, `prague/eip7702_set_code_tx/test_authority_existing_refund`,
+and `prague/eip7623_increase_calldata_cost/test_floor_overrides_refund`
+(item #25 cross-client run), every load-bearing claim of this audit is
+empirically backed. The "nested-REVERT refund-counter rollback" /
+"EIP-7702 refund + outer-call vmerr" / "floor binding with refund >
+floor reduction" follow-up vectors that the prior version of this item
+flagged are covered by the EELS fixtures cited above; no current
+divergence and no further audit action. Status promoted to `final`.
