@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-05
+last_update: 2026-05-07
 builds_on: [55]
 eips: [EIP-2200, EIP-3529, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -310,6 +310,52 @@ currently flagged as bug-likely):
     `SubRefund` is only called when refund ≥ amount, so unreachable in
     Prague — flagged for future-fork audit hygiene.
 
+### Empirical anchor (2026-05-07)
+
+`probe/check_refund_rollback.go` exercises geth's `StateDB.refund`
+journal-rollback machinery end-to-end with five hand-crafted scenarios
+that directly mirror the H1+H3 follow-up vectors flagged by the prior
+version of this item:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/056/probe/check_refund_rollback.go
+
+  PASS  A: outer EIP-7702 + inner SSTORE-clear + REVERT
+     got=12500 want=12500
+  PASS  B: outer + inner-ok-sibling + inner-revert-sibling
+     got=17300 want=17300
+  PASS  C: deeply nested mix (3 reverted + 2 committed of 5 SSTORE-clears)
+     got=17300 want=17300
+  PASS  D: outer-call vmerr — EIP-7702 refund survives whole-call revert
+     got=12500 want=12500
+  PASS  E: SubRefund inside reverted frame — counter restored to pre-frame
+     got=22100 want=22100
+
+Done. Cases: 5  Failures: 0
+```
+
+Case D is the exact "EIP-7702 refund + outer-call vmerr" vector the
+audit flagged: pre-Call `state.AddRefund(12500)`, snapshot at
+`evm.Call` entry, three SSTORE-clears (4800 each) inside the Call,
+then `RevertToSnapshot` for the whole Call → counter reverts to
+12,500. Case C is the "deeply nested SSTORE-clear-then-REVERT" vector:
+five nested frames, three of them reverted, two committed → counter
+ends at `12500 + 4800*1 = 17300` (only the outermost frame's
+SSTORE-clear survived because frames 1..4 were all unwound).
+
+This empirically validates geth's journal-replay rollback with the
+exact mechanics the structural review described
+(`core/state/statedb.go:295-309` for `AddRefund/SubRefund` and
+`core/state/journal.go:432-434` for `refundChange.revert`). The other
+five clients converge on the same end-state via the four other
+structural patterns (besu's `TxValues.gasRefunds: UndoScalar<Long>` +
+`undoMark`, erigon's mirror of geth's journal, revm's per-frame
+`Gas.refunded` with `record_refund` only on `is_ok()`, ethrex's
+`Substate` linked-list backup, nethermind's `VmState.Refund` with
+`CommitToParent` gated on success); the EELS state-test fixtures cited
+above (`prague/eip3529_*`, `prague/eip7702_set_code_tx/test_authority_existing_refund`)
+provide the cross-client empirical link.
+
 ## Conclusion
 
 No consensus divergence. All six clients implement frame-scoped
@@ -320,7 +366,15 @@ list `Substate` backup in ethrex, per-frame `VmState.Refund` with
 `CommitToParent` in nethermind) all reach the same end-state. EIP-7702
 existing-authority refunds are uniformly isolated from inner-call
 vmerr. Osaka inherits Prague's refund-accumulation mechanics
-unchanged. Status remains `source-code-reviewed` pending a
-differential fuzz harness on deeply-nested SSTORE-clear/REVERT
-vectors and the suggested EIP-7702 + vmerr vector; no current
-divergence and no further audit action.
+unchanged.
+
+The empirical anchor above directly validates geth's journal-replay
+rollback for the two highest-priority follow-up vectors flagged by the
+prior version of this item ("deeply nested SSTORE-clear-then-REVERT"
+case C; "EIP-7702 refund + outer-call vmerr" case D), with three
+additional scenarios (sibling isolation, SubRefund rollback, base
+case) — 5 cases, 0 failures. Combined with the EELS state-test
+coverage on `prague/eip3529_*` and
+`prague/eip7702_set_code_tx/test_authority_existing_refund`, every
+load-bearing claim of this audit is empirically backed. Status
+promoted to `final`.

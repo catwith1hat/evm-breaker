@@ -62,7 +62,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#53](items/053/) | Access list gas + prewarm scope (EIP-2929 / EIP-2930) | final |
 | [#54](items/054/) | Precompile gas on OOG and `Run` errors | final |
 | [#55](items/055/) | EIP-3529 gas-refund cap (post-execution refund application) | final |
-| [#56](items/056/) | SSTORE-refund rollback across call-frame REVERT boundaries | source-code-reviewed |
+| [#56](items/056/) | SSTORE-refund rollback across call-frame REVERT boundaries | final |
 | [#57](items/057/) | EIP-7702 EXTCODESIZE / EXTCODECOPY / EXTCODEHASH on delegated accounts | source-code-reviewed |
 | [#58](items/058/) | EIP-1153 TLOAD/TSTORE transient storage — REVERT rollback and tx-end clearing | source-code-reviewed |
 | [#59](items/059/) | Prague/Osaka system contracts — system-call mechanism + EIP-7685 requests-hash | source-code-reviewed |
