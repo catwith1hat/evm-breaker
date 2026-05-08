@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [63, 70, 71, 73, 74]
 eips: [EIP-140, EIP-170, EIP-211, EIP-3541]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -847,3 +847,71 @@ with the canonical `len == 0` short-circuit), `RETURN(0, u256::MAX)`
 (memory-expansion OOG ceiling), CREATE + RETURN with EIP-3541
 `0xEF` prefix and EIP-170 over-limit, and STATICCALL containing
 each of the four exit opcodes (no write-protection check).
+
+## Empirical anchor
+
+`probe/check_frame_exit.go` runs against geth's vendor tree via
+`runtime.Execute` (a thin wrapper over `vm.EVM.Call`) and asserts
+both the gas cost and the exit-signal classification (success,
+revert, OOG, invalid-opcode) for each priority bytecode from the
+`Empirical tests` section of this document.
+
+  * **S1**: single STOP byte → 0 gas consumed, `nil` error, empty
+    output.
+  * **S2**: `PUSH1 0, POP, STOP` → 5 gas, no error, empty output.
+  * **R1**: `PUSH1 32, PUSH1 0, RETURN` → 9 gas (`3 + 3 + 0` base
+    + 3 memory-expansion for 1 word), 32 zero bytes returned.
+  * **R2 (priority)**: `PUSH1 0, PUSH32 0xFF…FF, RETURN` (offset =
+    `u256::MAX`, length = 0) → 6 gas, `nil` error, empty output —
+    confirms that geth's `calcMemSize64` short-circuits on
+    `length64 == 0` BEFORE evaluating the offset, exactly matching
+    the source-only audit conclusion.
+  * **R3 (priority)**: `PUSH32 0xFF…FF, PUSH1 0, RETURN` (offset =
+    0, length = `u256::MAX`) → halts with `vm.ErrGasUintOverflow`,
+    full 100,000 gas budget consumed, empty output. Confirms
+    geth's `calcMemSize64` raises `(0, true)` on `!l.IsUint64()`,
+    and the OOG path burns all frame gas.
+  * **V1**: `PUSH1 0, PUSH1 0, REVERT` → 6 gas,
+    `vm.ErrExecutionReverted`, empty output.
+  * **V2 (priority)**: `PUSH1 0, PUSH32 0xFF…FF, REVERT` (offset =
+    `u256::MAX`, length = 0) → 6 gas, `ErrExecutionReverted`, empty
+    output — same `len == 0` short-circuit as R2 in REVERT's
+    handler.
+  * **V3**: `PUSH4 0xdeadbeef, PUSH1 0, MSTORE, PUSH1 4, PUSH1 28,
+    REVERT` → `ErrExecutionReverted`, 4-byte payload `0xdeadbeef`
+    propagated to caller's RETURNDATA buffer.
+  * **I1**: explicit `0xFE` byte → halts with `vm.ErrInvalidOpCode`
+    (variant `INVALID`), full 100,000 gas budget consumed, empty
+    output.
+  * **I2**: unassigned byte `0x21` → halts with `vm.ErrInvalidOpCode`
+    (variant `opcode 0x21 not defined`), full gas burned, empty
+    output.
+  * **I3**: sweep over five unassigned / non-dispatched bytes
+    `{0x0c, 0x21, 0x4b, 0xa5, 0xae}` — every byte halts with
+    `vm.ErrInvalidOpCode`, full gas burned, empty output. Note
+    that `0x4b` decodes to a named opcode in the geth `OpCode`
+    enum but is not wired into the active jump table at the
+    Fusaka EL fork target, so the dispatch path is the same as
+    any other unassigned byte: `opUndefined` returns
+    `ErrInvalidOpCode` and the standard exceptional-halt path
+    burns all frame gas.
+  * **ST1**: REVERT runs to completion under runtime.Execute (no
+    `IsReadOnly` / `readOnly` flag check fires in the handler) —
+    indirectly confirmed by V1 succeeding under the default
+    runtime config and by direct source inspection of `opRevert`
+    in `core/vm/instructions.go:862-868`.
+
+27 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the
+end-to-end EVM dispatch loop, so the gas totals and exit-signal
+classifications exercise the post-pop memory-cost short-circuit
+(R2/V2), the pre-pop length-overflow short-circuit (R3), and
+the exceptional-halt full-gas-burn path (I1/I2/I3) directly. The
+remaining tests in the README's `Empirical tests` section
+(C1/C2/C3 CREATE-deploy edge cases, V3 caller-side gas refund,
+ST1 STATICCALL frame containment) are CALL-frame and CREATE
+mechanics covered by items #57, #63, and #70; the four exit-opcode
+handlers themselves contain no static-context check in any of the
+six clients (verified by source inspection in the Findings
+sections), so the V1-style direct REVERT exercise is sufficient
+to anchor the H6 hypothesis.
