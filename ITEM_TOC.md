@@ -122,7 +122,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#113](items/113/) | EIP-7702 multi-auth-same-authority "last-valid-wins" semantics | final |
 | [#114](items/114/) | Per-tx `gasUsed` computation with EIP-3529 refund cap + EIP-7623 floor at Prague | final |
 | [#115](items/115/) | Receipt RLP type-prefix encoding for typed transactions at Prague | final |
-| [#116](items/116/) | Log entry RLP encoding `[address, topics[], data]` at Prague | source-code-reviewed |
+| [#116](items/116/) | Log entry RLP encoding `[address, topics[], data]` at Prague | final |
 | [#117](items/117/) | Transactions trie RLP encoding for typed transactions at Prague | source-code-reviewed |
 | [#118](items/118/) | Withdrawals trie RLP encoding (EIP-4895) at Prague | source-code-reviewed |
 | [#119](items/119/) | EIP-7702 transaction sigHash + authorization sigHash at Prague | source-code-reviewed |

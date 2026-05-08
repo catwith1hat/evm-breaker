@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [103, 114, 115]
 eips: []
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -583,3 +583,97 @@ Recommendations for follow-up (out of scope):
 7. **Withdrawals trie RLP encoding** (EIP-4895) —
    `RLP([index, validator, address, amount])` per
    withdrawal. Verifies the `withdrawalsRoot` field.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_log_encoding.go`. The probe drives geth's
+auto-generated `Log.EncodeRLP` (in `core/types/gen_log_rlp.go`)
+across all canonicalization boundaries:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/116/probe/check_log_encoding.go
+
+[precondition] Address is 20 bytes; Hash is 32 bytes
+[H1-H4] byte-equality vs canonical re-impl across LOG0..LOG4 × 4 data
+        sizes (0, 1, 32, 100 bytes) — 20 pairs, all match exactly
+
+[T1.1, T2.3] hand-computed minimum-size LOG0:
+  d7 94 <addr20> c0 80   (24 wire bytes)
+
+[T2.1 priority] address 0x00…01 emitted as 0x94 || 19 zeros || 0x01
+  Wire is 24 bytes (NOT integer-encoded as 4 bytes)
+
+[T2.2 priority] topic 0x00…01 emitted as 0xa0 || 31 zeros || 0x01
+  Wire is 58 bytes (long-form outer list prefix f8 38)
+  byte 23 = 0xe1 (topics-list prefix); byte 24 = 0xa0; bytes 25..56 = topic
+
+[T2.4] data with leading zeros: full 32-byte length preserved (no compaction)
+[T2.5] long data (100 bytes): long-string prefix b8 64 at offset 24
+[H4]   empty topics → 0xc0; empty data → 0x80
+[H5]   derived fields (BlockNumber, TxHash, etc.) excluded from RLP
+       — derived-field-stuffed log encodes identically to bare consensus form
+
+[round-trip] encoded log RLP-decodes back to original Log
+
+[exhaustive] LOG0..LOG4 wire length:
+  LOG0=24  LOG1=58  LOG2=92  LOG3=125  LOG4=158
+  (boundaries: outer list goes long-form at LOG1+; topics list
+   stays short-form for LOG0/LOG1, long-form for LOG2..LOG4)
+
+Done. Checks: 51  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Byte-equality across 20 pairs** (LOG0..LOG4 × 4 data
+    sizes) vs an independent canonical re-implementation —
+    the strongest H1+H2+H3+H4 verification possible. Any
+    drift in field order, address-as-bytes encoding,
+    topic-as-bytes encoding, empty-list/empty-string
+    encoding, or excluded-field handling would break
+    byte-equality.
+  * **Address canonicalization (T2.1)**: address `0x00…01`
+    is encoded as `0x94 || 19 zeros || 0x01` (24 wire
+    bytes), NOT integer-stripped to `0x01` (which would
+    yield 4 wire bytes). This locks in the
+    "address-as-bytes-string-of-fixed-20-byte-width" rule.
+  * **Topic canonicalization (T2.2)**: topic `0x00…01` is
+    encoded as `0xa0 || 31 zeros || 0x01` (58 total wire
+    bytes for the LOG1 wrapping), NOT integer-stripped to
+    `0x01`. Same rule for topics.
+  * **Hand-computed minimum-size LOG0**: precise wire bytes
+    `d7 94 <addr20> c0 80` (24 bytes total). Locks in the
+    canonical empty-topics + empty-data form.
+  * **No compaction leakage**: data with 31 leading zeros
+    is preserved at full 32-byte length (not trimmed via
+    `LogForStorage` / besu's `encodeTrimmedData` path).
+  * **Long-string boundary**: 100-byte data triggers
+    long-string prefix `b8 64` (correct RLP boundary at >55
+    bytes).
+  * **Long-list boundaries**: LOG0 fits in short-form outer
+    list (1-byte prefix); LOG1+ requires long-form 2-byte
+    prefix (because outer list payload exceeds 55 bytes
+    once any topic is added). Verified at exact wire
+    lengths {24, 58, 92, 125, 158} for LOG0..LOG4.
+  * **Derived-field exclusion (H5)**: stuffing the Log struct
+    with `BlockNumber=99999`, `TxHash`, `TxIndex=7`, etc.
+    produces wire bytes IDENTICAL to a bare consensus-only
+    Log — the `rlp:"-"` tags work correctly.
+  * **Round-trip**: encoded log decodes back to the
+    original `Address`, `Topics`, and `Data` fields.
+
+The probe drives live geth symbols: `types.Log`,
+`types.Log.EncodeRLP` (auto-generated),
+`common.Address`, `common.Hash`, `rlp.EncodeToBytes`,
+`rlp.DecodeBytes`. Drift in any of them at vendor bumps
+breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side; the other five are source-code-reviewed via
+the cross-reference table for field order, byte-length
+canonicalization, empty encodings, canonical (non-compacted)
+trie path, and topic count enforcement at the LOG opcode.
