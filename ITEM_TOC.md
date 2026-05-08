@@ -109,7 +109,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#100](items/100/) | EIP-7702 auth tuple `chain_id == 0` (universal) (S1.4) | final |
 | [#101](items/101/) | EIP-7702 self-delegation nonce ordering (S1.5) | final |
 | [#102](items/102/) | DELEGATECALL into 7702-delegated account (S1.3) | final |
-| [#103](items/103/) | Receipt bloom filter byte-ordering (S8.1) | source-code-reviewed |
+| [#103](items/103/) | Receipt bloom filter byte-ordering (S8.1) | final |
 | [#104](items/104/) | KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5) | source-code-reviewed |
 | [#105](items/105/) | EIP-7685 requests hash composition | source-code-reviewed |
 | [#106](items/106/) | EIP-6110 deposit log ABI parsing | fuzzed |

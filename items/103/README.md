@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: []
 eips: [EIP-1186]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -492,3 +492,81 @@ Recommendations for follow-up (out of scope):
    structurally different; a documentation note in the
    spec or each codebase's bloom module would help future
    reviewers reconcile the two conventions.
+
+## Empirical anchor
+
+`probe/check_bloom_byte_ordering.go` exercises geth's
+`types.Bloom.Add(data)` (the per-item bit-set) and
+`types.CreateBloom(receipt)` (the receipt-level aggregator)
+against an independent re-implementation of the EIP-1186
+algorithm:
+
+```go
+func canonicalBloomForOne(item []byte) [256]byte {
+    h := crypto.Keccak256(item)
+    var bloom [256]byte
+    for k := 0; k < 6; k += 2 {
+        idx := binary.BigEndian.Uint16(h[k:k+2]) & 0x7FF
+        byteIdx := 255 - int(idx>>3)
+        bitIdx := int(idx & 0x7)
+        bloom[byteIdx] |= 1 << bitIdx
+    }
+    return bloom
+}
+```
+
+Each test computes both the geth output and the canonical
+output and asserts byte-for-byte equality of the 256-byte
+bloom.
+
+  * **T1.1**: `keccak(0xFF × 32)` — bloom matches.
+  * **T1.2**: `keccak(0x00 × 32)` — bloom matches.
+  * **T1.3**: single byte `0x01` right-padded — matches.
+  * **T1.4**: address `0x0000…0001` left-padded — matches.
+  * Plus `0xdeadbeef` (4-byte address-like) and a counting
+    pattern (`0x0102…001f`) — both match.
+  * **T2.1**: cumulative bloom over 4 distinct log items.
+    geth's `Bloom.Add` repeated 4 times = canonical OR of
+    the 4 per-item blooms. 12 distinct bits set.
+  * **T3.1**: `types.CreateBloom(receipt)` for a receipt
+    with 1 log (1 address + 3 topics) = canonical OR of the
+    4 keccak inputs. Confirms the audit's H3 claim that
+    receipts contribute their bloom to the consensus state.
+  * **T1.5**: `types.BloomLookup(bloom, topic)` returns true
+    for all 3 inserted topics (bloom membership detection
+    works as expected).
+  * **boundary**: for the all-FF item, the 3 indices computed
+    via `u16_be(h[2k:2k+2]) & 0x7FF` are `{453, 1029, 100}`,
+    yielding byte/bit positions `(199, 5)`, `(127, 5)`,
+    `(243, 4)` — each bit is verified to be set in the
+    canonical output.
+  * **constant**: `types.BloomByteLength = 256`.
+
+16 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives geth's
+canonical bloom-construction API end-to-end (`Bloom.Add`,
+`CreateBloom`, `BloomLookup`) and cross-checks every output
+against an independent re-implementation of the EIP-1186
+formula. The T1.1/T1.2/T1.3 priority vectors confirm the
+spec-canonical `(idx >> 3 → byte_pos = 255 - x, idx & 0x7 →
+bit_pos)` mapping, which is the byte-ordering invariant the
+S8.1 audit was probing.
+
+The probe also empirically witnesses that **`types.Bloom9` is
+misleadingly named** — its body is `SetBytes(data) +
+Bytes()`, which copies `data` into the bloom slot rather than
+hashing it. This is consistent with the audit's finding that
+the canonical hash-and-set logic lives in `bloomValues` /
+`Bloom.Add`, not in `Bloom9`. The probe's first attempt
+inadvertently called `Bloom9` and surfaced the API
+mis-naming, which is recorded here for future reviewers.
+
+The remaining five clients implement the same EIP-1186
+algorithm via different idioms (besu's `((h[k] & 0x07) <<
+8) + h[k+1]`, nethermind's u64-extraction with `2047 - idx`
+inversion, ethrex/revm-reth's `ethereum-types::Bloom::accrue`
+/ `alloy-primitives::Bloom`); the geth-only run validates
+the canonical algorithm at the canonical pivot points.
+Cross-client byte-identity is enforced by the EF state-test
+corpus's existing bloom vectors plus the receipts-trie-root
+consensus check.
