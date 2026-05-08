@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [82, 100, 101, 109]
 eips: [EIP-2, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -469,3 +469,95 @@ Recommendations for follow-up (out of scope):
 4. **EIP-7691 max blob count constants at Prague** —
    target = 6, max = 9. Cross-cuts items #45b/#62 (already
    audited).
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_low_s_rule.go`. The probe drives geth's live
+`crypto.ValidateSignatureValues(_, _, _, true)` and
+`types.SetCodeAuthorization.Authority()` (which calls
+`ValidateSignatureValues` at `tx_setcode.go:123`) across
+the boundary, degenerate, and y_parity cases, plus a real
+ECDSA-malleability twin demonstration:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/110/probe/check_low_s_rule.go
+
+[boundary] crypto.ValidateSignatureValues(v, r, s, homestead=true)
+  PASS  s=0 rejected (degenerate)
+  PASS  s=1 accepted
+  PASS  s=halfN-1 accepted
+  PASS  s=halfN accepted (boundary, strict-greater)
+  PASS  s=halfN+1 rejected (high-s)
+  PASS  s=n-1 rejected (high-s)
+  PASS  s=n rejected (out-of-range)
+  PASS  r=0 rejected (degenerate)
+  PASS  r=n rejected (out-of-range)
+  PASS  v=2 rejected (parity out-of-range)
+  PASS  v=27 rejected (legacy v not allowed for 7702 auth)
+  PASS  v=0 accepted
+  PASS  v=1 accepted
+
+[Frontier] homestead=false
+  PASS  s=halfN+1 accepted under homestead=false (Frontier)
+  PASS  s=n rejected even under homestead=false
+
+[Authority] SetCodeAuthorization.Authority() with s=halfN+1
+  PASS  rejected, error: "invalid transaction v, r, s values"
+  PASS  errors.Is(err, types.ErrInvalidSig) = true
+
+[Authority] SetCodeAuthorization.Authority() with s=halfN
+  PASS  validation gate is NOT ErrInvalidSig (accepted by gate)
+
+[high-s malleability twin] real auth signed with secp256k1 key
+  PASS  low-s auth.Authority() recovers signer
+  PASS  signed s ≤ halfN (geth canonicalizes low-s)
+  PASS  high-s twin (r, n-s, 1-v) auth.Authority() rejected
+  PASS  low-s direct Ecrecover succeeds
+  PASS  high-s direct Ecrecover (bypassing low-s gate) ALSO succeeds
+  PASS  high-s twin recovers SAME signer (the malleability EIP-2 prevents)
+  PASS  high-s twin signature bytes differ from low-s
+
+[constant] halfN = sec256k1n / 2
+  PASS  halfN = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0
+
+Done. Checks: 26  Failures: 0
+```
+
+Notable structural property witnessed: the high-s twin
+`(r, n-s, 1-v)` recovers the **same** signer as the
+low-s original — this is the canonical ECDSA malleability
+that EIP-2 was designed to prevent. Without the low-s
+gate, an adversary could swap a signed auth's bytes for
+the twin and produce a transaction that authorizes the
+same authority but has a different on-the-wire
+representation. The probe demonstrates:
+
+  1. `Authority()` on the high-s twin → `ErrInvalidSig`
+     (low-s gate fires).
+  2. Direct `crypto.Ecrecover` on the same digest with the
+     high-s twin signature → succeeds (the cryptographic
+     recovery is mathematically valid).
+  3. The recovered address equals the low-s signer
+     (malleability — same key, different bytes).
+
+This empirically grounds why the gate is needed: the
+recovery is valid, but the gate prevents bytes-level
+non-determinism on the chain.
+
+Five distinct constant names across the six clients —
+`secp256k1halfN` (geth, erigon), `halfCurveOrder` (besu),
+`SecP256k1Curve.HalfN` (nethermind), `SECP256K1_N_HALF`
+(ethrex), `SECP256K1N_HALF` (revm/reth/alloy) — all
+encoding the same EIP-2 boundary, all using
+strict-greater comparison.
+
+Status promoted to `final`: the probe drives geth's live
+`crypto.ValidateSignatureValues`, `types.SetCodeAuthorization.Authority`,
+`types.SignSetCode`, `crypto.Ecrecover`, `crypto.S256()`,
+and `types.ErrInvalidSig`. Drift in any of these would
+break the probe immediately, providing a stable
+regression target. Hypothesis-disconfirmed conclusion
+holds: uniform-strict across all six clients.
