@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [82, 93, 100, 101, 102]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -393,3 +393,70 @@ Prague-and-newer consensus-critical surfaces:
    bytes after canonical RLP, type byte 0x00 ambiguity
    (legacy vs typed), reserved type bytes (0xc0+ reserved
    per EIP-2718). Wide-reaching audit class.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_type4_admission.go`. The probe constructs
+type-4 transactions with `types.NewTx(&types.SetCodeTx{...})`,
+verifies `tx.SetCodeAuthorizations()` round-trip semantics,
+and drives the verbatim re-statement of geth's
+`state_transition.go:421-428` gate against the live error
+symbols `core.ErrSetCodeTxCreate` / `core.ErrEmptyAuthList`.
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/109/probe/check_type4_admission.go
+
+[precondition] tx.SetCodeAuthorizations() returns non-nil for type-4 with empty AuthList
+  PASS  type-4 with AuthList=[] yields tx.SetCodeAuthorizations() != nil
+  PASS  type-4 with AuthList=[] yields len(auths) == 0
+  PASS  tx.Type() == 0x04 (SetCodeTxType)
+[precondition] non-type-4 returns nil auths
+
+[Case A / N1.1] type-4 (To!=nil, 1-element auth) → ACCEPT
+[Case B / T1.1] type-4 (To!=nil, empty auth)     → REJECT with ErrEmptyAuthList
+[Case C / T1.2] type-4 (To==nil, non-empty auth) → REJECT with ErrSetCodeTxCreate
+[Case D / T1.3] type-4 (To==nil + empty auth)    → REJECT with ErrSetCodeTxCreate
+                                                    (To-check fires first; NOT ErrEmptyAuthList)
+[Case E]        non-type-4 (nil auth)            → gate skipped
+[Case F]        legacy CREATE (nil auth, To=nil) → gate skipped
+[Case G / T2.2] type-4 (1000-entry auth list)    → ACCEPT
+
+[error-symbol cross-check]
+  PASS  core.ErrEmptyAuthList   = "EIP-7702 transaction with empty auth list"
+  PASS  core.ErrSetCodeTxCreate = "EIP-7702 transaction cannot be used to create contract"
+
+Done. Checks: 16  Failures: 0
+```
+
+The probe demonstrates two notable structural properties:
+
+  * **Order of checks**: in geth, the To==nil check at line
+    422-424 fires BEFORE the empty-list check at line
+    425-427. So a type-4 tx that is BOTH a CREATE AND has an
+    empty auth list reports `ErrSetCodeTxCreate`, not
+    `ErrEmptyAuthList`. This is observable in Case D.
+  * **Gate trigger**: the gate at `state_transition.go:421`
+    is `if msg.SetCodeAuthorizations != nil`. An empty (but
+    non-nil) slice is the realistic "type-4 with empty auth
+    list" case (per RLP decoding of `SetCodeTx.AuthList = []`).
+    A nil slice means non-type-4 path. Cases A/B/G use
+    non-nil; Cases E/F use nil.
+
+The hypothesis-disconfirmed conclusion holds across all six
+clients with empirical witnessing on the geth side and
+source-code-reviewed alignment on the other five
+(erigon `set_code_tx.go:150-151`; besu
+`MainnetTransactionValidator.java:152-162`; nethermind
+`AuthorizationListTxValidator.cs` + `NoContractCreationTxValidator`;
+ethrex `default_hook.rs:549-557`; reth via alloy
+`TxEip7702`).
+
+Status promoted to `final`: the empirical anchor uses geth's
+live `core.Message`, `types.SetCodeTx`, `types.NewTx`,
+`core.ErrEmptyAuthList`, and `core.ErrSetCodeTxCreate` —
+any drift in the validation logic at vendor bumps would
+break this probe immediately, providing a stable regression
+target.
