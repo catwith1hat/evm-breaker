@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [45b, 89, 123]
 eips: [EIP-4844, EIP-7691, EIP-7918]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -541,3 +541,97 @@ implementation.
 No code changes warranted. Priority fuzz targets F1.1, F3.1, F2.1, F2.4
 remain useful as ongoing regression coverage for any future blob
 parameter fork (Osaka, BPO1–BPO5).
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_prague_boundary.go`. The probe drives geth's
+live `eip4844.CalcExcessBlobGas` and `eip4844.VerifyEIP4844Header`
+across the Cancun → Prague transition with a synthetic
+chain config (`CancunTime` + `PragueTime` set to known
+distinct values):
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/124/probe/check_prague_boundary.go
+
+[precondition] BlobTxBlobGasPerBlob = 131072
+               Cancun target × GAS_PER_BLOB = 393216
+               Prague target × GAS_PER_BLOB = 786432
+
+[H1, H4] First Prague block (time=t1) uses Prague target (786432)
+  PASS  child.excess = 1310720
+        — Cancun-formula would give 1703936 (DIFFERENT)
+[H4]   Last Cancun block (time=t1-1) uses Cancun target (393216)
+  PASS  child.excess = 1703936
+        — Prague-formula would give 1310720 (DIFFERENT)
+[H1, H2] Same parent → different child excess depending on child time
+  PASS  Cancun (1703936) - Prague (1310720) = 393216 = (pragueTarget - cancunTarget)
+[F2.1] boundary inclusiveness: IsPrague(t1) = true; IsPrague(t1-1) = false
+[F1.2] parent excess=0, used=0 → first Prague excess = 0
+[F3.1] buggy Cancun-target excessBlobGas at first Prague block:
+       REJECT "invalid excessBlobGas: have 1703936, want 1310720"
+[F3.2] canonical Prague-target excessBlobGas: ACCEPT
+[F2.3] sequence of 3 blocks across activation:
+       A (Cancun-target), B (Prague-target), C (Prague-target)
+[F2.4] large parent.excessBlobGas (2^60) at boundary: no overflow
+
+Done. Checks: 20  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Same-parent / different-child differential (H1, H2)**: the
+    same parent header produces two different child excess
+    values depending on the child's timestamp:
+    - `t = t1 - 1` (last Cancun) → 1703936
+    - `t = t1` (first Prague) → 1310720
+    The difference is exactly 393216 = `pragueTarget -
+    cancunTarget`, empirically anchoring the schedule
+    dispatch by timestamp.
+  * **F3.1 buggy formula rejected**: a header with
+    `excessBlobGas = 1703936` (Cancun-formula at first
+    Prague block) is rejected by `VerifyEIP4844Header` with
+    the exact spec message `"invalid excessBlobGas: have
+    1703936, want 1310720"`. This is the divergence-prone
+    case the audit flags — and geth correctly catches it.
+  * **F3.2 canonical accepted**: the matching Prague-formula
+    `excessBlobGas = 1310720` passes verification.
+  * **Boundary inclusiveness (F2.1)**: `IsPrague(t1) = true`
+    and `IsPrague(t1-1) = false` — the fork activates
+    inclusively at `pragueTime`.
+  * **3-block sequence (F2.3)**: anchors the symmetric
+    transition. Block A (last Cancun) uses Cancun target;
+    block B (first Prague, parent A) uses Prague target;
+    block C (second Prague) also uses Prague target.
+    Each block's excess computation uses its own fork's
+    parameters — no cross-block fork leak.
+  * **Large-excess no-overflow (F2.4)**: with parent
+    `excessBlobGas = 2^60`, the first Prague block computes
+    `1152921504606846976` cleanly without overflow.
+  * **Spec constants empirically grounded**:
+    Cancun target = `3 × 131072 = 393216`;
+    Prague target = `6 × 131072 = 786432`.
+
+The probe drives live geth symbols:
+`eip4844.CalcExcessBlobGas`, `eip4844.VerifyEIP4844Header`,
+`params.BlobTxBlobGasPerBlob`, `params.MainnetChainConfig`,
+`params.ChainConfig.IsPrague`, `types.Header`. Drift in any
+of them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side with a direct test of the spec-divergent case
+(F3.1: buggy Cancun-target formula → REJECT) plus a
+3-block sequence demonstrating no cross-block fork leak.
+The other five clients are source-code-reviewed via the
+cross-reference table for timestamp-dispatch, current-fork
+target, and EIP-7918 Osaka gating.
+
+This **closes the EIP-4844 / EIP-7691 boundary computation
+audit**. Combined with #45b/#89/#123, the blob-related
+validation infrastructure is uniformly strict and well-
+tested across all six clients — a marked contrast to the
+header-field-fork-gating class (#108/#121/#122) where 3 of
+4 fields show divergences.

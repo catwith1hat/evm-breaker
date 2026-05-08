@@ -130,7 +130,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#121](items/121/) | Block header `withdrawalsRoot` fork-gating at Prague | final |
 | [#122](items/122/) | Block header `parentBeaconBlockRoot` fork-gating at Prague | final |
 | [#123](items/123/) | Block header `excessBlobGas` / `blobGasUsed` fork-gating at Prague | final |
-| [#124](items/124/) | Cross-fork `excessBlobGas` calculation at Cancun → Prague transition (EIP-7691) | source-code-reviewed |
+| [#124](items/124/) | Cross-fork `excessBlobGas` calculation at Cancun → Prague transition (EIP-7691) | final |
 | [#125](items/125/) | `MAX_BLOBS_PER_BLOCK` enforcement at Prague (EIP-7691) | source-code-reviewed |
 | [#126](items/126/) | Type-1 / Type-2 / Type-3 transaction sigHash at Prague | source-code-reviewed |
 | [#127](items/127/) | Blob versioned hash version byte (`KZG_COMMITMENT_VERSION`) at Prague | fuzzed |
