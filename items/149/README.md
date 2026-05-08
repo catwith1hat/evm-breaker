@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [83, 91, 101, 109, 144, 146, 148]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -469,3 +469,46 @@ F2.4 (nested delegation: deployer is the inner `A2`, not the
 outer `A1` or any of the targets) is the strongest end-to-end
 test that exposes whether any client confuses the executing
 account through nested delegation frames.
+
+## Empirical anchor (geth, Prague, runtime)
+
+`items/149/probe/check_create_inside_delegated.go` builds a
+delegated EOA `A → T` whose target T's body invokes CREATE or
+CREATE2 on a 1-byte STOP initcode (deploys a contract with
+empty runtime). Caller bytecode does `CALL A`; T's body
+`MSTORE`s the new contract address and `RETURN`s it. Six
+scenarios, 25/25 checks pass against geth `v1.17.2-107-gefd6cdcff`.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/149/probe/check_create_inside_delegated.go
+```
+
+| # | Scenario | Verifies | Result |
+|---|---|---|---|
+| F1.1 | `CALL A → T → CREATE` (value=0) | H1–H4: deployer = A; addr = `crypto.CreateAddress(A, 1)`; `A.nonce` 1→2; `T.nonce` unchanged | ✓ |
+| F1.2 | `CALL A → T → CREATE2` (salt = `0x...DEADBEEF`) | H2: addr = `crypto.CreateAddress2(A, salt, keccak(STOP))`; `A.nonce` 1→2 | ✓ |
+| F2.1 | `A.nonce = u64::MAX` | overflow → CREATE returns 0; `A.nonce` stays at MAX (no bump) | ✓ |
+| F2.4 | nested `A1→T1→CALL A2→T2→CREATE` | deployer = inner `A2`; addr derived from `A2`; `A1.nonce` unchanged; `A2.nonce` 1→2 | ✓ |
+| F2.5 | `STATICCALL → A → CREATE` | write protection; CALL returns success-flag=0; `A.nonce` unchanged | ✓ |
+| F1.4 | `CREATE` with value=7 (A.balance=100, T.balance=100) | `A.balance` 100→93; `T.balance` unchanged at 100; new contract has 7 | ✓ |
+
+The headline tests are F1.1 (canonical `CALL A → T → CREATE`)
+and F2.4 (nested delegation). F1.1 directly verifies all four
+hypotheses against the simplest setup; F2.4 confirms that with
+two nested delegated frames the deployer is the *inner*
+authority `A2`, not the outer `A1` and not either target — the
+strongest end-to-end test that exposes whether any client
+confuses the executing-account identity through nested frames.
+
+F1.4 separately establishes H4: the endowment value debits
+`A.balance` (100→93) and not `T.balance` (unchanged at 100)
+— concrete proof that the balance check + debit happen on the
+authority, not the code source.
+
+H1–H4 confirmed empirically in geth. Combined with the source-
+level review of besu, erigon, revm, ethrex, and nethermind in
+*Findings*, all six clients implement uniform "executing
+account is the CREATE caller" semantics during delegated
+execution.
