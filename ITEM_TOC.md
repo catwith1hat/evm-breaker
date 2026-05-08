@@ -102,7 +102,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#93](items/093/) | EIP-7623 floor cost on type-4 (EIP-7702) auth list at Prague/Osaka | final |
 | [#94](items/094/) | BLS12-381 MSM with `k == 0` (S6.4) | final |
 | [#95](items/095/) | `tx.to` == SELFDESTRUCT'd contract in same block (S8.7) | final |
-| [#96](items/096/) | Withdrawal to CREATE2'd address in same block (S8.6) | fuzzed |
+| [#96](items/096/) | Withdrawal to CREATE2'd address in same block (S8.6) | final |
 | [#97](items/097/) | BLOBHASH huge-index conversion (S7.1) | source-code-reviewed |
 | [#98](items/098/) | BLS12-381 MSM with `k == 1` (S6.3) | source-code-reviewed |
 | [#99](items/099/) | `codeHash == 0` in EIP-161 empty-account predicate (S8.2) | fuzzed |

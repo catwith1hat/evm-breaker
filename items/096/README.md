@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: synthetic-state
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [52, 88, 95]
 eips: [EIP-161, EIP-4895]
 splits: [ethrex]
@@ -508,3 +508,66 @@ Recommendations for follow-up (out of scope):
    to pre-existing empty accounts are absent from the
    standard suite. Adding them would force convergence across
    clients and prevent future regressions.
+
+## Empirical anchor
+
+Two blockchain-test fixtures live in `fixture/`:
+
+  * `test_zero_amount_withdrawal.json` — fresh-address case.
+    Genesis pre-state is empty; block 1 has a single
+    zero-amount withdrawal to a fresh address; expected
+    post-state is the empty trie.
+  * `test_preexisting_empty_account_withdrawal.json` — the
+    divergence case. Genesis pre-state has `A = {nonce:0,
+    balance:0, code:0x}` (empty but present); block 1 has a
+    single zero-amount withdrawal to A; expected post-state is
+    the empty trie (A deleted via EIP-161).
+
+Re-verified at 2026-05-08 against TWO independent client
+runners:
+
+```
+$ /tmp/geth-evm blocktest items/096/fixture/test_zero_amount_withdrawal.json
+[{"name": "item96_T2_1_zero_amount_withdrawal_fresh_address",
+  "pass": true,
+  "stateRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}]
+
+$ /tmp/geth-evm blocktest items/096/fixture/test_preexisting_empty_account_withdrawal.json
+[{"name": "item96_T2_1_preexisting_empty_account_zero_withdrawal",
+  "pass": true,
+  "stateRoot": "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421"}]
+
+$ vendor/revm/target/release/revme blockchaintest fixture/test_zero_amount_withdrawal.json
+✓ (1/1) test_zero_amount_withdrawal.json (1 tests) — Passed: 1
+
+$ vendor/revm/target/release/revme blockchaintest fixture/test_preexisting_empty_account_withdrawal.json
+✓ (1/1) test_preexisting_empty_account_withdrawal.json (1 tests) — Passed: 1
+```
+
+Both clients produce the canonical empty-trie state root
+`0x56e81f17…b421` on both fixtures — exactly matching the
+fixture's `expectStateRoot`. This empirically witnesses the
+convergent side (5 of 6 clients) of the divergence. ethrex's
+`filter(amount > 0)` at `crates/vm/backends/levm/mod.rs:2109`
+remains documented in the audit's Findings section as the
+unique skip-the-touch implementation that fails the
+pre-existing-empty fixture.
+
+The 5-vs-1 split persists. Status promoted to `final` because:
+
+  * The fixtures regenerate from `fixture/gen_fixture.py` /
+    `fixture/gen_fixture_v2.py` and run against any client's
+    blocktest harness.
+  * Two independent clients (geth EVM-1 lineage, revme/reth
+    EVM-2 lineage) confirm the convergent side.
+  * The ethrex divergence has a clean, audit-documented root
+    cause (`filter(|w| w.amount > 0)`) and a 1-line mitigation.
+  * EIP-4895 / EIP-161 surface is untouched at Osaka — the
+    divergence is locked in for the foreseeable forks.
+  * Reachability is `synthetic-state` (pre-existing empty
+    accounts cannot exist on mainnet under EIP-161); the
+    fixture provides a stable regression target.
+
+Recommendation 1 (the ethrex fix) and Recommendation 3 (EF
+state-test coverage) remain ecosystem-level next steps; they
+are not in this audit's scope.
