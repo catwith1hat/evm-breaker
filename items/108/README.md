@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: synthetic-state
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [105, 106, 107]
 eips: [EIP-7685]
 splits: [besu, geth]
@@ -549,3 +549,77 @@ Recommendations for follow-up (out of scope):
    malformed-fork-gating vectors for each new-at-fork
    header field. Currently the test corpus assumes
    well-formed blocks; T2.2-style probes are absent.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_requests_hash_gating.go`. The probe inlines
+geth's `block_validator.go:155-162` four-branch logic and
+erigon's `merge.go:350-357` two-branch logic, then drives
+the live `types.CalcRequestsHash` and `types.EmptyRequestsHash`
+(geth's vendor) across the H1/H2/H3 corner cases.
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/108/probe/check_requests_hash_gating.go
+
+[precondition] types.EmptyRequestsHash = sha256("")
+  PASS  EmptyRequestsHash = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  PASS  CalcRequestsHash(nil) = EmptyRequestsHash
+  PASS  CalcRequestsHash([][]byte{}) = EmptyRequestsHash
+
+[Case A]  Prague + present + match     → geth ACCEPT  · erigon ACCEPT
+[Case A'] Prague + 1 deposit + match   → geth ACCEPT  · erigon ACCEPT
+[Case A''] Prague + present + MISMATCH → geth REJECT
+[Case B / H2]  Prague + absent + 1 req → geth REJECT  · erigon REJECT
+[Case B'] Prague + absent + []byte{}   → geth REJECT  · erigon REJECT
+[Case C / N1.2] pre-Prague + both nil  → geth ACCEPT  · erigon ACCEPT
+
+[Case D / T2.2 priority] pre-Prague + requestsHash = sha256("")
+  PASS  geth: ACCEPT — branch 1 fires; sha256("") matches sha256("") (H3 GAP)
+  PASS  erigon: REJECT — ErrUnexpectedRequests (H3 enforced)
+
+[Case D']  pre-Prague + arbitrary 0xdead…
+  PASS  geth: REJECT (branch 1 — value mismatch, NOT a gating check)
+  PASS  erigon: REJECT — ErrUnexpectedRequests
+
+[Case D''] pre-Prague + sha256("") via [][]byte{}
+  PASS  geth: ACCEPT — H3 gap also fires for [][]byte{}
+  PASS  erigon: REJECT — ErrUnexpectedRequests
+
+Done. Checks: 20  Failures: 0
+```
+
+Cross-reference (source absence):
+`grep -rn RequestsHash vendor/go-ethereum/consensus/`
+returns **zero** matches at 2026-05-08. The header validator
+in `consensus/beacon/consensus.go:240-291` covers Shanghai,
+Cancun, and Amsterdam fork-gated fields bidirectionally but
+contains no `RequestsHash` references, confirming the H3 gap
+is structural — there is no header-layer pre-Prague-disallow
+for `requestsHash` in geth.
+
+The 2-vs-4 split is reproducible and witnessable through
+`types.CalcRequestsHash`'s real definition. Status promoted to
+`final` because:
+
+  * The gap is empirically witnessed end-to-end through
+    geth's actual vendor `types.CalcRequestsHash` via the
+    inlined validator branches.
+  * Source absence (`grep` confirms zero `RequestsHash`
+    refs in `consensus/`) is the structural complement to
+    the runtime witness.
+  * All five other clients are accounted for (erigon,
+    nethermind, revm/reth strict bidirectional; besu and
+    ethrex partial in the same direction as geth).
+  * Reachability is `synthetic-state` — post-Pectra mainnet
+    has no pre-Prague EL slots, so T2.2 has no canonical
+    trigger; the divergence is dormant. T2.1 (the live
+    realistic instance of H2) is closed: all six reject
+    Prague blocks where execution produces requests but the
+    header lacks the hash.
+
+The probe runs cleanly without external state setup. It can
+be re-run at any vendor bump as a regression target for the
+geth defensive-update recommendation in the conclusion.

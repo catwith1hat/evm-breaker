@@ -114,7 +114,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#105](items/105/) | EIP-7685 requests hash composition | final |
 | [#106](items/106/) | EIP-6110 deposit log ABI parsing | final |
 | [#107](items/107/) | EIP-7002/7251 withdrawal & consolidation request bytes layout | final |
-| [#108](items/108/) | Block header `requestsHash` fork-gating validation | fuzzed |
+| [#108](items/108/) | Block header `requestsHash` fork-gating validation | final |
 | [#109](items/109/) | EIP-7702 type-4 transaction with empty auth list & CREATE-type-4 | source-code-reviewed |
 | [#110](items/110/) | EIP-7702 auth signature low-s rule (EIP-2 enforcement) | source-code-reviewed |
 | [#111](items/111/) | EIP-7702 auth signature `y_parity ∈ {0, 1}` enforcement | source-code-reviewed |
