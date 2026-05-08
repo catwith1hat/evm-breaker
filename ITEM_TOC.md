@@ -87,7 +87,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#78](items/078/) | LT / GT / SLT / SGT / EQ / ISZERO / AND / OR / XOR / NOT at Prague/Osaka — six-client comparison and bitwise-logic band | final |
 | [#79](items/079/) | EXTCODESIZE / EXTCODEHASH / EXTCODECOPY on EIP-7702-delegated accounts at Prague/Osaka | final |
 | [#80](items/080/) | MCOPY overlap semantics (EIP-5656) at Prague/Osaka | final |
-| [#81](items/081/) | SELFDESTRUCT created-in-tx journal replay across nested reverts (EIP-6780) at Prague/Osaka | source-code-reviewed |
+| [#81](items/081/) | SELFDESTRUCT created-in-tx journal replay across nested reverts (EIP-6780) at Prague/Osaka | final |
 | [#82](items/082/) | EIP-7702 delegation cycles (one-hop resolution) at Prague/Osaka | source-code-reviewed |
 | [#83](items/083/) | EIP-7702 executing-account identity preservation across all identity-reading opcodes at Prague/Osaka | source-code-reviewed |
 | [#84](items/084/) | EIP-1153 transient storage nested-revert replay at Prague/Osaka | source-code-reviewed |

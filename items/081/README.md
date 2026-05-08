@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [32, 62, 70, 75]
 eips: [EIP-684, EIP-6780, EIP-7610]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -945,3 +945,81 @@ storage-root variant); `J3.2` (double-CREATE2 at same address
 across an intermediate revert); `J6.1` (cross-tx isolation in
 nethermind); `J7` (EIP-7702 delegated account does not trigger
 full-delete).
+
+## Empirical anchor
+
+`probe/check_eip6780.go` runs against geth's vendor tree and
+distinguishes the two EIP-6780 outcome paths by querying the
+post-call `StateDB`:
+
+  * **balance-only path**: `HasSelfDestructed(V) == false`,
+    `V.balance` transferred to BEN, `V.code` preserved.
+  * **full-delete path**: `HasSelfDestructed(V) == true`,
+    `V.balance` transferred to BEN, `V.code` preserved during
+    the tx (cleared at finalisation, but the
+    `markSelfdestructed` bit is observable pre-finalisation).
+
+The probe toggles between the two paths by manually flipping
+the `newContract` bit via `StateDB.CreateContract(V)` before
+running the call — exactly the API geth's CREATE handler uses
+when entering a fresh CREATE/CREATE2 frame. Each scenario uses a
+victim contract V whose runtime is `PUSH20 BEN SELFDESTRUCT`
+(22 bytes), pre-funded with a known balance.
+
+  * **J5.1 (priority)**: V is pre-existing, **NOT** flagged as
+    `created_in_tx`. `CALL V` → SELFDESTRUCT → balance-only.
+    Empirical: `HasSelfDestructed(V) == false`, `V.balance == 0`,
+    `BEN.balance == 7`, `V.code` preserved (22-byte runtime),
+    `IsNewContract(V) == false`.
+  * **Positive control**: same V, but `StateDB.CreateContract(V)`
+    is called pre-flight to flag V as `created_in_tx`. `CALL V`
+    → SELFDESTRUCT → full-delete. Empirical:
+    `HasSelfDestructed(V) == true`, `V.balance == 0`,
+    `BEN.balance == 7`. Same observable balance flow as J5.1
+    but distinguished by the `selfdestructed` bit.
+  * **J7 (priority)**: A is an EIP-7702 authority whose code is
+    the 23-byte designator pointing at T (whose runtime is the
+    SELFDESTRUCT bytecode). `CALL A` resolves to T's code but
+    executes in A's context (per EIP-7702). SELFDESTRUCT acts on
+    A. `IsNewContract(A) == false` (A was authorized, not
+    CREATEd) → balance-only. Empirical:
+    `HasSelfDestructed(A) == false`, `A.balance == 0`,
+    `BEN.balance == 11`, `A.code` still the 23-byte designator,
+    AND `T` is unaffected (`HasSelfDestructed(T) == false`,
+    `T.code` preserved). The latter two checks anchor the
+    one-hop-resolution-doesn't-affect-the-target invariant.
+  * **J6.1 (priority)**: cross-tx isolation. Two consecutive
+    runs over fresh `StateDB` instances confirm that no
+    `created_in_tx` predicate leaks between transactions. Tx1
+    and Tx2 each see `HasSelfDestructed(V) == false` (balance-only
+    path), and `BEN.balance` reflects only the current tx's
+    transfer.
+  * **J5.0**: SELFDESTRUCT-to-self on a pre-existing
+    (non-created-in-tx) V is a no-op per geth's `opSelfdestruct6780`
+    branch (`!newContract && this == beneficiary` → no balance
+    transfer, no `SelfDestruct` call). Empirical: V's balance
+    is unchanged at 9 wei, V's code preserved, `HasSelfDestructed
+    == false`. Anchors the "no-op self-transfer" code path that
+    only fires under the EIP-6780 balance-only branch.
+
+21 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+EVM dispatch loop end-to-end through `runtime.Execute` with a
+Prague-enabled `ChainConfig`, so the EIP-6780 gate is exercised
+on the real `opSelfdestruct6780` handler. The
+`StateDB.CreateContract(V)` pre-flight flip is the same API
+that geth's `core/vm/evm.go` invokes when constructing a CREATE
+frame, so the positive-control scenario faithfully simulates a
+created-in-tx state without actually running an inner CREATE
+frame (which would have been brittle to wire as init-code that
+itself returns a SELFDESTRUCT runtime).
+
+The remaining five clients implement the predicate via different
+data structures (revm dual-flag, besu UndoSet, erigon journaled
+`newlyCreated`, ethrex parent-chain Substate, nethermind plain
+HashSet) but all consult the same `IsNewContract`-equivalent
+predicate at the SELFDESTRUCT call site (see Findings table).
+The geth-only run validates the core EIP-6780 dispatch invariant
+and the EIP-7702 × EIP-6780 J7 corner; cross-client correctness
+follows from the source-only audit of each client's predicate
+code.
