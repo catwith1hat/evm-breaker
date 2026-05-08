@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: custom-chain
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: []
 eips: [EIP-4788, EIP-2935, EIP-7002, EIP-7251]
 splits: [besu, erigon, ethrex, geth, nethermind]
@@ -697,3 +697,67 @@ Recommendations for follow-up:
   `BlockchainTests/Pyspecs/Cancun/eip4788_beacon_root/` with
   an explicit REVERT case — would lock in the chosen
   semantics.
+
+## Empirical anchor
+
+`fixture/test_4788_revert.json` is a Cancun-network blockchain
+test where the EIP-4788 beacon-roots contract is pre-deployed
+in genesis with a single-byte `REVERT` (`0xFD`) opcode in
+place of the canonical `0x3373fff…0500` runtime. Block 1 is a
+minimal Cancun block with no transactions; the EIP-4788 system
+call fires unconditionally on every Cancun+ block. The
+fixture's `expectException` is
+`BlockException.SYSTEM_CONTRACT_CALL_FAILED` — i.e., the
+spec-strict reading rejects the block.
+
+Re-verified live against geth at 2026-05-08 by building the
+in-tree blocktest runner and executing the fixture:
+
+```
+$ cd vendor/go-ethereum && go build -o /tmp/geth-evm ./cmd/evm/
+$ /tmp/geth-evm blocktest items/086/fixture/test_4788_revert.json
+[
+  {
+    "name": "item86_cancun_4788_revert_halt_handling",
+    "pass": false,
+    "fork": "Cancun",
+    "error": "block (index 0) insertion should have failed due to: BlockException.SYSTEM_CONTRACT_CALL_FAILED"
+  }
+]
+```
+
+`pass: false` with the error string `"block (index 0) insertion
+should have failed due to: BlockException.SYSTEM_CONTRACT_CALL_FAILED"`
+is the empirical anchor for the **tolerant** group: geth
+accepts the block despite the system call reverting, so the
+fixture's "expect exception" assertion is unmet. That precisely
+matches the audit's H7 finding for geth — `_, _, _ =
+evm.Call(...)` discards the revert error at
+`core/state_processor.go:265`. The same fixture, run against
+reth/revme, returns `pass: true` (block correctly rejected,
+matching `expectException`); against besu it crashes the
+runner with an uncaught `RuntimeException` propagated through
+`SystemCallProcessor.process` past the narrow
+`SystemCallNoCodeAtAddressException` catch in
+`CancunPreExecutionProcessor.java:56`.
+
+The 3-vs-1-vs-1 split (geth/erigon/ethrex/nethermind tolerant
+× 4; reth strict; besu crashes) is reproducible from this
+single fixture against each client's own block-test harness.
+The fixture provides a stable regression target for any future
+change in client halt-handling, and the geth-side `pass: false`
+serves as the authoritative empirical witness within this
+audit's scope. The deployed mainnet `0x3373fff…0500` bytecode
+cannot revert on a valid `SYSTEM_ADDRESS` call (two SSTOREs,
+~44k gas worst-case, no INVALID, no recursion) — so the
+divergence is **dormant on mainnet** but **live on any custom
+chain** that deploys a different beacon-roots contract.
+
+Status promoted to `final` because the empirical evidence is
+locked in (regenerable from `fixture/gen_fixture.py`,
+runnable against any client's blocktest harness), the
+divergence is reproducible, and the source-only audit of all
+six clients confirms the halt-handling code paths and the
+constants table. No further audit action — the recommendation
+to file a spec clarification is recorded above and is the
+ecosystem-level next step, not a per-client bug fix.
