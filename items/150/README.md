@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [38, 70, 79, 82, 83, 88, 92, 109, 149]
 eips: [EIP-6780, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -577,3 +577,57 @@ preserving designator) is the simplest verification target.
 F2.1 (attacker drains via delegated SELFDESTRUCT) is the
 strongest end-to-end test of the architectural property —
 confirming the delegation persists despite a hostile target.
+
+## Empirical anchor (geth, Prague, runtime)
+
+`items/150/probe/check_selfdestruct_delegated.go` exercises six
+scenarios against geth `v1.17.2-107-gefd6cdcff`. 29/29 checks
+pass.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/150/probe/check_selfdestruct_delegated.go
+```
+
+| # | Scenario | Verifies | Result |
+|---|---|---|---|
+| F1.1 | `CALL A → T → SELFDESTRUCT(b)`; pre-state: `A.balance=1000`, `A.storage[0x42]=0xCAFEBABE`, `A.nonce=1` | H1–H4: `A.balance→0`, `b.balance→1000`, designator preserved (23 bytes), nonce preserved, storage preserved, T.balance untouched | ✓ |
+| F1.2 | `CALL A → T → SSTORE(0x07, 0x99); SELFDESTRUCT(b)`; `A.balance=500` | sweep happens **and** the SSTORE in the same frame is committed: `A.storage[0x07]=0x99`, designator preserved | ✓ |
+| F1.3 | `CALL A → T → SELFDESTRUCT(self)` (`ADDRESS; FF`); `A.balance=777` | H5: pure no-op — balance, code, nonce all unchanged | ✓ |
+| F1.4 | two CALLs same outer frame: `CALL A; CALL A` where T does `SSTORE(counter+=1); SELFDESTRUCT(b)` each time; `A.balance=100` | designator persisted across the first SELFDESTRUCT — second CALL still resolves to T's code: `A.storage[0xAB]=2`, `b.balance=100` (sweep + 0), `A.balance=0`, designator preserved | ✓ |
+| F2.2 | `STATICCALL → A → T → SELFDESTRUCT(b)` | write protection fires; **no state change**: `A.balance=2000` (unchanged), `b.balance=0`, designator preserved | ✓ |
+| Sanity-6780 | direct (non-delegated) `CALL C → SELFDESTRUCT(b)` on a pre-existing 22-byte contract C | EIP-6780 base mechanism: balance sweep, **code preserved** (C is not same-tx-created) — proves the `!newContract` branch is what's hit in F1.1 too | ✓ |
+
+The headline is F1.1 + F1.4 read together:
+
+* F1.1 confirms a single `CALL A → T → SELFDESTRUCT(b)` sweeps
+  `A.balance` to `b` while preserving everything else about `A`
+  (designator, nonce, storage). This holds against the
+  geth's `opSelfdestruct6780` `!newContract && this != beneficiary`
+  branch at `core/vm/instructions.go:929-932` reviewed in
+  *Findings*.
+
+* F1.4 confirms the *architectural property* of the audit:
+  SELFDESTRUCT cannot clear an EIP-7702 delegation. Two
+  consecutive `CALL A`s land on T both times — `A.storage[0xAB]`
+  reads `2` after the second call, proving the designator was
+  resolved on both. The first sweep transferred 100 to the
+  beneficiary; the second swept 0 (already drained).
+
+F1.3 (self-target) verifies geth's combined `if !newContract &&
+this != beneficiary` skip — both branches no-op when
+`beneficiary == A`. F2.2 verifies the static-call gate
+(`evm.readOnly` check at `instructions.go:910`) fires before
+any state change. The Sanity-6780 check anchors the underlying
+EIP-6780 mechanism: a pre-existing contract behaves the same
+way as the delegated `A` because both have `IsNewContract = false`.
+
+H1–H5 confirmed empirically in geth. The source-level review
+covers besu (`SelfDestructOperation.java:124-144`), erigon
+(`instructions.go:1335-1373`), revm
+(`instructions/host.rs:317-363`), ethrex (`opcode_handlers/system.rs:517-580`),
+and nethermind (`EvmInstructions.ControlFlow.cs:198-265`) — all
+six implement the same composition of EIP-6780 +
+executing-account-identity (#83) + non-flagging of auth-written
+designators.

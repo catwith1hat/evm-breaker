@@ -156,7 +156,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#147](items/147/) | EIP-7702 designator-target warming on CALL into delegated EOA at Prague | final |
 | [#148](items/148/) | EIP-3541 (London) reservation vs EIP-7702 (Prague) designator coexistence at Prague | final |
 | [#149](items/149/) | CREATE/CREATE2 inside EIP-7702 delegated execution at Prague | final |
-| [#150](items/150/) | SELFDESTRUCT inside EIP-7702 delegated execution at Prague | source-code-reviewed |
+| [#150](items/150/) | SELFDESTRUCT inside EIP-7702 delegated execution at Prague | final |
 | [#151](items/151/) | EIP-3675 post-merge header invariants enforcement at Prague | source-code-reviewed |
 | [#152](items/152/) | CALL value transfer destination for delegated EOA at Prague | source-code-reviewed |
 | [#153](items/153/) | secp256k1 recovery backend edge cases at Prague | final |
