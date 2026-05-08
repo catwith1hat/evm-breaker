@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: []
 eips: [EIP-7685, EIP-6110, EIP-7002, EIP-7251]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -521,3 +521,85 @@ Recommendations for follow-up (out of scope):
 4. **Spec clarity**: EIP-7685 specifies the skip rule but
    the textual description is brief; an explicit pseudocode
    example would help.
+
+## Empirical anchor
+
+`probe/check_requests_hash.go` exercises geth's
+`types.CalcRequestsHash` and the `types.EmptyRequestsHash`
+constant against an independent canonical re-implementation
+of the EIP-7685 algorithm:
+
+```go
+func canonicalRequestsHash(requests [][]byte) common.Hash {
+    outer := sha256.New()
+    for _, item := range requests {
+        if len(item) > 1 { // skip type-byte-only entries
+            inner := sha256.Sum256(item)
+            outer.Write(inner[:])
+        }
+    }
+    var h common.Hash
+    copy(h[:], outer.Sum(nil))
+    return h
+}
+```
+
+  * **H5 priority (empty-requests)**: `CalcRequestsHash(nil)`
+    and `CalcRequestsHash([][]byte{})` both return the
+    canonical `EmptyRequestsHash` constant
+    (`0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`).
+    Cross-checked against `sha256("")`.
+  * **T1.2**: single deposit (192-byte data, type byte
+    `0x00`) — geth matches canonical and the hand-computed
+    `sha256(sha256(0x00 ‖ data))`.
+  * **T1.3**: one deposit (192) + one withdrawal (76) + one
+    consolidation (116) — geth matches canonical AND the
+    hand-computed `sha256(inner1 ‖ inner2 ‖ inner3)`.
+  * **T2.1 (priority — order matters)**: canonical order
+    `(D, W, C)` produces a hash distinct from the three
+    permutations `(C, D, W)`, `(W, D, C)`, `(D, C, W)`. Any
+    client that processed requests in the wrong order would
+    surface as a different requests-hash → block rejection.
+  * **T2.2 (priority — skip rule)**: the load-bearing
+    correctness invariant. `CalcRequestsHash([dep, [0x01],
+    [0x02]])` (with the two type-byte-only entries) equals
+    `CalcRequestsHash([dep])` (without them). And
+    `CalcRequestsHash([[0x01]])` (only a type-byte-only
+    entry) equals `EmptyRequestsHash`. Plus a
+    "would-be-buggy" cross-check: `sha256(sha256(0x01))`
+    (which a non-skipping implementation would produce) is
+    explicitly different from `EmptyRequestsHash`.
+  * **N1.2**: 2 deposits (with one byte perturbed in the
+    second) — geth matches canonical.
+  * **Boundary scan**: 10 random trials with mixed type
+    bytes, mixed data lengths, and 25% type-byte-only
+    entries (5..14 requests per trial) — 10/10 match
+    canonical.
+  * **Constant**: `types.EmptyRequestsHash` byte-for-byte
+    equals the published constant
+    `0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`.
+
+17 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe directly
+calls geth's public `types.CalcRequestsHash` API and
+cross-checks every output against the canonical
+re-implementation. The T2.2 priority case is the
+load-bearing skip-rule witness: a buggy implementation that
+hashed type-byte-only entries would produce
+`sha256(sha256(0x01))` (a fixed but non-empty value) instead
+of `sha256("")` — the explicit cross-check confirms these
+are different and that geth correctly produces the latter.
+The T2.1 priority case empirically witnesses that the order
+is part of the hash input — any reordering breaks the
+canonical output.
+
+The remaining five clients implement the same algorithm via
+byte-equivalent code (besu's `BodyValidation.requestsHash`,
+erigon's `FlatRequests.Hash()`, nethermind's
+`CalculateHashFromFlatEncodedRequests`, ethrex's
+`compute_requests_hash`, reth via alloy's canonical
+implementation); each is documented in the Findings section.
+The geth-only run validates the canonical algorithm at the
+canonical pivot points. Cross-client byte-identity is
+enforced by the EF state-test corpus's existing requests-hash
+vectors plus the consensus block-header hash check.

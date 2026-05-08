@@ -111,7 +111,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#102](items/102/) | DELEGATECALL into 7702-delegated account (S1.3) | final |
 | [#103](items/103/) | Receipt bloom filter byte-ordering (S8.1) | final |
 | [#104](items/104/) | KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5) | final |
-| [#105](items/105/) | EIP-7685 requests hash composition | source-code-reviewed |
+| [#105](items/105/) | EIP-7685 requests hash composition | final |
 | [#106](items/106/) | EIP-6110 deposit log ABI parsing | fuzzed |
 | [#107](items/107/) | EIP-7002/7251 withdrawal & consolidation request bytes layout | fuzzed |
 | [#108](items/108/) | Block header `requestsHash` fork-gating validation | fuzzed |
