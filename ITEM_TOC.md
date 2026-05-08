@@ -144,7 +144,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#135](items/135/) | EIP-7702 access list pre-warming of authority addresses (EIP-2929) at Prague | final |
 | [#136](items/136/) | EIP-4844 per-tx blob fee charging at Prague | final |
 | [#137](items/137/) | EIP-2930 access list intrinsic gas cost at Prague | final |
-| [#138](items/138/) | EIP-3855 PUSH0 opcode (0x5F) at Prague | source-code-reviewed |
+| [#138](items/138/) | EIP-3855 PUSH0 opcode (0x5F) at Prague | final |
 | [#139](items/139/) | EIP-2929 cold-vs-warm access cost constants at Prague | source-code-reviewed |
 | [#140](items/140/) | EIP-7516 BLOBBASEFEE opcode (0x4A) at Prague | source-code-reviewed |
 | [#141](items/141/) | EIP-3651 Warm COINBASE address at Prague | source-code-reviewed |
