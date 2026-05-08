@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: []
 eips: [EIP-3860, EIP-7954]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -468,3 +468,104 @@ No code changes warranted. Priority fuzz targets F1.2 (49153
 boundary) and F2.4 (size = 33, off-by-one rounding) close the
 verification loop on the limit and the word-rounding rule. F3.x
 defer until the Amsterdam transition.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_initcode.go`. The
+probe drives geth's live `params.MaxInitCodeSize`,
+`params.MaxInitCodeSizeAmsterdam`, `params.InitCodeWordGas`,
+`vm.CheckMaxInitCodeSize`, and `core.IntrinsicGas`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/134/probe/check_initcode.go
+
+[H1] params.MaxInitCodeSize = 49152 (= 2 × 24576)
+[H2] params.InitCodeWordGas = 2
+[Amsterdam plumbing] MaxCodeSizeAmsterdam = 32768; MaxInitCodeSizeAmsterdam = 65536
+
+[F1.1] 49151 bytes (under) → ACCEPT
+[F1.2 priority] 49153 bytes (over) → REJECT "max initcode size exceeded"
+[F1.3] 49152 bytes (= limit) → ACCEPT
+[pre-Shanghai] 100M bytes → ACCEPT (no enforcement before Shanghai)
+
+[F2.x] core.IntrinsicGas word-gas verification:
+  empty initcode = TxGasContractCreation = 53000
+  32 zero bytes (1 word) = 53130 (= 53000 + 32×4 + 1×2)
+  33 zero bytes (2 words) = 53136  ← off-by-one anchor (F2.4)
+  delta(65 - 64) = 6 (1 zero-byte + 1 word)
+  49152 bytes = 252680 (numWords=1536)
+
+[H5] numWords = ⌈len / 32⌉ — verified across 9 lengths
+       {31, 32, 33, 63, 64, 65, 95, 96, 97}
+       Each rounds correctly: 1 → 1 → 2 → 2 → 2 → 3 → 3 → 3 → 4
+
+[F2.2] size=0 → 53000 (no word-gas)
+
+[boundary] CheckMaxInitCodeSize at 49150/49151/49152/49153:
+            ACCEPT/ACCEPT/ACCEPT/REJECT
+
+[error-type] error wraps vm.ErrMaxInitCodeSizeExceeded sentinel
+
+Done. Checks: 33  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1 + H2 constants** verified directly against geth's
+    `params` package: `MaxInitCodeSize = 49152` (= `2 ×
+    MaxCodeSize` = 2 × 24576), `InitCodeWordGas = 2`. Drift
+    in either constant at vendor bumps breaks the probe.
+  * **Amsterdam plumbing** verified: `MaxInitCodeSizeAmsterdam
+    = 65536` = `2 × MaxCodeSizeAmsterdam` (= 32768). geth
+    already carries the EIP-7954 constants for the
+    Amsterdam transition.
+  * **F1.2 priority boundary**: 49153 bytes rejected with
+    `"max initcode size exceeded: code size 49153 limit
+    49152"` — the exact spec-mandated boundary message. The
+    sentinel `vm.ErrMaxInitCodeSizeExceeded` is wrapped via
+    `errors.Is`.
+  * **H5 word-rounding sweep**: 9 lengths around the word
+    boundaries (31/32/33, 63/64/65, 95/96/97) verify the
+    `⌈len / 32⌉` rule. The `delta(65 − 64) = 6` test isolates
+    the contribution as 1 zero-byte gas (4) + 1 extra word
+    (2) — empirically anchors the rounding at the boundary.
+  * **F2.4 priority off-by-one**: 33 bytes → 2 words; word-gas
+    = 4. Confirms the rounding rule fires correctly at the
+    most error-prone boundary.
+  * **Pre-Shanghai non-enforcement**: 100M-byte initcode is
+    ACCEPTED before Shanghai — `CheckMaxInitCodeSize`
+    returns `nil` for non-Shanghai rules (the limit is
+    fork-gated, not always-on).
+  * **`core.IntrinsicGas` end-to-end verification**: 5
+    initcode lengths (0/32/33/64/65/49152) all produce gas
+    values matching the formula `TxGasContractCreation +
+    len × TxDataZeroGas + ⌈len/32⌉ × InitCodeWordGas`. At
+    49152 bytes (the limit): `53000 + 49152×4 + 1536×2 =
+    252680`.
+
+The probe drives live geth symbols:
+`params.MaxCodeSize`, `params.MaxInitCodeSize`,
+`params.MaxCodeSizeAmsterdam`,
+`params.MaxInitCodeSizeAmsterdam`, `params.InitCodeWordGas`,
+`params.TxGasContractCreation`, `params.TxDataZeroGas`,
+`vm.CheckMaxInitCodeSize`, `vm.ErrMaxInitCodeSizeExceeded`,
+`core.IntrinsicGas`, `params.MainnetChainConfig`,
+`params.ChainConfig.Rules`. Drift in any of them at vendor
+bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 33 corner cases including the 49153 boundary
+and the 9-length word-rounding sweep. The other five
+clients are source-code-reviewed via the cross-reference
+table for constant values, fork-gating ladder
+(Shanghai/Amsterdam), enforcement points (admission +
+opcode), and the `numWords = ⌈len/32⌉` rounding rule.
+
+EIP-3860 has been mainnet-active since Shanghai (March
+2023), making this a mature subsystem with widely-shared
+test vectors. The "uniform across all six clients" pattern
+matches the BLS12-381 (#94/#98/#129–#132) and sigHash
+(#119/#126/#128) audit families.
