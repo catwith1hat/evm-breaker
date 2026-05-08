@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [94]
 eips: [EIP-2537]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -553,3 +553,70 @@ Recommendations for follow-up (out of scope):
    `G1_DISCOUNT_TABLE[0]` is harmless because `k = 0` zeros
    the product. Replacing `-1` with `0` would be cosmetic
    defense-in-depth.
+
+## Empirical anchor
+
+`probe/check_bls_msm_k1.go` validates two layers of the audit:
+
+  * **Layer (a) — gas formula**: directly reads
+    `params.Bls12381G1MulGas`, `params.Bls12381G2MulGas`, and
+    the two discount tables; computes
+    `(k * MUL_COST * discount[k]) / 1000` for various k values.
+  * **Layer (b) — live precompile**: pre-fills memory with a
+    valid k=1 G1MSM input, issues `STATICCALL(0x0c, ...)`,
+    captures both the precompile's 128-byte RETURN and the
+    CALL status flag.
+
+  * **H1/H2/H3 constants** (8 checks):
+    `Bls12381G1MulGas == 12000`, `Bls12381G2MulGas == 22500`,
+    G1 table length = 128, `G1_disc[0] == 1000` (k=1
+    value), `G1_disc[1] == 949` (k=2), `G1_disc[127] == 519`
+    (k=128 / max-discount), `G2_disc[0] == 1000`,
+    `G2_disc[127] == 524`. All values match the audit text
+    byte-for-byte.
+  * **H5 G1 priority**: gas formula at canonical k values:
+      - k=0 → 0 (early-return)
+      - k=1 → 12000 (= `1 * 12000 * 1000 / 1000`)
+      - k=2 → 22776 (= `2 * 12000 * 949 / 1000`)
+      - k=128 → 797184 (= `128 * 12000 * 519 / 1000`)
+      - k=129 → 803412 (off-table: `129 * 12000 * 519 / 1000`)
+  * **H5 G2**: gas formula at k=1, k=2, k=128:
+      - k=1 → 22500
+      - k=2 → 45000 (because `G2_disc[1] == 1000`, distinct
+        from G1 where `G1_disc[1] == 949` — verifies the two
+        tables are independent)
+      - k=128 → 1509120 (= `128 * 22500 * 524 / 1000`)
+  * **Boundary scan**: G1MSM gas is strictly increasing across
+    k=1..128. 128/128 monotonicity. Confirms no off-by-one or
+    duplicate-row glitches in the table.
+  * **H6 (priority — live G1MSM)**: STATICCALL to address
+    `0x0c` with input `[G1.x ‖ G1.y ‖ scalar=1]` (160 bytes)
+    succeeds (`status=1`), and the precompile returns the
+    G1 generator unchanged (since `1 * G = G`). The probe
+    asserts the 128-byte output equals `G1.x ‖ G1.y` exactly.
+    This empirically witnesses geth's gnark-crypto MSM
+    library on the canonical k=1 input.
+  * **T1.3 (live)**: G1MSM with `scalar = 0` → 128 zero bytes
+    (the EIP-2537 identity-point encoding). status=1.
+    Confirms the scalar-zero path produces the canonical
+    point-at-infinity encoding.
+
+21 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe directly
+exercises geth's gas formula via the public
+`params.Bls12381*` constants, then drives the actual EIP-2537
+G1MSM precompile through the EVM dispatch loop via STATICCALL.
+The H5 priority case validates the canonical k=1 gas value
+(12000); the H6 priority case validates that gnark-crypto
+correctly computes `1 * G = G` and `0 * G = identity`. The
+remaining five clients embed byte-identical discount tables
+and structurally equivalent gas formulas (besu's folded
+`12L * k * disc`; revm's `(k * disc * mul_cost) / 1000`;
+nethermind's combined `(g1, g2)` table; ethrex's
+`checked_mul`-guarded variant); the geth-only run validates
+the canonical pivot points. The library-equivalence claim
+(H6 across all six clients) is empirically supported by the
+EF state-test suite's existing G1MSM coverage; a
+multi-client cross-check would require running revme /
+besu's evmtool on the same fixtures, which is out of scope
+for this probe but would extend the evidence base.
