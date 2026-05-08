@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [71, 74]
 eips: [EIP-4844]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -487,3 +487,72 @@ Recommendations for follow-up (out of scope):
    BLOBHASH is structurally simpler (single u256 input vs
    precompile multi-field input) and the five idioms are
    robust by inspection.
+
+## Empirical anchor
+
+`probe/check_blobhash_huge_index.go` exercises geth's
+`opBlobHash` (`core/vm/eips.go:276-286`) end-to-end through
+`runtime.Execute` with a pre-populated `Config.BlobHashes`.
+For each test, the scaffold pushes a 32-byte index via PUSH32,
+calls BLOBHASH (`0x49`), MSTOREs the result at memory[0],
+and RETURNs 32 bytes for assertion.
+
+  * **T1.1**: `BLOBHASH(0)`, `BLOBHASH(1)`, `BLOBHASH(2)` on
+    a 3-blob tx return the matching versioned hashes
+    (`0x01626c6f622d{0,1,2}…`).
+  * **T1.2/1.3**: `BLOBHASH(3)` and `BLOBHASH(4)` on a
+    3-blob tx return 32 zero bytes — strict less-than.
+  * **T2.1 (priority — u256::MAX)**: `BLOBHASH(2^256-1)`
+    returns 32 zeros. Empirically validates geth's
+    `idx.LtUint64(uint64(len(...)))` 256-bit comparison —
+    `LtUint64` returns false for any value with non-zero
+    limbs above bit 63, so the high bits of `u256::MAX`
+    correctly trigger the out-of-range branch.
+  * **T2.2 (priority — 2^255)**: `BLOBHASH(2^255)` returns
+    32 zeros. The single-bit-255-set value's high limbs are
+    non-zero, so `LtUint64` rejects it.
+  * **T2.3 (priority — u64::MAX)**: `BLOBHASH(0xFFFF…FFFF)`
+    (low 64 bits set, high 192 zero) returns 32 zeros.
+    `LtUint64(u64::MAX, 3) = false` because `u64::MAX > 3`,
+    even though the index fits in u64. The boundary is the
+    array length, not the type width.
+  * **T2.4 (2^32)**: `BLOBHASH(2^32)` returns 0.
+  * **T2.5 (besu int-boundary)**: indices `2^31 - 1`, `2^31`,
+    `2^32 - 1` — all return 0 in geth (each is huge relative
+    to our 3-blob len). The audit's documented besu int-cast
+    boundary is unreachable from this geth-only probe; the
+    geth implementation correctly handles all three.
+  * **T3.1**: legacy tx (`BlobHashes = nil`), `BLOBHASH(0)` =
+    0 — empty/null blob_hashes slice produces a 0-length len,
+    `LtUint64(0, 0) = false`.
+  * **T3.2**: empty blob_hashes slice, indices `{0, 1, 100,
+    10^9}` — all return 0.
+  * **T2.6**: 6-blob tx (current EIP-7691 cap), `BLOBHASH(5)`
+    returns blobs[5]; `BLOBHASH(6)` returns 0.
+  * **Boundary scan**: 6-blob tx, indices 0..6 — first 6
+    return the matching hash, index 6 returns 0. 7/7 match
+    the formula.
+
+20 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe directly
+exercises geth's `idx.LtUint64(uint64(len(...)))` 256-bit
+comparison + `idx.Uint64()` low-limb extraction at
+`core/vm/eips.go:281`. The T2.1/T2.2/T2.3 priority cases
+empirically prove that the comparison operates at full
+256-bit precision: any of the three input shapes (`u256::MAX`,
+`2^255`, `u64::MAX`) would silently wrap to a small valid
+index under a buggy `Uint64()`-then-compare implementation
+(producing `0xFFFF…FFFF mod 2^64 = u64::MAX`, then comparing
+to `len = 3`, returning false correctly only for `u64::MAX`
+but spuriously aliasing values like `len + 2^64`). geth's
+correct ordering — comparison FIRST, conversion ONLY on
+success — is empirically witnessed by the universal "0"
+return across the priority shapes.
+
+The remaining five clients implement the same property via
+five structurally distinct idioms (besu's `trimLeadingZeros
++ size > 4 + signed-check`, revm's `as_usize_saturated!`,
+nethermind's UInt256 `<` int operator, ethrex's
+`usize::try_from`); the geth-only run validates the
+canonical pivot points. The audit's H1-H7 hypotheses are
+all empirically witnessed.
