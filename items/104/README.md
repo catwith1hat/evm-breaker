@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: []
 eips: [EIP-4844]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -618,3 +618,73 @@ Recommendations for follow-up (out of scope):
    KZG would need the same setup file; mismatch would
    silently produce wrong verification results. Not
    relevant to mainnet; flagged for testnet operators.
+
+## Empirical anchor
+
+`probe/check_kzg_edge_cases.go` STATICCALLs the
+POINT_EVALUATION precompile at address `0x0a` from a
+runtime.Execute scaffold (Cancun-active ChainConfig) with
+crafted edge-case inputs, and asserts the call status
+(success = 1; halt = 0).
+
+  * **N1.2/N1.2b/N1.3** (length validation): inputs of
+    length 191, 193, 0 → all halt with status = 0.
+    Confirms H1 length-check at `contracts.go:1383`.
+  * **T1.1 (priority)**: all-zero 192-byte input →
+    status = 0. The version-hash check
+    `kZGToVersionedHash(commitment) != versionedHash`
+    fires (sha256 mismatch). Confirms H2 + H5.
+  * **T3.1**: `versioned_hash[0] = 0x02` (wrong version
+    byte) → halt. The full 32-byte mismatch fires.
+  * **T3.1b**: `versioned_hash[0] = 0x01` but byte 1 is
+    `0xff` (canonical sha256 of zero commitment differs) →
+    halt at the sha256-match check. Confirms the
+    full-hash compare, not just the version byte.
+  * **T1.3 (priority)**: all-zero commitment with
+    **matching** versioned hash (so pre-validation
+    passes). c-kzg-4844 rejects because all-zero is not a
+    canonical compressed BLS12-381 point encoding (the
+    infinity flag bit `0xc0` is missing). status = 0.
+    Confirms the c-kzg layer's encoding validation.
+  * **T3.2**: bit-flip in middle of commitment after
+    computing the matching versioned hash → halt at the
+    sha256-match check.
+  * **T1.2 (priority)**: infinity commitment
+    (`0xc0 ‖ [0;47]`) + matching versioned hash + z=0,
+    y=0, proof=infinity. **STATICCALL status = 1 (success)**
+    — empirically confirms the audit's H6 claim that the
+    pairing identity makes the trivial zero-polynomial case
+    trivially valid. The precompile returns the canonical
+    64-byte
+    `FIELD_ELEMENTS_PER_BLOB ‖ BLS_MODULUS` value.
+  * **Sanity**: `vm.PrecompiledContractsCancun` has the
+    `0x0a` entry registered.
+
+11 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the
+KZG precompile end-to-end through `runtime.Execute`,
+exercising both geth's pre-validation (version-byte +
+sha256-match) and the c-kzg-4844 library layer. The T1.1 /
+T1.3 priority cases empirically witness the audit's
+defense-in-depth: pre-validation rejects most malformed
+inputs before reaching the KZG library, and the library
+itself rejects non-canonical commitment encodings on the
+inputs that pass pre-validation. The T1.2 case is the
+empirical confirmation of H6's "infinity commitment trivially
+verifies" — a property the audit derived from the pairing
+identity but which is library-version-dependent; geth's
+c-kzg-4844 binding produces success on this input, matching
+the audit's prediction.
+
+The remaining five clients use c-kzg-4844 by default in
+production builds (besu via `CKZG4844JNI`, erigon via
+`goethkzg`, nethermind via `KzgPolynomialCommitments`
+P/Invoke, ethrex via the Rust `c-kzg` crate, revm with the
+`c-kzg` feature). Identical underlying library implies
+identical edge-case behavior on the canonical mainnet
+trusted setup. revm's alternate `arkworks` and `blst`
+features (gated behind compile-time flags) and ethrex's
+custom-kzg fallback (gated behind a feature flag) are
+documented in the Findings section; the audit's H4 claim
+that they agree with c-kzg on the canonical EIP-4844 test
+vectors is enforced by each client's own CI.
