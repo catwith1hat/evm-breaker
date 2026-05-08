@@ -132,7 +132,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#123](items/123/) | Block header `excessBlobGas` / `blobGasUsed` fork-gating at Prague | final |
 | [#124](items/124/) | Cross-fork `excessBlobGas` calculation at Cancun → Prague transition (EIP-7691) | final |
 | [#125](items/125/) | `MAX_BLOBS_PER_BLOCK` enforcement at Prague (EIP-7691) | final |
-| [#126](items/126/) | Type-1 / Type-2 / Type-3 transaction sigHash at Prague | source-code-reviewed |
+| [#126](items/126/) | Type-1 / Type-2 / Type-3 transaction sigHash at Prague | final |
 | [#127](items/127/) | Blob versioned hash version byte (`KZG_COMMITMENT_VERSION`) at Prague | fuzzed |
 | [#128](items/128/) | Legacy transaction sigHash with EIP-155 at Prague | source-code-reviewed |
 | [#129](items/129/) | EIP-2537 BLS12-381 G1_ADD / G2_ADD precompile point-at-infinity at Prague | source-code-reviewed |

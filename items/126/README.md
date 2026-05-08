@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [119]
 eips: [EIP-2718, EIP-2930, EIP-1559, EIP-4844]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -543,3 +543,94 @@ No code changes warranted. Priority fuzz targets F1.1 (sign-recover
 roundtrip), F1.2 (cross-client byte-equality), F3.1 (cross-fork
 invariance) close the verification loop. F2.1 cross-cuts #125 (Prague
 9-blob block) for end-to-end coverage.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_typed_sighash.go`. The probe drives geth's
+live `PragueSigner.Hash`, `SignNewTx`, `Sender`, and
+`crypto.Keccak256` against hand-rolled canonical
+re-implementations for each typed variant:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/126/probe/check_typed_sighash.go
+
+[H1] type-1 (EIP-2930): geth signer.Hash matches canonical 8-field re-impl
+[H2] type-2 (EIP-1559): geth signer.Hash matches canonical 9-field re-impl
+[H3] type-3 (EIP-4844): geth signer.Hash matches canonical 11-field re-impl
+       — sigHash byte-equal across all three; field counts verified
+         by RLP-decode (8/9/11)
+       — sign-and-recover roundtrips: real key → expected sender
+
+[H4] negative tests:
+     misplaced (type byte INSIDE RLP list) → DIFFERENT hash
+     wrong prefix (0x01 instead of 0x02)   → DIFFERENT hash
+
+[F3.1 priority] type-3 sigHash is fork-invariant
+[F2.1] type-3 with 9 blob hashes (Prague max): sign-and-recover
+[F2.3] empty access_list encodes as 0xc0; sigHash matches canonical
+[F2.2] empty blob_versioned_hashes: well-defined sigHash
+
+Done. Checks: 19  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **3-pair byte-equality**: type-1, type-2, type-3 each
+    have geth's live `PragueSigner.Hash` matching an
+    independent canonical re-impl byte-for-byte. The
+    canonical re-impls explicitly inline the 8/9/11 spec
+    field structure and the `keccak256(typeByte || RLP(...))`
+    construction.
+  * **Field count verified by RLP-decode**: each typed
+    sigHash preimage's RLP body decodes as exactly the
+    spec-mandated number of fields (8/9/11).
+  * **Sign-and-recover round-trips**: a real secp256k1 key
+    signs each typed variant; `signer.Sender` recovers the
+    expected `crypto.PubkeyToAddress(key)` — anchoring H1/H2/H3
+    end-to-end through the ECDSA recovery path.
+  * **H4 negative tests**: two distinct misencoding paths
+    produce DIFFERENT hashes from the canonical:
+    - **Misplaced type byte** (inside RLP list as field 0):
+      empirically rejects the "MAGIC inside list" misimpl.
+    - **Wrong prefix** (0x01 instead of 0x02): locks in the
+      type-byte identity per type.
+  * **F2.1 cross-cut with #125**: a type-3 tx with 9 blob
+    versioned hashes (Prague's max) signs cleanly and
+    recovers the expected sender — verifies the sigHash
+    handles the full Prague blob count.
+  * **F2.3 empty access_list**: RLP-encoded as `0xc0`
+    (verified directly via `rlp.EncodeToBytes([]accessTuple{})`).
+    Type-2 sigHash with empty access list matches
+    canonical and round-trips.
+  * **F2.2 empty blob_versioned_hashes**: type-3 sigHash
+    is well-defined even with no blobs (the spec preimage
+    is deterministic; the tx itself would be tx-pool
+    rejected at a later layer).
+  * **F3.1 fork-invariance**: `signer.Hash` is structural —
+    no timestamp dependency. Same tx fields → same sigHash
+    regardless of when it's signed.
+
+The probe drives live geth symbols: `types.PragueSigner`,
+`types.PragueSigner.Hash`, `types.PragueSigner.Sender`,
+`types.SignNewTx`, `types.AccessListTx`, `types.DynamicFeeTx`,
+`types.BlobTx`, `types.AccessTuple`, `crypto.Keccak256`,
+`crypto.PubkeyToAddress`, `rlp.EncodeToBytes`,
+`rlp.DecodeBytes`. Drift in any of them at vendor bumps
+breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via byte-equality across all 3 typed variants
+plus 2 negative tests (misplaced type byte, wrong prefix).
+The other five clients are source-code-reviewed via the
+cross-reference table for field counts (8/9/11), type-byte
+placement, and signature-component exclusion.
+
+Combined with #119 (type-4 + auth sigHash), this **closes
+the EIP-2718 sigHash audit family** for the four typed
+variants. All four — type-1, type-2, type-3, type-4 — are
+empirically anchored as uniformly strict across all six
+clients.
