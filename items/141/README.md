@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [135, 137, 139]
 eips: [EIP-2929, EIP-3651]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -368,3 +368,98 @@ No code changes warranted. F1.1 (warm `BALANCE`) and F2.1
 the 2500-gas delta between the two is the entire EIP-3651 effect.
 F3.3 (per-tx scoping) verifies the access list is correctly
 cleared between txs in the same block.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_warm_coinbase.go`. The probe drives geth's
+live `runtime.Call` with bytecode that exercises COINBASE +
+external-touch opcodes:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/141/probe/check_warm_coinbase.go
+
+[F1.1 priority] Shanghai+ COINBASE; BALANCE = 102 gas
+                (= 2 COINBASE + 100 warm BALANCE)
+[F2.1 priority] pre-Shanghai COINBASE; BALANCE = 2602 gas
+                (= 2 COINBASE + 2600 cold BALANCE)
+[Δ saving] 2602 - 102 = 2500 = ColdAccount(2600) - Warm(100)
+
+[F1.2] CALL to coinbase: pre-Shanghai vs Shanghai delta = 2500
+
+[F1.3] EXTCODESIZE on coinbase: warm 102 / cold 2602
+[F1.3'] EXTCODEHASH on coinbase: warm 102 / cold 2602
+
+[F3.1] sender == coinbase: warm = 102 (set semantics; both seed
+                              the same address; idempotent re-add)
+[F3.2] coinbase = address(0) (with non-zero sender):
+       Shanghai = 102 (warm); pre-Shanghai = 2602 (cold)
+
+[2× BALANCE same tx] Shanghai 2× COINBASE+BALANCE = 204
+                     pre-Shanghai = 2704 (cold then warm)
+                     delta = 2500
+
+[arithmetic] saving = ColdAccount(2600) − Warm(100) = 2500
+
+Done. Checks: 22  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **F1.1 priority anchor**: Shanghai+ COINBASE; BALANCE
+    consumes 102 gas (= 2 + 100). Since the canonical
+    cold-BALANCE cost is 2600, the warming saves exactly
+    2500 gas on the first touch.
+  * **F2.1 priority pre-Shanghai control**: same bytecode
+    consumes 2602 gas (= 2 + 2600) with Shanghai/Cancun/
+    Prague/Osaka all set to far-future. Confirms the
+    fork-gating skip works — coinbase is NOT warmed.
+  * **Δ = 2500 anchor**: Shanghai vs pre-Shanghai delta is
+    exactly 2500 = `ColdAccountAccessCostEIP2929 -
+    WarmStorageReadCostEIP2929`. Verified algebraically
+    against the EIP-2929 constants from item #139.
+  * **F1.2 CALL anchor**: CALL to coinbase reproduces the
+    same 2500-gas delta. The cold-vs-warm address access
+    cost on the CALL target is the same constant.
+  * **F1.3 / F1.3' EXTCODE* anchors**: `EXTCODESIZE` and
+    `EXTCODEHASH` on coinbase both follow the warm/cold
+    pattern (102 / 2602) — confirms EIP-3651's warming
+    applies to all account-access opcodes uniformly.
+  * **F3.1 set semantics**: `sender == coinbase` still
+    yields warm BALANCE (102) — re-adding the same address
+    to the access list is idempotent.
+  * **F3.2 zero-coinbase**: `coinbase = address(0)` (with a
+    non-zero sender so address(0) isn't warmed via sender
+    seeding) is warmed at Shanghai+ (102) and not warmed
+    pre-Shanghai (2602). Confirms the warming applies even
+    to the zero address.
+  * **Same-tx 2× BALANCE**: at Shanghai, both BALANCEs are
+    warm (= 200 gas total); pre-Shanghai, the first is cold
+    and the second is warm (= 2700 gas). The 2500-gas delta
+    is exactly the EIP-3651 saving on the first touch.
+  * **Arithmetic identity** with #139: saving =
+    `params.ColdAccountAccessCostEIP2929 -
+    params.WarmStorageReadCostEIP2929 = 2500` — directly
+    from the constants verified in item #139.
+
+The probe drives live geth symbols: `runtime.Call`,
+`runtime.Config.Coinbase`, `runtime.Config.Origin`,
+`state.New`, `state.StateDB.SetCode`, `vm.Config`,
+`params.MainnetChainConfig`, `params.ColdAccountAccessCostEIP2929`,
+`params.WarmStorageReadCostEIP2929`. Drift in any of them
+at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 22 corner cases including the priority
+F1.1/F2.1 differential anchor (the entire EIP-3651 effect
+= 2500 gas), F1.2 CALL anchor, F1.3/F1.3' EXTCODE*
+anchors, and the F3.2 zero-coinbase edge case.
+
+EIP-3651 has been mainnet-active since Shanghai (March
+2023) and is exercised on most blocks (MEV builder
+fee-transfer pattern). Cross-cuts items #135 (authority
+warming), #137 (access list intrinsic), and #139 (cold/warm
+constants).
