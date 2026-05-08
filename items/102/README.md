@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 82, 92]
 eips: [EIP-7, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -669,3 +669,82 @@ Recommendations for follow-up (out of scope):
 3. **Multi-level chain probe**: T2.1 (X→A(→B)→C(→D)) is a
    non-trivial composition that's worth a dedicated test
    fixture covering 2+ levels of DELEGATECALL+7702.
+
+## Empirical anchor
+
+`probe/check_delegatecall_7702.go` exercises the
+DELEGATECALL+7702 composition end-to-end through geth's
+`runtime.Execute`. Each test pre-deploys:
+
+  * **X** at `0x...5555`: contract whose runtime is
+    `DELEGATECALL(A, 0, 0, 0, 0)` followed by STOP.
+  * **A** at `0x...7777`: EOA with code = 23-byte 7702
+    designator pointing at the test's chosen code-source.
+  * **B** at `0x...8888`: contract with the runtime under
+    test (varies per scenario).
+
+The scaffold (the `runtime.Execute` "contract" address)
+CALLs X. Inside X: DELEGATECALL(A) → 7702 resolver returns
+B's code → B's code runs in **X's context**.
+
+  * **T1.1 (priority)**: B's runtime = `PUSH1 0x42 PUSH1 0
+    SSTORE STOP`. Empirical: `X.storage[0] = 0x42`,
+    `A.storage[0] = 0`, `B.storage[0] = 0`. The SSTORE
+    landed at X's storage despite the bytecode coming from
+    B and the call hopping through A.
+  * **T1.2**: B's runtime = `ADDRESS PUSH1 0 SSTORE STOP`.
+    Empirical: `X.storage[0] = X` (left-padded into the
+    32-byte slot). Cross-checks confirm `ADDRESS != A` and
+    `ADDRESS != B`. The audit's H3 invariant holds — ADDRESS
+    in the DELEGATECALL+7702 sub-frame returns the
+    DELEGATECALL caller, not the delegated EOA or the
+    bytecode source.
+  * **T1.3 (priority)**: B's runtime emits `LOG0`.
+    Empirical: 1 log; `log.address = X` (not A, not B).
+    Confirms item #83's identity-preservation property
+    holds through the additional DELEGATECALL layer.
+  * **T2.2 (priority — one-hop rule)**: A delegates to A2
+    (which is itself 7702-delegated to B). The 7702
+    resolver follows ONE hop: A → A2's "code", which is the
+    23-byte designator marker. The marker dispatches as raw
+    bytecode → byte 0 = `0xef` → INVALID per EIP-3541 →
+    halt. Empirical: outer DELEGATECALL status = 0 (the
+    inner frame halted INVALID; X's storage[0] = 0).
+    Confirms the single-hop rule from item #82.
+  * **T2.4 (priority — precompile target)**: A delegates to
+    precompile `0x04` (IDENTITY). Empirical: outer
+    DELEGATECALL status = 1; the call succeeds (IDENTITY's
+    no-op semantic means no observable state change, but
+    the success bit confirms the resolver routed to the
+    precompile correctly).
+  * **N1.2 control**: standard DELEGATECALL into B (no
+    7702). Empirical: `X.storage[0] = 0x99`,
+    `B.storage[0] = 0`. Baseline confirming the H7 path
+    (designator resolution) is not invoked when there's no
+    7702 designator on the call target — and DELEGATECALL's
+    standard semantics still preserve X's storage.
+  * **Sanity**: A's pre-state code is 23 bytes, beginning
+    with `0xef0100`.
+
+21 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the
+live EVM dispatch loop through `runtime.Execute`,
+exercising both `evm.resolveCode(addr)` (for the 7702
+designator follow at code-load time) and `NewContract(originCaller,
+caller, ...)` (for the DELEGATECALL frame construction with
+caller=X). The T1.1 priority case is the load-bearing
+demonstration of the "resolve at code-load + preserve at
+frame-create" structural decomposition: the SSTORE
+correctly lands at X's storage while the bytecode came from
+B via A's designator.
+
+The remaining five clients implement the same composition
+via different patterns (besu's `DelegateCallOperation.address(frame)
+= getRecipientAddress`, erigon's `evm.call(DELEGATECALL, ...)`
+with caller-as-callerAddress, revm's `target_address:
+input.target_address()` preservation, ethrex's `to:
+vm.current_call_frame.to`, nethermind's `VmState.Env.ExecutingAccount`
+inheritance); each is documented in the Findings section.
+The geth-only run validates the canonical composition
+behaviors (T1.1, T1.2, T1.3, T2.2, T2.4); cross-client
+equivalence follows from source-only audit.
