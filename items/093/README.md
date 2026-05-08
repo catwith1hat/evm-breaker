@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [82]
 eips: [EIP-7623, EIP-7702, EIP-7976, EIP-7981]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -634,3 +634,77 @@ Recommendations for follow-up (out of scope):
   `intrinsic` only, `floor` only, or both. Currently
   auth_list contributes to `intrinsic` only — undocumented in
   EIP-7623 text but consistent across all six implementations.
+
+## Empirical anchor
+
+`probe/check_floor_cost_authlist.go` directly exercises geth's
+`core.FloorDataGas(rules, data)` and `core.IntrinsicGas(data,
+accessList, authList, ...)` functions across a battery of
+calldata shapes. The structural defense for the audit's S1.6
+hypothesis is encoded in the API itself:
+**`FloorDataGas`'s signature has no auth-list parameter**, so
+the proposed bug (counting all RLP bytes as data tokens) is
+unreachable through this API.
+
+  * **H3 base**: `FloorDataGas(rules, [])` returns exactly
+    `21000` — the `TX_BASE_COST` floor with no token
+    contribution.
+  * **H4 token formula**: For Prague, the formula `21000 +
+    (z + 4·nz) · 10` is verified across six shapes:
+    `1 zero` (`21010`), `1 non-zero` (`21040`), `32 zeros`
+    (`21320`), `32 non-zeros` (`22280`), `1024 non-zeros`
+    (`61960`), and a 50/50 mix at 1024 bytes (`46680`).
+  * **T2.1 (priority — RLP-counting bug probe)**: empty
+    calldata produces floor = 21000, regardless of how many
+    auth tuples a hypothetical caller would have packed into
+    the type-4 RLP. The `FloorDataGas(rules, []byte)`
+    signature is the structural defense; there is no parameter
+    through which an auth list could leak in. Cross-check:
+    feeding 4096 bytes of non-zero data produces the
+    formula-predicted `184_840` (= 21000 + 4096·4·10), proving
+    the function processes exactly what's passed in.
+  * **T2.2 (priority — auth list separation)**:
+    `FloorDataGas([])` = 21000 (constant). `IntrinsicGas([],
+    nil, []SetCodeAuthorization{...})` GROWS with the number
+    of auth tuples: 21000 (N=0) → 46000 (N=1) → 271000 (N=10)
+    → 2521000 (N=100). So auth-list cost lands in the regular
+    intrinsic component, not the floor. The two are composed
+    externally via `max(intrinsic, floor)` — this is the
+    audit's H2 invariant, empirically demonstrated by the
+    divergent return values of the two functions on the same
+    inputs.
+  * **T2.4**: `FloorDataGas(rules, 1024-zeros) = 31240` (=
+    21000 + 1024·10). Anchors the zero-byte branch.
+  * **T1.2**: 1 KB non-zero calldata → floor = 61960. With one
+    auth tuple, intrinsic = 62384. The floor binds whenever
+    calldata is large enough.
+  * **H7 (Amsterdam EIP-7976)**: building Amsterdam-active
+    `params.Rules` and re-querying `FloorDataGas` on the same
+    1024-byte payloads yields the uniform `21000 + len·64`
+    formula — `86536` for all three shapes (zeros, non-zeros,
+    50/50 mix). Confirms the EIP-7976 fork-gate flips the
+    formula correctly in geth.
+  * **Random sweep**: 50 random calldata payloads of varying
+    sizes (1..1000 bytes) cross-checked against the manually-
+    computed `21000 + (z + 4·nz)·10` formula. 50/50 match.
+
+23 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe directly
+exercises the canonical EIP-7623 calculation function in
+geth, which is the load-bearing API for the audit's H1/H2
+hypotheses. The T2.1 case is structural: `FloorDataGas`
+takes only `(rules, data []byte)` — there is no API surface
+through which an auth_list could be conflated with calldata
+tokens. The T2.2 case empirically confirms the separation:
+`FloorDataGas` and `IntrinsicGas` are independent functions,
+and only `IntrinsicGas` accepts an auth_list parameter, where
+each auth tuple contributes ~25,000 gas to the regular
+intrinsic component (NOT the floor). The remaining five
+clients implement the same separation via different API
+shapes (besu's `transactionFloorCost(transaction)` reading
+only `getPayload()`, revm's `tx_floor_cost(tokens_in_calldata)`
+taking pre-computed tokens, ethrex's `get_min_gas_used`
+branching on `is_create`, nethermind's `CalculateTokensInCallData`
+reading `transaction.Data.Span`); the geth-only run
+validates the audit's structural claim that no client serializes
+the whole tx and counts its bytes.

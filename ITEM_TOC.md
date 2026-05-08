@@ -99,7 +99,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#90](items/090/) | EIP-2935 history-storage population pattern at Prague/Osaka — EVM-call vs EVM-bypass divergence | final |
 | [#91](items/091/) | CREATE / CREATE2 at sender `nonce == 2^64 - 1` (EIP-2681 boundary) at Prague/Osaka | final |
 | [#92](items/092/) | TSTORE under STATICCALL through EIP-7702 delegation at Prague/Osaka | final |
-| [#93](items/093/) | EIP-7623 floor cost on type-4 (EIP-7702) auth list at Prague/Osaka | source-code-reviewed |
+| [#93](items/093/) | EIP-7623 floor cost on type-4 (EIP-7702) auth list at Prague/Osaka | final |
 | [#94](items/094/) | BLS12-381 MSM with `k == 0` (S6.4) | final |
 | [#95](items/095/) | `tx.to` == SELFDESTRUCT'd contract in same block (S8.7) | source-code-reviewed |
 | [#96](items/096/) | Withdrawal to CREATE2'd address in same block (S8.6) | fuzzed |
