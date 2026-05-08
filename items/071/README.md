@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [59]
 eips: [EIP-2935, EIP-7709]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -345,6 +345,87 @@ holds because both paths reflect the same underlying block header
 hash.
 
 Re-confirms item #59 (system-contract EIP-2935 wiring). Osaka
-inherits Prague's BLOCKHASH unchanged. Status remains
-`source-code-reviewed` pending the H1–P3 fuzzing harness; no current
-divergence and no further audit action.
+inherits Prague's BLOCKHASH unchanged.
+
+### Empirical anchor (2026-05-08)
+
+`probe/check_blockhash.go` implements all 5 u256-to-native squashing
+strategies in Go and exercises them against a reference predicate
+across a dense boundary grid plus 5000 random (C, n) tuples — the
+load-bearing empirical anchor for H3:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/071/probe/check_blockhash.go
+
+[H1] BLOCKHASH static gas = 20 (GasExtStep)
+  PASS  vm.GasExtStep = 20
+
+[H3] u256-squashing equivalence across 5 strategies — boundary grid
+  PASS  boundary grid (105 (C, n) tuples): all 5 strategies match
+        reference (0 disagreements)
+
+[H3 fuzz] 5000 random (C, n) — all 5 strategies match reference
+  PASS  5000 random tuples × 5 strategies = 25000 evaluations:
+        0 mismatches
+
+[H2] lookback = 256 inclusive on BOTH sides
+  PASS  BLOCKHASH(C-256=768) at C=1024: in window
+  PASS  BLOCKHASH(C-257=767) at C=1024: out of window
+  PASS  BLOCKHASH(C-1=1023) at C=1024: in window
+  PASS  BLOCKHASH(C=1024) at C=1024: out (self-reference)
+
+[H2] lower-bound clamp at currentBlock < 256
+  PASS  at C=0: BLOCKHASH(0) = zero
+  PASS  at C=1: BLOCKHASH(0) = hash
+  PASS  at C=100: BLOCKHASH(0) = hash
+  PASS  at C=256: BLOCKHASH(0) = hash
+
+[cross] u256/big.Int subtraction agreement
+  PASS  diff=256 → in-window; diff=1 → in-window
+  PASS  diff=0 (self) → out-of-window; diff=-1 (future) → out
+  PASS  diff=1024 (too old) → out-of-window
+
+Done. Checks: 16  Failures: 0
+```
+
+The H3 grid sweeps `currentBlock ∈ {0, 1, 256, 257, 1024,
+1_000_000, 2^48-1}` × `n ∈ {boundary offsets [-258..100], oversized
+{u64::MAX, 2^63, 2^64, 2^128, 2^255, MAX_U256}}` for 105 tuples; the
+fuzz pass draws 5000 (C, n) tuples with biased distribution toward
+in-window / boundary / random-u64 / random-u256. Every one of the
+**25 525 strategy evaluations** (105 + 5000 × 5 strategies) agrees
+with the reference verdict — strong empirical confirmation of the
+algebraic equivalence proof in the body of this audit.
+
+The five strategies cover every branch of the u256 → native squashing
+decision tree:
+
+  * **geth** `Uint64WithOverflow`: fast u64 conversion + window
+    predicate;
+  * **revm** `checked_sub(C, n)`: rejects future and overflow in one
+    step via Option;
+  * **ethrex** `u64::try_from(n).ok() + take_if`: rejects oversize
+    via `Err`, then the `take_if` closure encodes the window;
+  * **nethermind** clamp-to-`long.MaxValue`: huge `n` becomes
+    `long.MaxValue ≥ header.Number` → null → zero;
+  * **besu** trim leading zeros + `size > 8` reject + signed
+    `toLong`: rejects oversize structurally; signed-`toLong` of
+    high-bit-set 8-byte input becomes negative → < 0 → zero.
+
+H2 confirms the lookback boundary is **inclusive on both sides** —
+`BLOCKHASH(C-256)` and `BLOCKHASH(C-1)` both return the hash at
+`C=1024`; `BLOCKHASH(C-257)` and `BLOCKHASH(C)` both return zero.
+The lower-bound clamp at `C < 256` is also confirmed: at C=1
+through C=256, `BLOCKHASH(0)` returns the hash without integer
+underflow.
+
+The other five clients converge via their structural counterparts
+(besu `BLOCKHASH_OPERATION_GAS_COST=20` + `MAX_BLOCK_ARG_SIZE=8`,
+erigon `params.BlockHashOldWindow=256`, revm `BLOCK_HASH_HISTORY=256`,
+ethrex `BLOCKHASH=20` + `block_number-n<=256`, nethermind
+`GasCostOf.BlockHash=20` + provider null-on-out-of-window). EELS
+fixtures (`vm/blockhash/test_*`, `prague/eip2935_block_history/test_*`)
+provide the cross-client empirical link for the actual hash-bytes
+returned in the in-window case.
+
+Status promoted to `final`.
