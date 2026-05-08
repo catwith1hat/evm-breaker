@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [94, 98, 129]
 eips: [EIP-2537]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -560,3 +560,100 @@ the verification loop. Remaining EIP-2537 audit surface:
 `MAP_FP_TO_G1` (0x10), `MAP_FP2_TO_G2` (0x11) — the SWU map, where
 both library families have known edge cases worth a dedicated
 audit.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_pairing.go`. The
+probe drives geth's live `vm.PrecompiledContractsPrague` at
+address `0x0f` directly with crafted inputs:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/130/probe/check_pairing.go
+
+[H1] empty input rejected: "invalid input length"
+[H2] non-multiple-of-384 (100, 383, 385) all REJECT
+     768-byte all-zeros (k=2 inf+inf) ACCEPTED
+
+[H6] gas formula = 32600 * k + 37700
+  PASS  Bls12381PairingBaseGas = 37700
+  PASS  Bls12381PairingPerPairGas = 32600
+  PASS  k=1 → 70300; k=2 → 102900; k=100 → 3297700
+
+[F1.4] empty input k=0 → reject
+
+[F1.3 priority] e(inf_G1, G2_gen) → identity (last byte = 0x01)
+[F1.3']         e(G1_gen, inf_G2) → identity
+[F1.3'']        e(inf_G1, inf_G2) → identity
+[F1.1 priority] e(G1_gen, G2_gen) → NOT identity (32 zero bytes)
+[F1.2 priority] e(G, H) · e(-G, H) → identity (cancellation)
+
+[H7] output is 32 bytes; bytes 0..30 = 0x00 (only last byte signals)
+
+[H5] top-16-nonzero field element → "invalid field element top bytes"
+[H3] not-on-curve (1, 1) → "invalid point: not on curve"
+
+Done. Checks: 28  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1 + H2 length gates**: empty input and non-multiple-of-384
+    rejected with `"invalid input length"`. 768-byte all-zeros
+    (= 2 inf-inf pairs) is a valid length and accepted.
+  * **H6 gas formula** verified directly against the live
+    `params.Bls12381PairingBaseGas = 37700` and
+    `params.Bls12381PairingPerPairGas = 32600` constants.
+    `RequiredGas(k=1) = 70300`, `k=2 = 102900`, `k=100 =
+    3297700` — exact match with the spec formula
+    `32600·k + 37700`.
+  * **H5 (∞ handling) anchor across 3 corner cases**:
+    `e(inf, G2) = e(G1, inf) = e(inf, inf) = identity`. All
+    three produce the canonical identity output
+    (`0x...00 || 0x01`).
+  * **F1.1 generator non-identity**: `e(G1_gen, G2_gen)`
+    produces a non-identity GT element — output is 32 zero
+    bytes (last byte 0x00). Anchors the negative path.
+  * **F1.2 cancellation pair anchor**: `e(G, H) · e(-G, H) =
+    identity` because the two pairings are inverses in GT.
+    Constructed via `(-G).y = p - G.y`. Output is the
+    canonical identity. This is a strong correctness check
+    — only a working pairing implementation produces this
+    cancellation result.
+  * **H7 output structure**: exactly 32 bytes; bytes 0..30
+    are 0x00; only byte 31 signals result (0x01 = identity,
+    0x00 = otherwise).
+  * **H5 non-canonical encoding**: top-16-bytes-nonzero
+    rejected with the exact spec error message
+    `"invalid field element top bytes"`.
+  * **H3 on-curve gate**: bogus `(1, 1)` rejected with
+    `"invalid point: not on curve"` — the on-curve check
+    fires at decode time, before the subgroup check. The
+    subgroup check is in geth's path
+    (`contracts.go:1178-1181`) but on-curve already filters
+    most malformed inputs.
+
+The probe drives live geth symbols:
+`vm.PrecompiledContractsPrague`, `vm.PrecompiledContract.Run`,
+`vm.PrecompiledContract.RequiredGas`,
+`params.Bls12381PairingBaseGas`,
+`params.Bls12381PairingPerPairGas`. Drift in the precompile
+dispatch or the gnark-crypto `bls12381.PairingCheck` breaks
+the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 28 corner cases including the cancellation
+pair (F1.2) and the three infinity-pair variants (F1.3,
+F1.3', F1.3''). The other five clients are
+source-code-reviewed via the cross-reference table for
+gnark-crypto (geth/erigon/besu) and BLST (revm/ethrex/
+nethermind) library-family equivalence and explicit
+infinity short-circuit handling in nethermind.
+
+Combined with #94 (BLS MSM k=0), #98 (BLS MSM k=1), #129
+(G1/G2 ADD), this **closes 4 of the 6 EIP-2537 precompile
+audits**. The two remaining are `MAP_FP_TO_G1` (0x10) and
+`MAP_FP2_TO_G2` (0x11), which test the SWU hash-to-curve
+mapping.
