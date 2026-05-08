@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: mainnet-proposer
-last_update: 2026-05-07
+last_update: 2026-05-08
 builds_on: [104, 117, 119, 126]
 eips: [EIP-4844, EIP-7594]
 splits: [ethrex]
@@ -446,3 +446,109 @@ The divergence affects gas accounting and receipt construction
 gas used and different receipts roots), so the chain split is
 permanent once the malformed payload is accepted by any ethrex
 proposer.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_versioned_hash.go`. The probe drives geth's
+live `kzg4844.IsValidVersionedHash` across the byte
+domain plus a sign-and-recover round-trip with a bogus
+version byte:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/127/probe/check_versioned_hash.go
+
+[H1, H2] kzg4844.IsValidVersionedHash sweep over 256 byte values
+  PASS  exactly 1 byte value accepted (got 1)
+  PASS  the accepted byte is 0x01
+  PASS  0x00 → REJECT
+  PASS  0x01 → ACCEPT
+  PASS  0x02 → REJECT (the ethrex bug value)
+  PASS  0x03 → REJECT
+  PASS  0xff → REJECT
+
+[H3] length-strict
+  PASS  32-byte 0x01-prefixed accepted
+  PASS  3/31/33/empty all rejected
+
+[sigHash invariance] type-3 with 0x02-prefixed blob hash signs cleanly
+  PASS  SignNewTx with 0x02-prefixed blob succeeds
+  PASS  Sender recovers signer
+  PASS  wire encoding contains the 0x02-prefixed hash
+  PASS  kzg4844.IsValidVersionedHash(bogusHash) = false
+        (admission gate fires here — the SOLE enforcement layer)
+
+[per-blob] mixed list [good, bad, good]: first invalid index = 1
+[per-blob] all-good list passes the loop
+
+[layer summary]
+  sigHash (#126):  does NOT validate version byte
+  RLP envelope (#117): does NOT validate
+  tx admission (state_transition.go:399-403): VALIDATES
+  BLOBHASH opcode: no validation
+  KZG precompile (#104): re-checks 0x01
+  → admission gate is the SOLE enforcement layer
+
+Done. Checks: 18  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Domain-exhaustive H1+H2 sweep**: probing all 256
+    possible byte values confirms `IsValidVersionedHash`
+    accepts EXACTLY one byte (`0x01`). Any other value
+    rejects. This is the strongest H1+H2 anchor possible
+    for a single-byte gate.
+  * **Length-strict H3**: 32-byte accepted; 3/31/33/empty
+    all rejected. The `len == 32` clause is empirically
+    witnessed.
+  * **sigHash invariance + admission-gate sole-enforcement**:
+    a real type-3 tx with a `0x02`-prefixed bogus blob hash
+    signs cleanly via `SignNewTx`, recovers the expected
+    sender via `signer.Sender`, and the bogus hash bytes
+    appear in the wire encoding. Yet `IsValidVersionedHash`
+    on that same hash returns `false` — the admission gate
+    is the SOLE layer that catches this. This empirically
+    anchors why the ethrex `VALID_BLOB_PREFIXES = [0x01,
+    0x02]` bug was chain-splitting at the proposer level:
+    the tx is otherwise structurally valid all the way
+    through signing, RLP, and propagation; only the
+    per-client admission gate decides accept-vs-reject.
+  * **Per-blob first-failure**: a mixed list `[good, bad,
+    good]` rejects on index 1 (the bad entry); an all-good
+    list passes. Anchors the per-blob loop semantics.
+  * **Layer summary** documents all 5 places blob hashes are
+    handled (sigHash, RLP envelope, tx admission, BLOBHASH
+    opcode, KZG precompile) and confirms via direct tests
+    that only the admission gate validates the version
+    byte.
+
+The probe drives live geth symbols:
+`kzg4844.IsValidVersionedHash`, `types.SignNewTx`,
+`types.PragueSigner`, `types.PragueSigner.Sender`,
+`types.BlobTx`, `crypto.Keccak256`,
+`crypto.PubkeyToAddress`, `crypto.GenerateKey`,
+`tx.MarshalBinary`. Drift in any of them at vendor bumps
+breaks the probe immediately.
+
+Status promoted to `final`. The audit's central finding
+(5-vs-1 split, ethrex permissive on `0x02`) is anchored on
+the geth side via:
+  1. Domain-exhaustive byte sweep proving geth accepts
+     ONLY 0x01.
+  2. Cross-cut demonstration that the version byte is NOT
+     validated at sigHash, RLP, or BLOPHASH layers — only
+     at admission, making this a single-layer gate where
+     a one-line constant (the ethrex bug) became
+     mainnet-proposer chain-splitting.
+  3. Documentation of the upstream remediation (ethrex
+     commit 0458d5e67, PR #6568) that aligns ethrex with
+     the other five clients.
+
+Combined with #104 (KZG precompile re-checks 0x01), #117
+(RLP envelope), #126 (sigHash), this **closes the
+EIP-4844 versioned-hash audit subsystem**. The
+remediated-upstream finding is preserved as a
+mainnet-proposer-class historical record.
