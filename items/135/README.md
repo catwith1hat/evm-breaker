@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [82, 113, 119, 133]
 eips: [EIP-2929, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -497,3 +497,105 @@ F2.1 (chain_id mismatch) verifies the
 "no-warming-before-recovery-success" rule; F1.1 covers the
 canonical happy path. F2.4 (duplicate authority) cross-cuts with
 #113 to confirm idempotency.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_auth_warming.go`.
+The probe drives a verbatim re-statement of geth's
+`validateAuthorization` from
+`state_transition.go:613-642` against a real `state.StateDB`,
+then queries `AddressInAccessList` to confirm warming state:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/135/probe/check_auth_warming.go
+
+[F1.1 priority] canonical auth → authority warmed
+  pre: NOT warmed; post: IS warmed.
+
+[F1.2 / F2.1 priority] chain_id mismatch (step 1) → NOT warmed
+  validateAuth → errChainIDMismatch
+  post: authority NOT in access list.
+
+[F2.2 priority] code-not-delegated → REJECTED at step 5 but WARMED at step 4
+  validateAuth → errDestinationHasCode
+  post: authority IS in access list (warmed despite rejection).
+
+[F2.3 priority] nonce mismatch → REJECTED at step 6 but WARMED at step 4
+  validateAuth → errNonceMismatch
+  post: authority IS in access list (warmed despite rejection).
+
+[F2.4] duplicate authority → idempotent re-add
+  auth[0] succeeds; warms.
+  After applyAuthorization simulation: nonce bumped, code set.
+  auth[1] (matching new nonce) succeeds; still warmed.
+
+[step 2] nonce overflow → NOT warmed
+[step 3] invalid signature → NOT warmed
+[step 1 universal] chain_id = 0 (universal) → warmed
+[refund target] existing authority (nonce > 0) → warmed at step 4
+
+Done. Checks: 21  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1 anchor (F1.1)**: pre-call `AddressInAccessList(authority)
+    = false`; post-call `= true`. Empirically witnesses the
+    spec-mandated step-4 warming after successful ECDSA
+    recovery.
+  * **H2 anchor (F1.2/F2.1, step 2, step 3)**: 3 distinct
+    failure paths that short-circuit BEFORE step 4:
+    - chain_id mismatch (step 1) → `errChainIDMismatch`
+    - nonce overflow (step 2) → `errNonceOverflow`
+    - invalid signature (step 3) → `errInvalidSignature`
+    All three leave the authority NOT in the access list.
+  * **H3 anchor (F2.2/F2.3, the strongest)**: two distinct
+    failure paths AFTER step 4:
+    - code-not-delegated (step 5) → `errDestinationHasCode`
+    - nonce mismatch (step 6) → `errNonceMismatch`
+    BOTH reject the auth, but the authority IS in the access
+    list — warming has already happened at step 4 and is
+    NOT undone by the subsequent failure. This is the
+    subtle spec-mandated behavior captured by geth's
+    comment line 632: *"Note it is added to the access list
+    even if the authorization is invalid."*
+  * **H4 idempotency (F2.4)**: duplicate authority across
+    iterations. After the first iteration warms + bumps
+    nonce + sets delegation, the second iteration succeeds
+    against the new nonce; re-warming is a no-op (set
+    semantics).
+  * **Universal chain_id (=0)**: cross-cut with item #100
+    — `chain_id = 0` passes step 1 regardless of the actual
+    chain, then warms normally.
+  * **Existing authority (refund target)**: cross-cut with
+    item #133's PER_AUTH_BASE_COST refund — an existing
+    authority (nonce > 0) is warmed at step 4, and the
+    refund logic in `applyAuthorization` proceeds.
+
+The probe drives live geth symbols: `state.StateDB`,
+`state.New`, `StateDB.AddAddressToAccessList`,
+`StateDB.AddressInAccessList` (used purely for
+verification), `StateDB.SetCode`, `StateDB.SetNonce`,
+`StateDB.GetCode`, `StateDB.GetNonce`,
+`types.SetCodeAuthorization`, `types.SignSetCode`,
+`types.SetCodeAuthorization.Authority`,
+`types.ParseDelegation`, `types.AddressToDelegation`,
+`tracing.NonceChange*`, `tracing.CodeChange*`. Drift in any
+of them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 21 corner cases that exercise all six
+spec-validation steps, both passing and failing arms. The
+critical step-4-after-recovery / step-4-before-step-5/6
+ordering is empirically witnessed by F2.2 and F2.3 (the
+"warm despite rejection" anchor). The other five clients
+are source-code-reviewed via the cross-reference table for
+the same step ordering and warming primitive.
+
+Cross-cuts items #82 (delegation cycles), #113 (multi-auth
+same authority), #119 (auth tuple sigHash), #133 (gas
+constants). Closes the EIP-7702 access-list-warming surface
+in the audit's auth-tuple-validation triplet (#119/#133/this).
