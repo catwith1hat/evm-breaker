@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [44, 45, 79, 144]
 eips: [EIP-3541, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -427,3 +427,48 @@ the canonical end-to-end verification — confirms that EIP-3541
 + EIP-7702's architecturally-disjoint paths compose without
 opening a security gap. F2.2 (`CREATE2` collision before
 EIP-3541) verifies the defense-ladder ordering.
+
+## Empirical anchor (geth, Prague, runtime)
+
+`items/148/probe/check_eip3541_designator.go` exercises the
+EIP-3541 ↔ EIP-7702 composition end-to-end against geth
+`v1.17.2-107-gefd6cdcff`. Eight scenarios, 17/17 checks pass.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/148/probe/check_eip3541_designator.go
+```
+
+| # | Scenario | Path | Expected | Result |
+|---|---|---|---|---|
+| F1.1 | `CREATE` returning `0xef0100\|\|target` | deployment | `ErrInvalidCode`; address empty | ✓ "invalid code: must not begin with 0xef" |
+| F1.3 | `CREATE` returning `0xef00..` (EOF magic) | deployment | `ErrInvalidCode` | ✓ |
+| F2.4 | `CREATE` returning single `0xEF` byte | deployment | `ErrInvalidCode` | ✓ |
+| F1.4 | `CREATE` returning normal `0x60..` code | deployment | success; code stored verbatim | ✓ |
+| F2.3 | `CREATE` returning empty runtime | deployment | success; empty code | ✓ |
+| F2.1 | designator-spoof end-to-end | deployment + CALL | deploy fails; CALL to address returns zeros (no spoofed delegation) | ✓ |
+| H3 | `state.SetCode(A, designator)` (auth-processing surrogate) | state-write | bypasses EIP-3541; CALL A resolves designation; victim's 0xDEADBEEF surfaces | ✓ |
+| F3.1 | pre-London config: `CREATE` returning designator-shaped runtime | deployment | accepted (legacy); code stored verbatim | ✓ |
+
+The two contrasting scenarios (F2.1 vs H3) form the headline:
+**identical 23-byte `0xef0100||target` payload** — going through
+`CREATE` is rejected with `ErrInvalidCode`, going through
+`state.SetCode` (the path auth-processing uses) succeeds and
+yields full EIP-7702 delegation semantics. F2.1's victim contract
+at `target` returns `0xDEADBEEF` if invoked; with the failed
+deployment the return buffer is all zeros (no delegation), with
+the planted designator the return buffer carries `0xDEADBEEF`
+(delegation resolved). The two code paths are architecturally
+disjoint in geth — confirming the source-level review.
+
+F3.1 is the cross-fork sanity check: under a config with
+`LondonBlock` deferred, the same `CREATE` of designator-shaped
+runtime succeeds. This proves the rejection in F1.1–F1.3/F2.4
+is gated by London (not by some non-fork condition that would
+silently regress).
+
+H1–H4 confirmed empirically in geth. The source-level review
+in *Findings* shows the other five clients carry the same
+first-byte `0xEF` rejection at deployment + a separate auth-
+processing path that bypasses the validator — six-way uniform.
