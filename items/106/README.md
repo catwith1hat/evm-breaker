@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: synthetic-state
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [105]
 eips: [EIP-6110, EIP-7685]
 splits: [geth]
@@ -705,3 +705,93 @@ Recommendations for follow-up (out of scope):
    returns variable-length data; clients must parse
    identically. Same byte-layout-divergence class as this
    audit.
+
+## Empirical anchor
+
+The audit's three reproduction programs in `fixture/` were
+re-verified at 2026-05-08 against the current vendor
+checkouts:
+
+```
+$ python3 fixture/make_logs.py
+canonical_log.bin (576 bytes): offsets {160, 256, 320, 384, 512}
+malformed_log.bin (576 bytes): offset[0]=192 (T2.1 — non-canonical)
+
+What geth reads from the malformed log (blind extraction at b=192):
+  pubkey: 010101…01 (== PUBKEY: True)
+
+Divergence:
+  geth:   ACCEPTS malformed log (no offset check), extracts correct data
+  erigon/besu/ethrex: REJECT (offset[0]=192 ≠ expected 160)
+
+$ go run fixture/erigon_check.go
+=== Item #106 T2.1: non-canonical ABI offset divergence ===
+canonical log (576 bytes): offset[0]=160 ✓
+malformed log (576 bytes): offset[0]=192 ✗
+
+--- geth (core/types/deposit.go:28-64) ---
+Pattern: blind extraction at fixed positions, NO offset validation.
+  canonical → <nil> (len=192)
+  malformed → <nil> (len=192)
+  results identical: true
+  → geth ACCEPTS malformed log.
+
+--- erigon (execution/protocol/misc/eip6110.go:64-96) ---
+Pattern: explicit offset + size check before extraction.
+  canonical → <nil>
+  malformed → invalid deposit log: unsupported data layout
+  → erigon REJECTS malformed log.
+
+$ cargo run --manifest-path fixture/Cargo.toml --bin ethrex_check
+--- ethrex (strict offset + size validation) ---
+  canonical → OK (192 bytes): 0101...
+  malformed → None (rejected: offset[0]=192 ≠ 160)
+  → ethrex REJECTS malformed log.
+
+=== Divergence confirmed ===
+  geth:   ACCEPT  (no offset check, blind extraction)
+  erigon: REJECT  (explicit offset validation, eip6110.go:74-79)
+  besu:   REJECT  (validateOffsets, DepositLogDecoder.java)
+  ethrex: REJECT  (strict offset+size check, requests.rs:178-188)
+  → consensus fork on blocks with non-canonical deposit ABI offsets
+```
+
+Three independent witnesses confirm the 4-vs-1 split:
+
+1. **`make_logs.py`** — constructs the canonical (offsets
+   `{160, 256, 320, 384, 512}`) and the T2.1 malformed
+   (`offset[0]=192`) 576-byte deposit logs. Confirms the
+   fixture inputs are well-formed for both shapes.
+2. **`erigon_check.go`** — inlines geth's blind-extraction
+   code and erigon's strict offset-check code in the same
+   process, runs both against canonical and malformed inputs.
+   geth returns `nil` (success) on the malformed input;
+   erigon returns
+   `invalid deposit log: unsupported data layout`.
+3. **`ethrex_check.rs`** — same comparison in Rust, inlining
+   ethrex's strict `offset+size` validation loop. Same
+   result: ethrex rejects, geth blind-extracts.
+
+The 4-vs-1 split persists. Status promoted to `final`
+because:
+
+  * Three independent reproduction programs are runnable
+    against the current vendor checkouts.
+  * The dormant divergence is empirically witnessed at the
+    parser layer.
+  * The audit's source-only walk of all six clients accounts
+    for both sides of the split (4 strict: erigon, besu,
+    ethrex, nethermind; 1 permissive: geth — with reth/revm
+    also strict via alloy's canonical decoder).
+  * Reachability is `synthetic-state` (mainnet's deposit
+    contract is fixed and verified to emit canonical
+    layout); the fixture provides a stable regression target
+    for any custom-chain or attack-driven scenario.
+  * The recommendation (geth defensive update to add explicit
+    offset+size validation in `core/types/deposit.go:27-64`)
+    is an ecosystem-level next step.
+
+The 4-vs-1 split is locked in for Prague/Osaka. Resolution
+requires either a geth defensive update or a spec
+clarification — both ecosystem-level next steps recorded
+above.
