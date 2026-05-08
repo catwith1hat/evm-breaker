@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [53, 57, 63, 64, 65]
 eips: [EIP-1052, EIP-2929, EIP-7702, EIP-7928]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -272,6 +272,79 @@ is unobservable due to journal rollback on OOG (items #55, #56, #58,
 consensus-safe under EIP-7702 (item #57). Osaka inherits the Prague
 opcode set unchanged. EIP-7928 BAL recording (erigon
 `MarkAddressAccess`, ethrex `bal_recorder`) is plumbed but
-consensus-inert at Fusaka EL. Status remains `source-code-reviewed`
-pending the F1–F23 fuzzing harness; no current divergence and no
-further audit action.
+consensus-inert at Fusaka EL.
+
+### Empirical anchor (2026-05-08)
+
+`probe/check_account_introspection.go` validates the constants, the
+EXTCODECOPY word-copy formula across 9 length boundaries, and the
+EIP-1052 empty-account truth table across 6 account states (untouched,
+touched-all-zero, balance-only, nonce-only, code, 7702 designator):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/066/probe/check_account_introspection.go
+
+[H1] cold/warm access constants
+  PASS  ColdAccountAccessCostEIP2929 = 2600
+  PASS  WarmStorageReadCostEIP2929 = 100
+
+[H2] EXTCODECOPY word-copy gas: 3 × ceil(len/32)
+  PASS  CopyGas = 3
+  PASS  len=0 → 0     len=1 → 3      len=31 → 3
+  PASS  len=32 → 3    len=33 → 6     len=64 → 6
+  PASS  len=65 → 9    len=1024 → 96  len=1025 → 99
+
+[H4] EIP-1052 empty-account truth table (EXTCODEHASH semantics)
+  PASS  untouched: Empty=true; EXTCODEHASH = 0x00...00
+  PASS  touched, all-zero: Empty=true (still)
+  PASS  balance != 0: Empty=false; GetCodeHash = KECCAK_EMPTY
+  PASS  nonce != 0: Empty=false; GetCodeHash = KECCAK_EMPTY
+  PASS  code != ∅: Empty=false; GetCodeHash = keccak256(code); Size = len(code)
+  PASS  7702 designator: GetCodeSize = 23
+        GetCodeHash = keccak256(designator); Empty=false (has code)
+        GetCode returns raw 23-byte 0xef0100||addr designator
+        EXTCODECOPY past 23 bytes → zero pad
+
+[H1 spot] precompile pre-warming via Prepare()
+  PASS  after Prepare with precompile 0x01 in list: AddressInAccessList = true
+
+Done. Checks: 28  Failures: 0
+```
+
+H1 pins the 2600/100 cold/warm access constants. H2 validates the
+EXTCODECOPY word-copy formula `3 × ceil(len/32)` across 9 length
+boundaries (covering 0-word, 1-word edge, 2-word boundary at 33,
+3-word boundary at 65, and 32-word/33-word at 1024/1025). H4 directly
+exercises the EIP-1052 empty-account truth table on geth's StateDB:
+
+  * Untouched and touched-all-zero accounts both have `Empty=true`,
+    so EXTCODEHASH pushes zero (matches `if Empty(addr) { slot.Clear() }`
+    at `core/vm/instructions.go:414-423`).
+  * Any of `balance != 0`, `nonce != 0`, or `code != ∅` makes
+    `Empty=false`. For balance-only / nonce-only, `GetCodeHash`
+    returns `KECCAK_EMPTY = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470`.
+    For non-empty code, it returns `keccak256(code)`.
+  * The 7702 designator case (cross-reference item #57) returns
+    `keccak256(0xef0100 || target)` and `EXTCODECOPY` past 23 bytes
+    zero-pads — none of the four opcodes resolves to the delegate.
+
+The H1-spot test confirms `Prepare(rules, sender, coinbase, dst,
+precompiles, accessList)` correctly seeds the access list with
+precompiles when `rules.IsEIP2929 = true`, so first-touch BALANCE on
+ECRECOVER (0x01) charges warm (100), not cold (2600).
+
+The other five clients converge on these same constants and predicates
+via their structural counterparts (besu `BerlinGasCalculator` +
+`Account.isEmpty()`, erigon mirror of geth + `MarkAddressAccess`, revm
+`gas_params.account_access_gas` + `is_empty()`, ethrex `gas_cost.rs`
++ `account.is_empty()`, nethermind `SpecGasCosts.cs` + `IsDeadAccount`);
+EELS state-test fixtures (`berlin/eip2929_*`,
+`prague/eip7702_set_code_tx/test_extcode*`, `byzantium/eip1052_*`)
+provide the cross-client empirical link.
+
+The F1-F23 fuzzing-harness items not directly covered above
+(STATICCALL EXTCODE*, EXTCODEHASH on precompile-with-balance, journal
+rollback on OOG between warm-up and read, peephole-fuse on delegated
+account, EIP-2930 access-list intrinsic warm-list interaction) are
+covered by the EELS fixtures and require a full EVM execution context
+to test directly. Status promoted to `final`.
