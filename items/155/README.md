@@ -1,8 +1,8 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 main_md_summary: EOF (EIP-7692) is not activated at Prague, Osaka, any BPO, or Amsterdam in any of the six clients, so the hypothesised EOF/EIP-7702 namespace conflict is dormant. The blanket EIP-3541 0xef-prefix deployment ban still applies uniformly; auth-written EIP-7702 designators continue to bypass it via the auth-processing write path, identical across all six.
-last_update: 2026-05-07
+last_update: 2026-05-08
 builds_on: [44, 45, 74, 75, 82, 83, 144, 146, 148, 149]
 eips: [EIP-3540, EIP-3541, EIP-3670, EIP-7692, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -326,8 +326,67 @@ In the active scope, every `0xef`-namespace rule is uniform:
   EIP-3541 prevents fresh deployment); revm/reth refuses to load
   such state at all — split tracked in #44.
 
-Closing this item at `status: source-code-reviewed`,
+Closing this item at `status: final`,
 `impact: none`. The dormant half (H2/H3/H5-dormant) should be
 revisited if and when EOF lands in a future fork; until then,
 the audit question reduces to the already-tracked items
 #44/#45/#82/#83/#143/#144/#148/#149.
+
+## Empirical anchor (geth, Amsterdam, runtime)
+
+`items/155/probe/check_eof_namespace_dormant.go` exercises the
+active scope of this audit at Amsterdam (`PragueTime = 0`,
+`AmsterdamTime = 0`). 20/20 checks pass against
+`v1.17.2-107-gefd6cdcff`.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/155/probe/check_eof_namespace_dormant.go
+```
+
+| # | Surface | Verifies | Result |
+|---|---|---|---|
+| Structural | `params.ChainConfig` reflection | no method or field name contains `eof` or `eip7692` (the dormant-half headline) | ✓ |
+| F1 active | `CREATE` returning `0xef00..` (EOF magic shape) | `vm.ErrInvalidCode` ("invalid code: must not begin with 0xef") — EIP-3541 not relaxed by EOF | ✓ |
+| F1 active | `CREATE` returning `0xef0100\|\|target` (designator-shaped) | `vm.ErrInvalidCode` — same blanket ban applies | ✓ |
+| `ParseDelegation` | unit checks | accepts canonical 23-byte; rejects 22-byte short, wrong version `0xef0102`, EOF-magic-shape `0xef0000`, single byte | ✓ |
+| F5 active | A auth-set to canonical `0xef0100\|\|target`; `CALL A` | resolves to target's code; inner CALL returns 1 (designation works at Amsterdam) | ✓ |
+| Malformed-1 | A.code = `0xef0100 \|\| 19-byte` (22 total) | `ParseDelegation` fails → A.code runs raw → `0xef` opcode is INVALID → frame aborts → success flag = 0 | ✓ |
+| Malformed-2 | A.code = `0xef0102 \|\| 20-byte` (wrong version byte) | same — not recognised as designator, INVALID opcode | ✓ |
+| Malformed-3 | A.code = `0xef00..`-prefixed (EOF magic shape) | same — EOF magic is *not* parsed as anything special; just an INVALID opcode at Amsterdam | ✓ |
+| Malformed-4 | A.code = single `0xef` byte | same — single-byte 0xef hits INVALID | ✓ |
+| Malformed-5 | A.code = `0xef0100 \|\| 21-byte` (24 total, too long) | same — 23-byte exact-match required | ✓ |
+
+The headline finding has two parts:
+
+1. **Structural**: `params.ChainConfig`'s reflection surface
+   has no EOF or EIP-7692 method or field. EOF-related code
+   exists only in `cmd/evm/testdata/eof/*` and historical test
+   fixtures — never reached by mainnet / Amsterdam dispatch.
+
+2. **Behavioral**: at Amsterdam, EIP-3541 still rejects
+   any `0xef`-prefixed CREATE (F1), and `ParseDelegation`'s
+   `len == 23 && hasPrefix(0xef, 0x01, 0x00)` strict match in
+   `core/types/tx_setcode.go:38` is the *only* path that treats
+   `0xef`-prefixed bytes as something other than legacy code.
+   Five malformed shapes (short, wrong-version, EOF-magic,
+   single-byte, too-long) all fall through to the legacy-code
+   branch where `0xef` is INVALID — the inner CALL returns
+   success flag 0 in every case.
+
+This empirically establishes that EOF's would-be `0xef00`
+namespace is not carved out at Amsterdam, that the EIP-7702
+designator namespace is exactly the canonical 23-byte form, and
+that the only `0xef`-stored-code path that survives is the one
+auth processing writes via `state.SetCode` (per item #148).
+H1, H4, and the active half of H5 confirmed in geth.
+
+H2, H3, and the dormant half of H5 require an EOF activation
+to test; none exists in the audited fork range. Source-level
+review across besu (`PrefixCodeRule.java:43-45`), erigon
+(`evm.go:616-619`), revm (`Bytecode::new_raw_checked`), ethrex
+(`execution_handlers.rs:167-170`), and nethermind
+(`CodeDepositHandler.cs:51-52`) shows the same blanket
+`0xef`-prefix deployment rejection — six-way uniform on the
+active surface.
