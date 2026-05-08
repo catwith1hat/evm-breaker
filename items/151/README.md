@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [115, 121, 122, 123, 142]
 eips: [EIP-3675]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -452,3 +452,51 @@ probes) are the simplest verification targets; F2.4 (all three
 violated together) confirms the rejection works regardless of
 which check fires first. F3.1 (genesis exemption) verifies the
 gating boundary.
+
+## Empirical anchor (geth, post-merge, beacon engine)
+
+`items/151/probe/check_eip3675_invariants.go` instruments
+geth's `beacon.Beacon.VerifyHeader` (the public entry point at
+`consensus/beacon/consensus.go:82`) against a synthetic
+post-merge parent at block 20,000,000 with `time = 1_800_000_000`
+(well past Prague activation). 9/9 checks pass against
+geth `v1.17.2-107-gefd6cdcff`.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/151/probe/check_eip3675_invariants.go
+```
+
+| # | Scenario | Expected outcome | Result |
+|---|---|---|---|
+| F1.1 | canonical Prague-shape child header (`difficulty=0`, `nonce=0`, `ommersHash=EmptyUncleHash`, full Cancun fields populated) | `err == nil` | ✓ |
+| F2.1 | child has `difficulty = 1` (post-merge parent has `difficulty = 0`) | `consensus.ErrInvalidTerminalBlock` (the >0→0→>0 transition guard at `consensus.go:105`) | ✓ |
+| F2.2 | `nonce = 0x0000000000000001` | `errInvalidNonce` ("invalid nonce") | ✓ |
+| F2.3 | `ommersHash = keccak256("")` (the *bytes* empty hash `0xc5d24601…`, distinct from `keccak256(rlp([])) = 0x1dcc4de8…`) | `errInvalidUncleHash` ("invalid uncle hash") | ✓ |
+| F2.4 | all three violated; `difficulty != 0` triggers transition guard first | `consensus.ErrInvalidTerminalBlock` | ✓ |
+| F2.5 | `difficulty=0` (passes transition guard) + `nonce=99` + `ommersHash` wrong: `verifyHeader` checks nonce first per source order at `:215-220` | `errInvalidNonce` (nonce checked before uncle hash) | ✓ |
+| H4   | genesis-like header with no parent in the chain | `consensus.ErrUnknownAncestor` (engine-level "no parent → cannot verify"; live geth loads genesis from `genesis.json` without engine validation) | ✓ |
+| sanity | `types.EmptyUncleHash` | matches the canonical EIP-3675 constant `0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347` | ✓ |
+
+The headline confirms the fail-first ordering: when **all
+three invariants are violated**, the `parent.Difficulty == 0
+&& child.Difficulty > 0` transition guard at line 105 fires
+first (F2.4) — even before `verifyHeader`'s body. Reaching the
+in-body checks requires `child.Difficulty == 0`, at which point
+nonce is checked before ommersHash (F2.5: `errInvalidNonce`
+when both are wrong).
+
+This matches the source-level review's claim that all six
+clients reject violating headers but may differ in error
+strings and fail-first ordering. F2.3 also verifies the
+`keccak256("") vs keccak256(rlp([]))` distinction — these are
+two different 32-byte constants, and only the empty-list hash
+is accepted.
+
+H1–H5 confirmed empirically in geth. Combined with the
+source-level review of besu (`MainnetBlockHeaderValidator.java:172-184`),
+erigon (`merge.go:288-329`), revm (`reth/.../lib.rs:163-180`),
+ethrex (`block.rs:679-689`), and nethermind
+(`MergeHeaderValidator.cs:54-64`) in *Findings*, all six
+implement the same three invariants — six-way uniform.
