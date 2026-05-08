@@ -79,7 +79,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#70](items/070/) | SELFDESTRUCT (0xFF) at Prague/Osaka — six-client 2×2 semantic matrix | final |
 | [#71](items/071/) | BLOCKHASH (0x40) at Prague/Osaka — six-client number-decoding equivalence | final |
 | [#72](items/072/) | CALLDATACOPY / CODECOPY / RETURNDATACOPY / MCOPY at Prague/Osaka | final |
-| [#73](items/073/) | MLOAD / MSTORE / MSTORE8 at Prague/Osaka — six-client memory primitives | source-code-reviewed |
+| [#73](items/073/) | MLOAD / MSTORE / MSTORE8 at Prague/Osaka — six-client memory primitives | final |
 | [#74](items/074/) | JUMP / JUMPI / JUMPDEST / PC / GAS at Prague/Osaka — six-client control-flow primitives | source-code-reviewed |
 | [#75](items/075/) | RETURN / REVERT / STOP / INVALID at Prague/Osaka — six-client frame-exit primitives | source-code-reviewed |
 | [#76](items/076/) | SHL / SHR / SAR / BYTE / SIGNEXTEND at Prague/Osaka — six-client bitwise-shift band | source-code-reviewed |
