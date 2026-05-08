@@ -1,0 +1,23 @@
+[package]
+name = "scan_mdbx"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+reth-libmdbx = { path = "../../reth/crates/storage/libmdbx-rs" }
+reth-mdbx-sys = { path = "../../reth/crates/storage/libmdbx-rs/mdbx-sys" }
+alloy-primitives = { version = "1.5" }
+hex = "0.4"
+# reth-libmdbx workspace dependencies
+bitflags = "2.4"
+byteorder = "1"
+derive_more = "2.0"
+crossbeam-queue = "0.3"
+parking_lot = "0.12"
+smallvec = "1"
+thiserror = "2.0"
+tracing = "0.1"
+
+[patch.crates-io]
+# These might be needed if reth-libmdbx refers to them as workspace dependencies
+# but we'll try to let cargo resolve them from crates.io first.
