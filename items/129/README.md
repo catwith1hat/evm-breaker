@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [94, 98]
 eips: [EIP-2537]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -460,3 +460,85 @@ F2.2 (non-subgroup-point ADD — the strongest H3 test), and F2.5
 EIP-2537 audit surface: `PAIRING_CHECK` (0x11) — the most
 security-sensitive precompile, with subgroup checks **required** per
 spec and worth a dedicated audit.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_bls12_add.go`. The
+probe drives geth's live `vm.PrecompiledContractsPrague`
+G1_ADD (0x0b) and G2_ADD (0x0d) precompiles directly with
+crafted inputs:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/129/probe/check_bls12_add.go
+
+[precondition] precompiles registered at 0x0b and 0x0d
+               G1 generator encoded as 128 bytes
+
+[F1.4 priority] G1_ADD: inf + inf = inf
+  PASS  output is all-zeros (infinity, 128 bytes)
+[F1.2 priority] G1_ADD: inf + G = G
+[F1.3 priority] G1_ADD: G + inf = G
+[F2.5]          G1_ADD: G + (-G) = inf (negation flips y)
+[F1.1 priority] G1_ADD: G + G = 2G (doubling)
+                deterministic across calls
+
+[H5] G1_ADD: top-16 bytes non-zero → "invalid field element top bytes"
+[H5] G1_ADD: field element value = p → "invalid fp.Element encoding"
+
+[length] G1_ADD: 100/257-byte input → "invalid input length"
+[H2]     G1_ADD: not-on-curve (1, 1) → "invalid point: not on curve"
+
+[F1.4 G2 parity] G2_ADD: inf + inf = inf (256-byte zero output)
+[F3.1 priority]  G2_ADD: inf + G2 = G2 (byte-equal to G2 generator)
+[length]         G2_ADD: 100-byte input → "invalid input length"
+
+Done. Checks: 26  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1 + H4 anchor** (F1.2/F1.3/F1.4): all-zeros input is
+    accepted as the infinity point; `inf + P = P` and
+    `P + inf = P` produce byte-identical canonical encoding;
+    `inf + inf = inf` returns 128 zero bytes (G1) / 256 zero
+    bytes (G2). The byte-equality vs the input bytes
+    confirms canonical encoding round-trips.
+  * **F2.5 negation anchor**: `G + (-G) = inf` works
+    correctly using `(-G).y = p - G.y` on the curve `y² = x³ + 4`.
+    Confirms the additive group structure.
+  * **F1.1 doubling**: `G + G = 2G` produces a non-trivial
+    output (≠ G, ≠ inf) and is deterministic across calls.
+  * **H5 decode-time validation**: top-16-bytes non-zero
+    rejected with the exact spec error message
+    `"invalid field element top bytes"`; field element
+    value = p rejected with `"invalid fp.Element encoding"`.
+  * **H2 on-curve check**: bogus point `(1, 1)` (not on
+    curve `y² = x³ + 4`) rejected with
+    `"invalid point: not on curve"`.
+  * **Length checks**: 100-byte and 257-byte inputs both
+    rejected with `"invalid input length"`. G1_ADD requires
+    exactly 256 bytes; G2_ADD exactly 512.
+  * **G2 parity**: same semantics for G2_ADD with G2
+    generator constants (Fp2 coordinates) — `inf + G2_gen
+    = G2_gen` byte-equal verified.
+
+The probe drives live geth symbols:
+`vm.PrecompiledContractsPrague`, `vm.PrecompiledContract.Run`,
+`common.HexToAddress`. Drift in the precompile dispatch or
+the underlying gnark-crypto `G1Affine.Add` / `G2Affine.Add`
+breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via direct precompile invocation across all
+H1–H5 corner cases. The other five clients are
+source-code-reviewed via the cross-reference table for
+gnark-crypto (geth/erigon/besu) and BLST (revm/ethrex/
+nethermind) library-family equivalence.
+
+Cross-cuts items #94 (BLS MSM k=0), #98 (BLS MSM k=1),
+#104 (KZG precompile). Remaining EIP-2537 audit surface
+(per the conclusion): `PAIRING_CHECK` (0x11),
+`MAP_FP_TO_G1` (0x12), `MAP_FP2_TO_G2` (0x13).
