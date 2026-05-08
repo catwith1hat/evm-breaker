@@ -163,7 +163,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#154](items/154/) | EIP-7708 transfer logs under EIP-7702 delegation | final |
 | [#155](items/155/) | EOF activation versus EIP-7702 designator namespace | final |
 | [#156](items/156/) | EIP-7951 P-256 verify precompile edge cases | final |
-| [#157](items/157/) | EIP-8037 state-gas implementation completeness at Amsterdam | source-code-reviewed |
+| [#157](items/157/) | EIP-8037 state-gas implementation completeness at Amsterdam | final |
 | [#158](items/158/) | EIP-8037 top-level revert state-gas accounting | drafting |
 | [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | drafting |
 | [#160](items/160/) | EIP-7928 Block Access List canonicalization and limits | drafting |

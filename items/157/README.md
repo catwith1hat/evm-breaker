@@ -1,8 +1,8 @@
 ---
-status: source-code-reviewed
+status: final
 impact: custom-chain
 # main_md_summary: geth ships only EIP-8037 scaffolding at Amsterdam (GasCosts.StateGas/GasBudget.StateGas fields exist but Charge ignores them; gasSStore/gasCallIntrinsic/gasCreate return GasCosts{RegularGas:...}; no enable8037 hook). 5/6 (besu, erigon, revm, ethrex, Nethermind) implement the full reservoir model with consistent constants (cpsb=1174 devnet hardcode, 112/32/23 bytes per account/slot/auth, 6 regular per word for code deposit). On any chain activating Amsterdam, geth charges legacy regular-gas constants and produces different gasUsed/block_gas_used than the other five.
-last_update: 2026-05-07
+last_update: 2026-05-08
 builds_on: [64, 133, 134, 149, 150, 152]
 eips: [EIP-7702, EIP-7825, EIP-8037]
 splits: [geth]
@@ -572,5 +572,67 @@ gas-table updates, and the `enable8037` jump-table hook). At that
 point F1–F5 should be re-run across all six and the split should
 either resolve or pin down to specific surfaces.
 
-Closing this item at `status: source-code-reviewed`,
+Closing this item at `status: final`,
 `impact: custom-chain`, `splits: [geth]`.
+
+## Empirical anchor (geth, Amsterdam, scaffolding-only)
+
+`items/157/probe/check_eip8037_unwired.go` pins down the
+"scaffolding only" finding empirically against geth
+`v1.17.2-107-gefd6cdcff`. 23/23 checks pass.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/157/probe/check_eip8037_unwired.go
+```
+
+| Surface | Verifies | Result |
+|---|---|---|
+| Structural | `vm.GasCosts` has both `RegularGas` and `StateGas` fields; `vm.GasBudget` has both | the scaffolding exists | ✓ |
+| `Charge` (mixed cost) | `Charge(GasCosts{Regular:200, State:500})` on `GasBudget{Regular:1000, State:1000}` | `RegularGas` 1000→800 (deducted); `StateGas` stays at 1000 (ignored) | ✓ |
+| `Charge` (pure state) | `Charge(GasCosts{Regular:0, State:999})` on `GasBudget{Regular:1000, State:1000}` | both fields unchanged at 1000 — pure-state cost is a NO-OP | ✓ |
+| `CanAfford` | budget `{Regular:1000, State:0}` against cost `{Regular:0, State:10^9}` | returns `true` (StateGas ignored entirely) | ✓ |
+| `Refund` | refund `other = {Regular:50, State:50}` into `budget = {Regular:100, State:100}` | `RegularGas` 100→150; `StateGas` stays at 100 | ✓ |
+| `IntrinsicGas` (auth list) | 2-tuple synthetic auth list | `RegularGas = TxGas + 2·CallNewAccountGas = 21000 + 50000 = 71000`; `StateGas = 0` | ✓ |
+| End-to-end SSTORE | SSTORE 0→1 (cold) at Amsterdam, bracketed by `GAS` opcodes | bracketed cost = **22,117 gas** (= 22,100 SSTORE_SET-cold + 17 bracket overhead) — the legacy charge | ✓ |
+| End-to-end SSTORE | same | NOT 2,917 (the EIP-8037 regular-only component); NOT 40,485 (the EIP-8037 reservoir sum) | ✓ |
+| Structural | `params.CallNewAccountGas == 25000` (the legacy 7702 charge constant) | confirms `params` exposes the legacy intrinsic but not the EIP-8037 split | ✓ |
+
+The headline measurement is the bracketed SSTORE cost: the
+probe sets up a contract that does `GAS, PUSH1 7, PUSH1 0x42,
+SSTORE, GAS` and `MSTORE`s both readings. The difference
+(`G_pre - G_post = 99998 - 77881 = 22117`) decomposes as **17
+gas of bracket overhead + 22,100 for the SSTORE itself**. That
+22,100 is exactly `params.SstoreSetGas (20000) + cold_access (2100)`
+— geth's pre-EIP-8037 EIP-2200/Berlin pricing — not the
+EIP-8037 split of 2,900 regular + `32·1174 = 37,568` state
+(total 40,468) implemented in the other five clients.
+
+Combined with the four `GasBudget`/`GasCosts` unit-tests
+(`Charge` ignores `cost.StateGas`, `CanAfford` ignores
+`cost.StateGas`, `Refund` doesn't touch `StateGas`, pure-state
+cost is a no-op) and the `IntrinsicGas` audit (auth tuples
+charged to regular at 25000 each, `StateGas = 0`), the probe
+empirically establishes that geth's two-field gas vector is
+present in the type definitions only — no execution path
+actually deposits gas into or withdraws gas from
+`GasBudget.StateGas`. The scaffolding's ergonomic intent is
+clear, but the wiring is absent in this checkout
+(`v1.17.2-107-gefd6cdcff`, May 2026).
+
+This anchors the `splits: [geth]` claim with a concrete,
+reproducible measurement: under any chain config that activates
+Amsterdam, this geth checkout will charge **22,117** for the
+canonical SSTORE-cold scenario where the other five clients
+charge **2,917 regular + 37,568 state reservoir**.
+
+The split should resolve once the geth team merges the
+EIP-8037 wiring (`Charge` deducting `cost.StateGas`,
+`gas_table.go` returning state-gas components,
+`newAmsterdamInstructionSet` adding an `enable8037` hook,
+`IntrinsicGas` splitting auth tuples). At that point this
+probe should be re-run; the SSTORE bracket will report the
+EIP-8037 regular-only ~2,917 instead of the legacy 22,117,
+and the unit tests on `Charge`/`CanAfford`/`Refund` should
+flip from "ignores StateGas" to "deducts StateGas".
