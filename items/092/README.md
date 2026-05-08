@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 82, 83, 84]
 eips: [EIP-1153, EIP-2200, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -639,3 +639,78 @@ Recommendations for follow-up (out of scope):
   suite. Existing 7702 tests focus on the delegation
   mechanics; existing static-call tests focus on direct
   contracts. The intersection is sparse.
+
+## Empirical anchor
+
+`probe/check_tstore_static_7702.go` exercises the three-feature
+composition matrix end-to-end through geth's `runtime.Execute`:
+
+  * **T1.1 (priority)**: STATICCALL(E) where E is delegated to
+    T (T's runtime is `TSTORE(0, 0x42); STOP`). Empirical:
+    STATICCALL status = 0, `transient[E, 0] = 0` (write was
+    rolled back). Confirms TSTORE's static-check fires through
+    the 7702 designator chain. Geth's `evm.readOnly` flag at
+    `core/vm/eips.go:211` blocks the write; the write would
+    have landed in E's transient namespace per item #84 had
+    the static flag not been set.
+  * **N1 control**: CALL(E) (non-static) → status = 1,
+    `transient[E, 0] = 0x42`, `transient[T, 0] = 0`. Confirms
+    TSTORE writes to the executing-account E's namespace
+    (NOT T's), per item #83's identity preservation.
+  * **T3.1**: STATICCALL(E) where T's runtime is `TLOAD(0);
+    MSTORE; RETURN(0, 32)`. Status = 1 (TLOAD has no
+    static-context check). Confirms reads are allowed even
+    under STATICCALL through 7702 — the static-check fires
+    only on writes.
+  * **N4 baseline**: STATICCALL to a plain (non-7702)
+    contract with TSTORE → status = 0. Confirms the
+    static-check mechanism is independent of 7702 — the
+    baseline behavior holds without delegation.
+  * **T1.2 (priority)**: 2-level chain. STATICCALL(E1) where
+    E1 → T1; T1's runtime issues CALL(E2) where E2 → T
+    (TSTORE). The 2-level chain crosses two 7702 hops AND
+    one explicit CALL. T1's bytecode includes a JUMPI guard
+    that REVERTs on inner-CALL-fail. Empirical: outer status
+    = 0, confirming the static flag is preserved through:
+    (a) the first 7702 designator resolution to T1's code,
+    (b) the explicit CALL inside T1 (which inherits the
+    parent's static flag), and (c) the second 7702
+    designator resolution to T's code, where TSTORE's
+    static-check fires. **Sharp test for the
+    "frame-level static, code-level designator"
+    orthogonality** — any client that lost the static flag
+    at any of the three boundaries would surface as
+    status=1.
+  * **T1.3**: same as T1.2 but T1 issues DELEGATECALL
+    instead of CALL. DELEGATECALL inherits static (per
+    EIP-2200 spec). Empirical: status = 0 — DELEGATECALL
+    correctly preserves the static flag through the
+    composition.
+  * **T2.5**: STATICCALL(E) where E's designator points to
+    itself. Per item #82, only one level of delegation is
+    followed; the second-level "code" is the designator
+    bytes `0xef0100 || E`, which dispatch on `0xef` →
+    INVALID per EIP-3541. Empirical: STATICCALL status = 0,
+    confirming the one-hop rule via static-context.
+
+12 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the
+live EVM dispatch loop end-to-end through `runtime.Execute`,
+exercising geth's `opTstore` static-check at
+`core/vm/eips.go:211` and `evm.Run(_, _, true)` STATICCALL
+flag-set at `core/vm/evm.go:467`. The T1.2 priority case is
+the load-bearing empirical witness for the cross-cutting
+composition: a 2-level chain through 7702 → CALL → 7702 →
+TSTORE preserves the static flag at every boundary, and
+the inner TSTORE correctly reverts. The N1 control case
+confirms that the static flag is the **only** axis blocking
+the TSTORE — when removed, the write lands in E's namespace
+exactly as item #84's H9 hypothesis predicts. The remaining
+five clients implement the static-check via different
+patterns (revm `require_non_staticcall!`, besu
+`frame.isStatic()`, nethermind `vmState.IsStatic`, ethrex
+`current_call_frame.is_static`) but each hooks the check at
+the same opcode-level position; the geth-only run validates
+the structural orthogonality of the three features
+(EIP-1153 static-check, EIP-2200 STATICCALL frame flag,
+EIP-7702 designator resolution).
