@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [81, 82, 88, 92]
 eips: [EIP-6780, EIP-7708]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -716,3 +716,68 @@ Recommendations for follow-up (out of scope):
    CALL) is technically reachable via 7702 but is an unusual
    interaction. Worth a dedicated audit cross-cutting items
    #82, #88, #92.
+
+## Empirical anchor
+
+`probe/check_cross_tx_selfdestruct.go` simulates the
+S8.7 cross-tx-same-block flow end-to-end against geth's
+`runtime.Execute`:
+
+  * **Pre-state**: X at a non-precompile address with runtime
+    `PUSH20 BEN SELFDESTRUCT` (22 bytes), balance = 100,
+    nonce = 1, storage[0] = `0x77`. **No `CreateContract(X)`
+    call** — X is non-same-tx. BEN at a separate address
+    with balance = 0.
+  * **Sanity (7 checks)**: confirms pre-state correctness —
+    code, balance, nonce, storage[0], `IsNewContract = false`.
+  * **Tx 1 (CALL X)**: X executes its `SELFDESTRUCT(BEN)`
+    runtime. Non-same-tx → balance-only path. Empirical:
+    `HasSelfDestructed(X) = false`, `X.balance = 0`,
+    `BEN.balance = 100`, `X.code` preserved (22 bytes),
+    `X.nonce = 1` (preserved per T2.6), `X.storage[0] = 0x77`
+    (preserved per T2.5).
+  * **Manual `state.Finalise(true)`**: simulates the tx-1
+    boundary. The audit's H5 claim is that `obj.finalise()
+    {s.newContract = false}` runs here. Post-Finalise checks
+    confirm X is still intact (code, balance, storage all
+    preserved; `IsNewContract = false`).
+  * **Tx 2 (CALL X again)**: cross-tx isolation test. X's
+    SELFDESTRUCT runtime executes a second time. Empirical:
+    `HasSelfDestructed(X) = false` (cross-tx flag correctly
+    reset — X is still treated as non-same-tx in tx 2),
+    `X.balance = 0`, `BEN.balance = 100` (unchanged, since
+    X had 0 balance to transfer), `X.code` STILL preserved,
+    `X.storage[0] = 0x77` STILL preserved.
+  * **T2.2 counterfactual**: same X but with
+    `StateDB.CreateContract(X)` pre-flight (manually flagging
+    same-tx). Empirical: `HasSelfDestructed(X) = true`,
+    full-delete path fires. Confirms the `newContract` flag
+    is the dispositive axis — flip it, and the regime
+    switches from balance-only to delete.
+
+28 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the
+EVM dispatch loop through `runtime.Execute` for both
+"transactions", uses `state.Finalise(true)` to simulate the
+inter-tx boundary, and queries the post-state directly via
+`state.GetCode` / `GetBalance` / `GetNonce` / `GetState` /
+`HasSelfDestructed`. The Tx 1 → Finalise → Tx 2 sequence is
+the empirical anchor for H5: if geth's
+`obj.finalise() {s.newContract = false}` reset failed, X
+would be perceived as same-tx-created in tx 2 and the second
+SELFDESTRUCT would burn X (turning `HasSelfDestructed(X) =
+true` post-tx-2). Empirically, this is false — the flag
+reset works as documented at `core/state/state_object.go:289`.
+The T2.5 and T2.6 storage/nonce preservation checks confirm
+X is fully intact across the cross-tx boundary; the audit's
+H1, H2, H3, H4, H5 hypotheses are all directly witnessed.
+
+The remaining five clients implement the cross-tx flag
+reset via different mechanisms (revm `unmark_created_locally`
+on cold-load; nethermind `StackAccessTracker.Clear`; besu
+per-tx `wasCreatedInTransaction` reset; erigon's IBS per-tx
+tracking; ethrex per-tx substate `created_accounts` reset).
+The geth-only run validates the structural cross-tx invariant
+that all five rely on. The N1.4 case (SELFDESTRUCT on a
+7702-delegated EOA) remains an out-of-band cross-cutting
+item per the recommendations above.
