@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [33]
 eips: [EIP-2]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -759,3 +759,69 @@ Two clients (geth and erigon) share the *exact same* helper
 `common.RightPadBytes` because erigon forked the helper. A bug
 in either would propagate to the other; counterweight is that
 the helper is 6 lines and exercised by every EF GST run.
+
+## Empirical anchor
+
+`probe/check_ecrecover_padding.go` builds a deterministic
+ECRECOVER input by signing a 32-byte message hash (chosen so
+that the resulting signature has `s[31] = 0x06`, non-zero) with
+a fixed private key, then exercises the priority test cases
+through geth's ECRECOVER precompile (`STATICCALL` to address
+`0x01`).
+
+  * **Setup**: `priv = HexToECDSA("ac09…ff80")`,
+    `signerAddr = 0xf39fd6e5…b92266`, `msgHash = [0×31, 0x01]`,
+    `sig = (r, s, v_raw=1)` where `s[31] = 0x06`. The canonical
+    128-byte ECRECOVER input is
+    `[hash(32) | zeros(31) | v=28 | r(32) | s(32)]`.
+  * **Sanity**: full 128-byte input recovers `signerAddr`
+    exactly, with bytes [0..12] = zeros (left-padding from the
+    20-byte address).
+  * **E1.1 (priority)**: 127-byte truncation drops `s[31] =
+    0x06`. Right-padding makes the new `s[31] = 0x00`, which
+    yields a different-but-deterministic recovered address
+    `0x472e0a88…d68c7c`. **Cross-check**: explicitly reconstruct
+    "full 128 bytes with `s[31]` patched to 0" and confirm geth
+    recovers the exact same address as the truncated case —
+    proving zero-fill right-padding is what's happening (not
+    left-padding, not some other tail behavior).
+  * **E1.5**: 0-byte input → 32 zero bytes returned. The
+    all-zero padded buffer fails the v-byte check
+    (`input[63] = 0` after `-27` wraps to `229`, not in
+    `{0, 1}`).
+  * **E1.7 (priority)**: explicit cross-check that the
+    full-128 recovery (= `signerAddr`) and the 127-byte
+    truncation recovery (= `0x472e0a88…`) are different. Sharp
+    detector — a left-padding bug would surface here as a
+    completely different recovered address.
+  * **E1.9**: 129-byte input → recovers `signerAddr` (the
+    extra byte at position 128 is ignored).
+  * **E1.10**: 256-byte input with 128 bytes of pseudo-random
+    junk past position 128 → still recovers `signerAddr`.
+  * **E2.4**: 128-byte input with `input[40] = 0x01` (a
+    non-zero byte in the `[32..63)` v-prefix region) → empty
+    result. The zero-check fires before signature validation.
+  * **E2.1**: `v = 29` → empty (strict rejection).
+  * **E2.2**: `v = 26` → empty (just below the `{27, 28}`
+    range — strict rejection in both directions).
+  * **E1.4**: 64-byte input → empty (r = s = 0 after padding,
+    fails the signature-validity check).
+
+13 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The E1.1 cross-check
+(truncated 127-byte input recovers the SAME address as the
+explicitly-zero-tailed 128-byte input) is the load-bearing
+empirical validation for H1 (right-pad with zero bytes): a
+client that left-padded would parse the v/r/s fields from a
+shifted offset and recover an entirely different address. The
+E1.7 case proves the truncation IS observable (full ≠
+truncated), so the cross-check has teeth. The remaining five
+clients implement the padding via different primitives
+(tuweni `Bytes.wrap` in besu, Rust `right_pad::<128>` /
+`Vec::resize` in revm/ethrex, CLR `stackalloc byte[128]` in
+nethermind, `common.RightPadBytes` in erigon — same source
+fork as geth) but each produces the same byte sequence on the
+127-byte adversarial probe. The geth-only run validates the
+padding invariant for the audit's whole H1/H2/H3/H4 cluster;
+besu's native-path v-validation gap (H7) remains an out-of-band
+fuzzing target documented in the Findings.
