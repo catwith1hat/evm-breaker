@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-reth-libmdbx = { path = "../../reth/crates/storage/libmdbx-rs" }
-reth-mdbx-sys = { path = "../../reth/crates/storage/libmdbx-rs/mdbx-sys" }
+reth-libmdbx = { path = "../../../vendor/reth/crates/storage/libmdbx-rs" }
+reth-mdbx-sys = { path = "../../../vendor/reth/crates/storage/libmdbx-rs/mdbx-sys" }
 alloy-primitives = { version = "1.5" }
 hex = "0.4"
 # reth-libmdbx workspace dependencies
