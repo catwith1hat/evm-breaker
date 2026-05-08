@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [76, 77]
 eips: []
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -902,3 +902,65 @@ clients' full-32-byte compare); `NOT(0)` (exercises besu's
 complement — must produce MAX); `ISZERO(0)` (exercises six
 distinct bool-true encodings, all must produce
 `0x00...01`).
+
+## Empirical anchor
+
+`probe/check_compare_logic.go` runs against geth's vendor tree
+via `runtime.Execute`. Each test pushes operands deepest-first
+(so OP pops top → `a`, peeks → `b` for binary ops; just pushes
+`a` for unary), runs the opcode, MSTOREs the 32-byte result at
+offset 0, and RETURNs 32 bytes. Per-frame bookkeeping is
+`21 + OP` for unary (1 × PUSH32 + OP + tail) and `24 + OP` for
+binary (2 × PUSH32 + OP + tail), and the probe asserts both the
+32-byte big-endian result and the gas total on every test.
+
+  * **H1 constants**: `vm.GasFastestStep == 3` (VeryLow tier for
+    all ten opcodes).
+  * **LT/GT**: `LT(1, 2) = 1`, `LT(0, MAX) = 1`,
+    `LT(MAX, 0) = 0`, `GT(2, 1) = 1`.
+  * **SLT priority cases**: `SLT(-1, 0) = 1` (cross-sign), 
+    `SLT(MIN_NEG, MAX_POS) = 1` (extreme cross-sign),
+    `SLT(-2, -1) = 1` (same-sign-negative
+    two's-complement monotonicity), `SLT(0, -1) = 0`. **SGT**:
+    `SGT(MAX_POS, MIN_NEG) = 1`, `SGT(-1, 0) = 0`.
+  * **EQ**: `EQ(1, 1) = 1` (anchors besu's
+    `firstNonZeroIndex + Arrays.equals(suffix)` optimization
+    against the canonical 4×u64 compare), `EQ(MAX, MAX) = 1`,
+    `EQ(0, 0) = 1`, `EQ(1, 2) = 0`.
+  * **ISZERO priority**: `ISZERO(0) = 1` (anchors six distinct
+    bool-true encodings against the canonical
+    `0x00…01`), `ISZERO(1) = 0`, `ISZERO(MAX) = 0`.
+  * **AND/OR/XOR**: `AND(0xFF, 0x0F) = 0x0F`,
+    `OR(0xF0, 0x0F) = 0xFF`, `XOR(MAX, MAX) = 0`,
+    `AND(MAX, 0) = 0`, `OR(MAX, 0) = MAX`.
+  * **NOT priority**: `NOT(0) = MAX` (anchors besu's
+    `Bytes32.leftPad(value).not()` defensive widening against
+    in-place 256-bit complement), `NOT(MAX) = 0`,
+    `NOT(1) = MAX − 1`.
+  * **SLT/SGT random sweep**: 100 random `(a, b)` pairs of full
+    256-bit values cross-checked against a signed `big.Int`
+    reference (`bit-255` extracted, value re-interpreted as
+    signed). 100/100 match — confirms the holiman `Slt`/`Sgt`
+    encoding (which underlies geth and erigon) agrees with the
+    canonical signed-compare semantics for arbitrary inputs.
+  * **EQ/AND/OR/XOR random sweep**: 50 random `(a, b)` pairs ×
+    4 opcodes = 200 checks against `big.Int` reference. 200/200
+    match.
+  * **NOT random sweep**: 30 random inputs cross-checked against
+    `a XOR MAX` (the algebraic identity for one's complement).
+    30/30 match.
+
+29 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+EVM dispatch loop end-to-end, so the gas totals confirm every
+opcode's `GasFastestStep = 3` tier assignment in
+`core/vm/jump_table.go`. The signed-compare random sweep
+(100 inputs × {SLT, SGT}) is the load-bearing empirical
+validation for H2: any divergence in geth's holiman `Slt`/`Sgt`
+encoding from the signed-`big.Int` reference would surface
+across the 100 random pairs covering all four sign quadrants
+(pos-pos, pos-neg, neg-pos, neg-neg). The remaining five
+clients' source-only paths are documented in the Findings
+sections, and each cross-references the same
+two's-complement-monotonicity invariant that the geth-only
+sweep exercises here.
