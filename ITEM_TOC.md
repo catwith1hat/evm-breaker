@@ -89,7 +89,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#80](items/080/) | MCOPY overlap semantics (EIP-5656) at Prague/Osaka | final |
 | [#81](items/081/) | SELFDESTRUCT created-in-tx journal replay across nested reverts (EIP-6780) at Prague/Osaka | final |
 | [#82](items/082/) | EIP-7702 delegation cycles (one-hop resolution) at Prague/Osaka | final |
-| [#83](items/083/) | EIP-7702 executing-account identity preservation across all identity-reading opcodes at Prague/Osaka | source-code-reviewed |
+| [#83](items/083/) | EIP-7702 executing-account identity preservation across all identity-reading opcodes at Prague/Osaka | final |
 | [#84](items/084/) | EIP-1153 transient storage nested-revert replay at Prague/Osaka | source-code-reviewed |
 | [#85](items/085/) | ECRECOVER 127-byte input padding and v-byte validation at Prague/Osaka | source-code-reviewed |
 | [#86](items/086/) | EIP-4788 beacon-root system-call halt-handling divergence at Prague/Osaka | fuzzed |

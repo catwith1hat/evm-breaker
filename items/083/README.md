@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 82]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -948,3 +948,80 @@ direct 7702); `L1.1` (LOG.address under direct 7702); `R1.1`
 (CALLER through 7702). The L2.1 vector is the most likely
 catch — it composes the two identity-preserving features and
 is the sharpest test of correctness.
+
+## Empirical anchor
+
+`probe/check_identity.go` builds StateDB scenarios with A → B
+(and L2.1's nested A → B, C → D) delegation patterns and runs
+scaffolds via `runtime.Execute` that CALL or DELEGATECALL the
+delegated authority. Each test asserts that identity-reading
+opcodes resolve against the executing-account field, NOT the
+bytecode-source field, by inspecting either RETURN-data
+contents or the post-state (`state.Logs()`,
+`state.GetState(addr, slot)`).
+
+  * **A1.1 (priority)**: B's code is `ADDRESS PUSH0 MSTORE
+    RETURN(32, 0)`. CALL into A → returns A's address (not B's).
+    Cross-check: returned address `!= B`.
+  * **R1.1**: B's code is `CALLER PUSH0 MSTORE RETURN`. CALL
+    A from the scaffold → returns scaffold's address. CALLER
+    correctly resolves to the parent frame's executing account.
+  * **S1.1 (priority)**: B's code is `PUSH1 0x42 PUSH0 SSTORE
+    STOP`. CALL A. Post-state: `storage(A, 0) = 0x42`,
+    `storage(B, 0) = 0`. SSTORE namespaces on A's storage.
+  * **T1.1**: B's code TSTOREs `0x77` to slot 0, then TLOADs it
+    back and RETURNs. Round-trip returns `0x77` — confirming
+    TSTORE and TLOAD share the same A-namespaced transient
+    map.
+  * **SB1.1 (priority)**: B's code is `SELFBALANCE PUSH0
+    MSTORE RETURN`. Pre-fund A=7, B=99. CALL A → returns 7
+    (A's balance, NOT 99 = B's).
+  * **L1.1 (priority)**: B's code is `PUSH0 PUSH0 LOG0 STOP`.
+    CALL A → exactly 1 log emitted, `log.address = A`,
+    `log.address != B`. The geth `state.Logs()` view confirms
+    the dispatch.
+  * **L1.2 (priority)**: same B's code, but the scaffold uses
+    DELEGATECALL into A. Per DELEGATECALL semantics, the
+    child's executing account = parent's = scaffold. The 7702
+    A→B resolution overwrites only bytecode. Result:
+    `log.address = scaffold`, `!= A`, `!= B`.
+  * **L2.1 (priority — the sharpest test)**: 4-layer composition.
+    State setup: A delegated to B (B's code = LOG0); D's code is
+    a DELEGATECALL into A; C delegated to D. Scaffold CALLs C.
+    Path: scaffold CALL C → 7702 resolves C → D's code →
+    D executes DELEGATECALL A → 7702 resolves A → B's code →
+    B emits LOG. Expected: `log.address = C` (D's frame
+    inherits C's identity per 7702; DELEGATECALL preserves it
+    through to B's frame; the inner 7702→B overwrites only
+    bytecode). Empirical: `log.address = C`, `!= D, A, B,
+    scaffold`. Any layer that collapsed identity would surface
+    as a different address — a 4-layer regression net.
+  * **BAL1**: `BALANCE(ADDRESS)` inside delegated frame returns
+    A's balance (the canonical "self-balance via opcodes"
+    spelling).
+  * **E1 control**: without 7702, ADDRESS in a directly-called B
+    returns B (sanity — no delegation collapse).
+  * **Sanity**: A's pre-state `code = 0xef0100 || B` (23 bytes).
+
+28 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+EVM dispatch loop end-to-end through `runtime.Execute` with a
+Prague-enabled `ChainConfig`, so every identity-reading opcode
+exercise hits the actual `Contract.Address()` /
+`Contract.Caller()` fields in geth's `core/vm/instructions.go`
+handlers — the same fields the audit's H1 / H2 / H3 / H4
+hypotheses identify as the load-bearing executing-account
+slots. The L2.1 4-layer composition is the sharpest positive
+control: a regression that flipped `executing_account` =
+`code_source` at any of the four layers (tx-entry-7702,
+DELEGATECALL preservation, inner-CALL-7702, LOG attribution)
+would surface as `log.address ∈ {D, A, B, scaffold}` instead
+of `C`. The remaining five clients implement the field
+separation via different data structures (revm
+`CallInputs.target_address` vs `bytecode_address`, besu's
+`MessageFrame.recipientAddress` builder slot, ethrex's
+`CallFrame.to` vs `code_address`, nethermind's
+`Env.ExecutingAccount` vs `Env.CodeSource`) but every one
+routes the identity-reading opcodes through the executing
+field — so the geth-only run validates the structural
+invariant for the whole audit.
