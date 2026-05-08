@@ -119,7 +119,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#110](items/110/) | EIP-7702 auth signature low-s rule (EIP-2 enforcement) | final |
 | [#111](items/111/) | EIP-7702 auth signature `y_parity ∈ {0, 1}` enforcement | final |
 | [#112](items/112/) | EIP-2718 typed transaction RLP boundary at Prague | final |
-| [#113](items/113/) | EIP-7702 multi-auth-same-authority "last-valid-wins" semantics | source-code-reviewed |
+| [#113](items/113/) | EIP-7702 multi-auth-same-authority "last-valid-wins" semantics | final |
 | [#114](items/114/) | Per-tx `gasUsed` computation with EIP-3529 refund cap + EIP-7623 floor at Prague | source-code-reviewed |
 | [#115](items/115/) | Receipt RLP type-prefix encoding for typed transactions at Prague | source-code-reviewed |
 | [#116](items/116/) | Log entry RLP encoding `[address, topics[], data]` at Prague | source-code-reviewed |

@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [82, 100, 101, 109, 110, 111]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -698,3 +698,97 @@ Recommendations for follow-up (out of scope):
    budget have any per-client variation?
 5. **EIP-7702 + MULTICALL / CREATE2 cross-cuts** — already
    covered by items #82, #102.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_multi_auth_cascade.go`. The probe builds an
+in-memory `state.StateDB` and inlines the verbatim
+`validateAuthorization` + `applyAuthorization` logic from
+`state_transition.go:614-668` against geth's live state
+primitives (`SetNonce`, `SetCode`, `GetNonce`, `GetCode`,
+`AddAddressToAccessList`, `types.ParseDelegation`,
+`types.AddressToDelegation`, `types.SetCodeAuthorization.Authority`,
+`types.SignSetCode`):
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/113/probe/check_multi_auth_cascade.go
+
+[T1.1] cascade: 3 auths from same authority, sequential nonces 0,1,2
+  All 3 apply; final code = designator(T3); final nonce = 3.
+
+[T1.2] skip-middle: 2nd auth has wrong nonce → errNonceMismatch
+  auth[0] applies; auth[1] skipped; auth[2] applies (re-read sees nonce=1).
+  Final code = designator(T3); final nonce = 2.
+  → middle skip did NOT roll back auth[0]'s code write.
+
+[T1.3] re-delegation cycle: clear-to-0x0 in middle, then re-delegate
+  auth[0] → designator(T1)
+  auth[1] → empty (clear)
+  auth[2] → designator(T2)
+  Intermediate empty state observed in standalone snapshot.
+
+[T2.1] authority has non-7702 code (regular contract) → all rejected
+  errDestinationHasCode; code unchanged; nonce unchanged.
+
+[T2.2] wrong chain_id in middle → middle skipped (errChainIDMismatch);
+  auth[0] and auth[2] apply normally.
+
+[T2.3] reverse-ordered nonces [2, 1, 0] — only auth[2] (nonce=0) matches
+  auth[0,1] errNonceMismatch; auth[2] applies.
+  Final code = designator(T3); final nonce = 1.
+
+[T2.4] cascade: chain_id == 0 (universal) interleaved with explicit
+  All 3 apply; cross-cuts item #100's universal-chain-id rule.
+
+[stress] 50 sequential auths from same authority
+  Final code = designator(T_49); final nonce = 50.
+
+Done. Checks: 36  Failures: 0
+```
+
+The probe witnesses all four hypotheses end-to-end against
+geth's live state machine:
+
+  * **H1 (forward iteration)**: the loop in the probe
+    iterates declared order; each auth's apply observes
+    its predecessor's effects (T1.1 cascade succeeds only
+    if iteration is forward).
+  * **H2 (fresh per-iter read)**: T1.2's auth[2] applies
+    with `auth.Nonce=1` and succeeds — proving the
+    `GetNonce(authority)` call inside
+    `validateAuthorization` re-reads after auth[0]'s
+    `SetNonce(1)`. Same logic for T2.2's auth[2] applying
+    after middle skipped.
+  * **H3 (no rollback)**: T1.2/T2.2 final state is
+    designator(T3), not designator(T1) — auth[0]'s
+    SetCode persisted across the failed middle iteration,
+    then was overwritten by auth[2]. T2.3 verifies the
+    forward-only nonce alignment isn't subverted by
+    rollback.
+  * **H4 (re-delegation allowed)**: T1.1's auth[1] applies
+    with auth[0] having already set a designator —
+    confirming `ParseDelegation(code)` returns ok=true on
+    an existing 7702 designator and the
+    `len(code) != 0 && !ok` clause stays false. T1.3's
+    re-delegation after explicit clear works because the
+    empty side of "empty-or-delegated" also passes.
+
+The 50-element stress test confirms the cascade scales
+without state-cache anomalies. The T2.1 negative control
+verifies non-delegation code blocks all auths — the gate
+fires correctly when authority pre-state has, e.g.,
+`60 00 60 00 fd` regular bytecode.
+
+The probe drives geth's actual `state.StateDB`,
+`tracing.NonceChangeAuthorization`,
+`tracing.CodeChangeAuthorization`,
+`tracing.CodeChangeAuthorizationClear` symbols — drift in
+any of them at vendor bumps would break the probe.
+Status promoted to `final`. The hypothesis-disconfirmed
+conclusion (uniform-strict across all six clients) holds
+with empirical anchoring on the geth side; the other five
+clients are source-code-reviewed via the cross-reference
+table.
