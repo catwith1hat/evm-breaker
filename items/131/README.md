@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [129, 130]
 eips: [EIP-2537]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -552,3 +552,107 @@ could either (a) switch the `MAP_FP*` precompiles to BLST to match
 the rest of its BLS12-381 surface, eliminating the workaround, or
 (b) upstream a fix to the `bls12_381` crate's `map_to_curve` for
 the zero Fp2 case.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_swu_map.go`. The
+probe drives geth's live `vm.PrecompiledContractsPrague` at
+addresses 0x10 (MAP_FP_TO_G1) and 0x11 (MAP_FP2_TO_G2)
+directly:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/131/probe/check_swu_map.go
+
+[H4] gas constants: MAP_FP_TO_G1=5500, MAP_FP2_TO_G2=23800
+     params.Bls12381MapG1Gas = 5500; MapG2Gas = 23800
+     RequiredGas confirmed for both
+
+[F1.2 priority] MAP_FP_TO_G1: zero Fp → real G1 point
+       (deterministic, canonical padding)
+[F1.4 priority] MAP_FP2_TO_G2: zero Fp2 → real G2 point
+       (deterministic, all 4 zero pads canonical)
+[F1.1] SWU(1) ≠ SWU(0) (deterministic but distinct)
+[F2.1] Fp = p - 1 → ACCEPT (max valid)
+[F2.2] Fp = p / Fp = p+1 → "invalid fp.Element encoding"
+[F2.4] top-16 nonzero → "invalid field element top bytes"
+[length] FpToG1: 63/64/65/empty checks
+         Fp2ToG2: 127/128/129/64 checks
+[F2.4 G2] top-16-nonzero in either Fp half rejected
+[F2.2 G2] c0 = p → rejected
+[output] G1: 128 bytes (16-zero × 2)
+         G2: 256 bytes (16-zero × 4)
+[determinism] same input → same output across multiple calls
+
+Done. Checks: 44  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H4 gas constants** verified directly: `5500` for
+    `MAP_FP_TO_G1` and `23800` for `MAP_FP2_TO_G2`.
+    `RequiredGas` returns the constant regardless of input
+    contents (no per-input scaling).
+  * **F1.2 zero Fp** (priority): 64-byte zero input produces
+    a non-trivial 128-byte G1 point with canonical padding
+    (16-zero pad on each coordinate). Output is deterministic
+    across calls.
+  * **F1.4 zero Fp2** (priority): 128-byte zero input
+    produces a non-trivial 256-byte G2 point with all four
+    16-byte zero pads canonical. The probe verifies geth's
+    gnark-crypto path handles this correctly. The
+    cross-cutting `items/131/check_fp2_zero.go` separately
+    verifies that ethrex's `FP2_ZERO_MAPPED_TO_G2` constant
+    matches gnark-crypto's output for this case.
+  * **SWU branch differentiation (F1.1)**: `SWU(1) ≠ SWU(0)`
+    confirms the map is non-trivial — distinct inputs give
+    distinct outputs.
+  * **Boundary acceptance**: `Fp = p - 1` (the largest valid
+    field element) is accepted and produces a valid G1 point.
+  * **Boundary rejection**: `Fp = p` and `Fp = p + 1` rejected
+    with `"invalid fp.Element encoding"` (gnark's underlying
+    field-element decoder catches values ≥ p).
+  * **Top-16 byte-stripped form**: `"invalid field element
+    top bytes"` for both G1 and G2 inputs (verified for both
+    halves of Fp2).
+  * **Length gates**: 63/65/empty rejected for FpToG1;
+    127/129/64 rejected for Fp2ToG2.
+  * **Output canonical structure**: G1 = 128 bytes with
+    `[zero(16) || x(48) || zero(16) || y(48)]`; G2 = 256
+    bytes with `[zero(16) || c(48)]` × 4.
+  * **Determinism**: 3-call repetition of `MAP_FP_TO_G1` and
+    2-call repetition of `MAP_FP2_TO_G2` produce
+    byte-identical outputs.
+
+The probe drives live geth symbols:
+`vm.PrecompiledContractsPrague`, `vm.PrecompiledContract.Run`,
+`vm.PrecompiledContract.RequiredGas`,
+`params.Bls12381MapG1Gas`, `params.Bls12381MapG2Gas`. Drift
+in the precompile dispatch or the gnark-crypto `MapToG1` /
+`MapToG2` functions breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 44 corner cases including the zero-input H3
+anchor for both Fp and Fp2. The other five clients are
+source-code-reviewed via the cross-reference table:
+
+  * gnark-crypto family: geth, erigon, besu (via JNI shim).
+  * BLST family: revm, nethermind.
+  * `bls12_381` Rust crate (third family): ethrex — with
+    the documented `(0, 0)` Fp2 workaround intercepting via
+    the hardcoded `FP2_ZERO_MAPPED_TO_G2` constant.
+
+The auxiliary `items/131/check_fp2_zero.go` provides
+standing regression coverage that ethrex's workaround
+constant remains canonical (matching gnark-crypto's
+output).
+
+Combined with #94 (BLS MSM k=0), #98 (BLS MSM k=1), #129
+(G1/G2 ADD), #130 (PAIRING_CHECK), this **closes 5 of the
+6 EIP-2537 precompile audits**. The remaining audit
+surface is `G1_MUL` / `G2_MUL` (deprecated single-pair
+multiplication, addresses 0x0c / 0x0e — likely uniform per
+the gnark-vs-BLST pattern observed throughout this audit
+class).
