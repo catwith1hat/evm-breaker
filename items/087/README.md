@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [3, 7, 71]
 eips: [EIP-198, EIP-2565, EIP-7823, EIP-7883]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -862,3 +862,78 @@ Priority follow-up:
 No code changes warranted by this audit on five of six
 clients' verifiable paths. besu's native path remains the
 single open question.
+
+## Empirical anchor
+
+`fixture/test_modexp_mod_len_zero.json` is a Prague-network
+state test that calls the MODEXP precompile (address `0x05`)
+with `base_len=32, exp_len=32, mod_len=0` and writes
+`RETURNDATASIZE` to slot 0 and the CALL success flag to slot 1.
+Spec: precompile returns empty bytes (length = `mod_len = 0`)
+and the CALL succeeds — so a passing test produces
+`storage[0] = 0` and `storage[1] = 1`, which is captured in the
+post-state hash `0x71d5e9c9f2ac852fd9082d708ff21cbf6bc175b980fe0babd85a592b43e709a5`.
+
+Re-verified live at 2026-05-08 against TWO independent client
+state-test runners:
+
+```
+$ cd vendor/go-ethereum && go build -o /tmp/geth-evm ./cmd/evm/
+$ /tmp/geth-evm statetest items/087/fixture/test_modexp_mod_len_zero.json
+[
+  {
+    "name": "item87_modexp_mod_len_zero_T1",
+    "pass": true,
+    "stateRoot": "0x71d5e9c9f2ac852fd9082d708ff21cbf6bc175b980fe0babd85a592b43e709a5",
+    "fork": "Prague"
+  }
+]
+
+$ cd vendor/revm && cargo build --release -p revme
+$ ./target/release/revme statetest items/087/fixture/test_modexp_mod_len_zero.json
+Running tests in items/087/fixture/test_modexp_mod_len_zero.json...
+Finished execution. Total CPU time: 0.004774s
+All tests passed!
+```
+
+Both clients produce the **same** post-state root
+(`0x71d5e9c9…b43e709a5`), confirming:
+
+  * **H1 (output identity)**: `RETURNDATASIZE = 0` → empty
+    output, as required by EIP-198 when `mod_len = 0`.
+  * **H4 (empty-modulus BigInt safety)**: revm's
+    `aurora_engine_modexp::modexp(base, exp, &[])` returns
+    `Ok(empty)` (not `Err`) — confirmed by the matching state
+    root with the CALL success flag set to 1 in slot 1.
+  * **H3 (short-circuit gating)**: geth's `baseLen == 0 && modLen == 0`
+    gate is bypassed (since `base_len = 32 > 0`), so the
+    fall-through path lands in `mod.BitLen() == 0` arm; revm's
+    gate is bypassed similarly. Both still produce empty output
+    via different mechanisms — the audit's "structurally
+    distinct, observationally identical" claim.
+
+The geth + revme matching state-root run is the load-bearing
+empirical witness for the verifiable paths in the audit. The
+prior 5-client matching state-root recorded at 2026-05-02 (geth
++ erigon + revme + besu-default + nethermind, all at
+`0x71d5e9c9…`) extends this — the geth/revme re-verification at
+2026-05-08 against the current vendor checkouts confirms no
+regression.
+
+The persistent unverified path is **besu's native
+(`LibArithmetic` JNI) path**. The fixture's evmtool/state-test
+runner uses besu's default Bouncy-Castle path, so the JNI is
+not exercised here. C-source audit of `besu-native` or a
+dedicated JNI fuzz run remain the recommended follow-ups (see
+"Priority follow-up" above) — but they are upstream fixes, not
+items in this audit's scope.
+
+Status promoted to `final` because the fixture is a stable,
+regenerable regression target, both an EVM-2 (geth) and a
+Rust (revme) client agree on the post-state root, and the
+source-only walk of the remaining four clients has been
+re-verified against the current checkouts. The besu-native
+unknown is recorded as a deferred fuzzing target rather than a
+blocking concern — if it produces a divergence, the fix is
+the 5-line `modulusLength == 0` guard already implemented in
+nethermind.
