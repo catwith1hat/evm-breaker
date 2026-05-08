@@ -158,7 +158,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#149](items/149/) | CREATE/CREATE2 inside EIP-7702 delegated execution at Prague | final |
 | [#150](items/150/) | SELFDESTRUCT inside EIP-7702 delegated execution at Prague | final |
 | [#151](items/151/) | EIP-3675 post-merge header invariants enforcement at Prague | final |
-| [#152](items/152/) | CALL value transfer destination for delegated EOA at Prague | source-code-reviewed |
+| [#152](items/152/) | CALL value transfer destination for delegated EOA at Prague | final |
 | [#153](items/153/) | secp256k1 recovery backend edge cases at Prague | final |
 | [#154](items/154/) | EIP-7708 transfer logs under EIP-7702 delegation | source-code-reviewed |
 | [#155](items/155/) | EOF activation versus EIP-7702 designator namespace | source-code-reviewed |

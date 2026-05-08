@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [38, 79, 82, 83, 102, 146, 147, 150]
 eips: [EIP-7702, EIP-7708]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -535,3 +535,51 @@ transfer happens before the cycle's `InvalidOpcode` abort) is
 the most adversarial test of the H2 ordering. F3.1 (EIP-7708
 log shape at Amsterdam) is deferred until the post-Prague
 fork is wired in every client.
+
+## Empirical anchor (geth, Prague, runtime)
+
+`items/152/probe/check_value_transfer_destination.go` builds a
+delegated EOA `A → T` whose target T's code reads `BALANCE(A)`,
+`BALANCE(T)`, and `CALLVALUE` and returns them in 96 bytes.
+Caller bytecode does `CALL gas, A, value, …` and forwards the
+inner return data. Six scenarios, 28/28 checks pass against
+geth `v1.17.2-107-gefd6cdcff`.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/152/probe/check_value_transfer_destination.go
+```
+
+| # | Scenario | Verifies | Result |
+|---|---|---|---|
+| F1.1 | `CALL A` with `V=100`; `A.balance=0`, `T.balance=0` initially | inner-frame view: `BALANCE(A)=100` (post-transfer, **H4**), `BALANCE(T)=0` (**H1**), `CALLVALUE=100` (**H3**); post-state: `caller.balance=900`, `A.balance=100`, `T.balance=0` | ✓ |
+| F1.2 | `CALL A` with `V=0` | no balance changes; T's code still runs with `CALLVALUE=0` | ✓ |
+| F1.3 | `CALL A` with `V=2000` > `caller.balance=10` | inner CALL aborts on insufficient balance before T runs; outer frame succeeds; **state entirely unchanged** | ✓ |
+| F2.2 | T's body REVERTs after the transfer | snapshot rollback restores `caller.balance` and `A.balance` to pre-CALL values | ✓ |
+| F2.4 | delegation cycle `A→B→A`; `CALL A` with `V=100` | transfer to A happens, B's raw code starts with `0xef` → `InvalidOpcode`, frame aborts, rollback restores all balances | ✓ |
+| Sanity | non-delegated `CALL C` with `V=50` | confirms the spec rule "V transfers to the called address" — when C is non-delegated, V goes to C; the H1 finding (V→A not T) is non-trivial only because of the designator-vs-execution split | ✓ |
+
+The headline is F1.1's three inner-frame readings: T's code
+sees `BALANCE(A)=100` (proving the transfer happened *before*
+designator resolution — H2), `BALANCE(T)=0` (proving T never
+holds the funds — H1), and `CALLVALUE=100` (the call argument
+exposed verbatim — H3). The post-state confirms: `caller=900`,
+`A=100`, `T=0` — `V` flowed `caller → A` by the canonical
+`CALL` rule, with no exception for delegation.
+
+F2.4 is the strongest H2 test: a delegation cycle aborts T's
+code with `InvalidOpcode` (`0xef` first byte). The transfer to
+A happens *before* the abort, but the snapshot rollback restores
+everything when the frame fails — proving the transfer is part
+of the same revertible scope as code execution.
+
+H1–H4 confirmed empirically in geth. The source-level review
+covers besu (`MessageCallProcessor.transferValue:127-173`),
+erigon (`evm.go:340-394`), revm (`frame.rs:172-200`), ethrex
+(`generic_call:900-1004`), and nethermind
+(`EvmInstructions.Call.cs:139-280`) in *Findings* — all six
+implement the same `caller → calledAddress` rule with
+designator resolution after the transfer. H5 (EIP-7708 log
+shape at Amsterdam) is deferred until the fork is wired in
+every client.
