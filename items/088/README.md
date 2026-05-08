@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [81, 82, 83]
 eips: [EIP-3529, EIP-6780, EIP-7708, EIP-8037]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -854,3 +854,78 @@ probes:
   `selfdestructChange` entries.
 - **`T3.3`** (EIP-7708 burn-log emission) — verifies log bytes
   identity across the six log builders.
+
+## Empirical anchor
+
+`probe/check_selfdestruct_self.go` distinguishes the two
+EIP-6780 regimes by pre-deploying a victim V whose runtime is
+`SELFDESTRUCT(self)` (or `ADDRESS SELFDESTRUCT` for the 7702
+case), toggling the `created_in_tx` predicate via
+`StateDB.CreateContract(V)`, and then querying the post-call
+`StateDB.HasSelfDestructed`, `GetBalance`, `GetCode`, and
+`Logs()`.
+
+  * **T1.2 (priority)**: non-same-tx + `SELFDESTRUCT(self)` →
+    no-op. V's runtime is `PUSH20 V SELFDESTRUCT`, balance = 9,
+    NOT flagged created-in-tx. Empirical:
+    `HasSelfDestructed(V) = false`, `V.balance = 9`
+    (preserved), V.code unchanged. Confirms the canonical
+    EIP-6780 "self-target on non-same-tx-created contract is a
+    no-op" semantic.
+  * **T1.1 (priority)**: same-tx + `SELFDESTRUCT(self)` +
+    balance > 0 → BURN. Same V, balance = 13, flagged
+    created-in-tx via `StateDB.CreateContract(V)`. Empirical:
+    `HasSelfDestructed(V) = true`, `V.balance = 0` (burned, NOT
+    transferred to anyone). The 13 wei are removed from total
+    ETH supply.
+  * **T1.3 (priority, H8)**: zero-balance same-tx + self →
+    still destroyed. Same V flagged, balance = 0. Empirical:
+    `HasSelfDestructed(V) = true`, `V.balance = 0`,
+    `len(post.Logs()) = 0` (no EIP-7708 log emission for
+    zero-balance burn — gated on `!balance.IsZero()` in geth's
+    `opSelfdestruct6780`).
+  * **T2.3 (priority)**: 7702-delegated A; B's runtime is
+    `ADDRESS SELFDESTRUCT`. Scaffold CALLs A. Inside B's code,
+    `ADDRESS` returns A (per item #83 — DELEGATECALL-via-7702
+    preserves identity), and `SELFDESTRUCT` acts on A. A is NOT
+    flagged created-in-tx (auth ≠ CREATE), so the non-same-tx +
+    self regime fires. Empirical: `HasSelfDestructed(A) =
+    false`, `A.balance = 17` (preserved), A.code unchanged
+    (still 23-byte designator), B unaffected
+    (`HasSelfDestructed(B) = false`, B.code preserved).
+  * **T2.3b**: counterfactual — flag the 7702-delegated A as
+    created-in-tx via `CreateContract(A)`. The handler now
+    burns A's balance per EIP-6780. Confirms that the only
+    distinguishing axis is the `IsNewContract(A)` predicate;
+    the SELFDESTRUCT semantics flow uniformly from there.
+  * **N1 control**: `SELFDESTRUCT(other)` + non-same-tx →
+    balance TRANSFERRED to `other`, V not destroyed.
+    `V.balance = 0`, `OTHER.balance = 31`,
+    `HasSelfDestructed(V) = false`. Distinguishes "self vs
+    non-self target" from "same-tx vs non-same-tx".
+  * **N1b control**: `SELFDESTRUCT(other)` + same-tx → balance
+    TRANSFERRED to `other`, V destroyed. `V.balance = 0`,
+    `OTHER.balance = 41`, `HasSelfDestructed(V) = true`.
+
+27 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+EVM dispatch loop end-to-end through `runtime.Execute`,
+exercising geth's `opSelfdestruct6780` handler at
+`core/vm/instructions.go:908-950`. The T1.1/T1.2 priority
+contrast empirically witnesses the EIP-6780 split: same V,
+same bytecode, same balance flow — the only difference is
+whether `StateDB.CreateContract(V)` was called (which sets the
+journaled `newContract` bit). The post-state diverges by:
+`HasSelfDestructed = true/false`, `balance = 0/9`. T2.3
+extends this to the 7702 × EIP-6780 corner: a 7702-delegated
+authority's `SELFDESTRUCT(self)` behaviour follows the
+non-same-tx semantic because authorization doesn't go through
+CREATE — confirming erigon's explicit `ParseDelegation` guard
+in `IsNewContract` is the defensive equivalent of what the
+other five clients achieve structurally. The remaining five
+clients implement the conditional shape via different patterns
+(revm three-arm match, besu unconditional sweep + conditional
+zero, nethermind explicit `goto Stop`, ethrex transfer +
+conditional zero) but each routes the decision through an
+`is_new_contract`-equivalent predicate; the geth-only run
+validates the audit's H1/H2/H3/H8 cluster.

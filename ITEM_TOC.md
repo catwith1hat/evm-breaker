@@ -94,7 +94,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#85](items/085/) | ECRECOVER 127-byte input padding and v-byte validation at Prague/Osaka | final |
 | [#86](items/086/) | EIP-4788 beacon-root system-call halt-handling divergence at Prague/Osaka | final |
 | [#87](items/087/) | MODEXP precompile with `mod_length == 0` at Prague/Osaka | final |
-| [#88](items/088/) | SELFDESTRUCT with `beneficiary == self` under EIP-6780 at Prague/Osaka | source-code-reviewed |
+| [#88](items/088/) | SELFDESTRUCT with `beneficiary == self` under EIP-6780 at Prague/Osaka | final |
 | [#89](items/089/) | `fake_exponential` early-exit / loop-bound / arithmetic-overflow regimes at Prague/Osaka | final |
 | [#90](items/090/) | EIP-2935 history-storage population pattern at Prague/Osaka — EVM-call vs EVM-bypass divergence | fuzzed |
 | [#91](items/091/) | CREATE / CREATE2 at sender `nonce == 2^64 - 1` (EIP-2681 boundary) at Prague/Osaka | source-code-reviewed |
