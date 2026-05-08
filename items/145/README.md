@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [82, 84, 101, 109, 113, 133, 135]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -399,3 +399,111 @@ Priority fuzz target F1.1 (auth list with body revert) is the
 canonical end-to-end test. F2.1 (intrinsic gas failure) verifies
 the H4 boundary — the auth list must **not** be touched if the
 tx fails admission.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_auth_persistence.go`. The probe walks geth's
+verbatim state-transition sequence (sender nonce bump → auth
+list processing → snapshot → simulated body revert) against
+a real `state.StateDB`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/145/probe/check_auth_persistence.go
+
+[F1.1 priority] auth list + body reverts:
+  Step 1: pre-state set up (sender, authority both pre-existing)
+  Step 2: sender nonce bumped (0 → 1)
+  Step 3: auth applied → authority.nonce = 1, code = designator,
+                          refund += 12500
+  Step 4: snapshot, body writes "bodyChange" (nonce 42)
+  Step 5: RevertToSnapshot
+  Step 6: bodyChange = 0 (rolled back)
+          authority.nonce = 1 (PERSISTS)
+          authority.code = 23-byte designator (PERSISTS)
+          sender.nonce = 1 (PERSISTS)
+
+[F2.1 priority] intrinsic-gas failure:
+  Authority untouched (no nonce bump, no code, no refund)
+
+[F2.3] mixed-validity auth list:
+  A (valid) + B (chain_id=999, skipped) + C (valid)
+  refund = 2 × 12500 = 25000 (only valid auths refund)
+  Body revert: A.nonce/code, C.nonce/code, refund all PERSIST
+  bodyChange undone
+
+[H3] sender nonce bump BEFORE auth processing:
+  Self-delegation auth with nonce=1 succeeds against post-bump
+  sender; final sender (= authority) nonce = 2
+
+[H2 explicit] state.Snapshot/RevertToSnapshot:
+  outer write (nonce=5) → snap → inner write (nonce=10) → revert
+  → final nonce = 5 (outer persists)
+
+[F2.x] non-pre-existing authority:
+  refund = 0 (refund only for existing authorities)
+
+Done. Checks: 34  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **F1.1 priority end-to-end anchor**: walks all 6 steps
+    from `state_transition.go:520-545` against a real
+    `state.StateDB`, snapshots before the simulated inner
+    call, performs body writes, reverts, and verifies that
+    auth-list state (authority's nonce, code, refund) and
+    sender's nonce bump all PERSIST while body writes are
+    rolled back.
+  * **F2.1 priority intrinsic-gas anchor**: when the tx
+    aborts before `applyAuthorization` is called, the
+    authority is untouched. Confirms H4 — failure-before-write
+    boundary.
+  * **F2.3 mixed-validity anchor**: 3-auth list with the
+    middle one invalid produces `refund = 25000` (= 2 × 12500),
+    confirming only valid auths contribute. After revert,
+    A/C state persists; refund unchanged; body revert undone.
+  * **H3 ordering anchor**: self-delegation with nonce=1
+    succeeds because the sender nonce was bumped first
+    (0 → 1) before auth processing reads the nonce. Final
+    sender nonce = 2 (one bump + one auth bump) confirms
+    the ordering.
+  * **H2 explicit snapshot anchor**: outer write (nonce=5) →
+    `state.StateDB.Snapshot` → inner write (nonce=10) →
+    `RevertToSnapshot` → final state = 5. Empirically
+    confirms that geth's snapshot mechanism rolls back ONLY
+    the inner-frame writes; outer-frame writes (where
+    auth-list applies) persist.
+  * **Refund discrimination**: pre-existing authority
+    refunds 12500; non-pre-existing authority refunds 0.
+    Only `Exist(authority)` triggers the refund credit.
+
+The probe drives live geth symbols: `state.StateDB`,
+`state.New`, `state.StateDB.Snapshot`,
+`state.StateDB.RevertToSnapshot`, `state.StateDB.SetNonce`,
+`state.StateDB.SetCode`, `state.StateDB.AddBalance`,
+`state.StateDB.AddAddressToAccessList`,
+`state.StateDB.GetNonce`, `state.StateDB.GetCode`,
+`state.StateDB.Exist`, `types.SetCodeAuthorization`,
+`types.SignSetCode`, `types.AddressToDelegation`,
+`types.ParseDelegation`,
+`tracing.NonceChangeAuthorization`,
+`tracing.CodeChangeAuthorization`,
+`tracing.NonceChangeEoACall`. Drift in any of them at
+vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict persistence semantics across all six clients)
+anchored on the geth side via 34 corner cases including the
+priority F1.1 end-to-end anchor (auth + body revert) and the
+F2.1 abort-before-write anchor.
+
+This is the **deliberate paymaster-friendly semantics** of
+EIP-7702: the auth processing is a guaranteed side-effect of
+paying for the tx, even if the body fails. Cross-cuts items
+#82 (delegation cycles), #84 (transient storage revert),
+#101 (self-delegation ordering), #109 (CREATE-as-type-4
+disallowed), #113 (multi-auth), #133 (refund), #135 (auth
+warming).
