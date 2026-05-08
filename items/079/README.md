@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [12, 75]
 eips: [EIP-1052, EIP-2929, EIP-7702, EIP-7928]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -1022,3 +1022,76 @@ byte is `0xEF` (catches any resolving-accessor bug);
 (EIP-1052 × EIP-7702 corner); nethermind peephole on both
 non-zero and zero-delegated authorities (verifies `IsContract`
 agreement with non-peephole path).
+
+## Empirical anchor
+
+`probe/check_eip7702_extcode.go` builds a fresh geth `state.StateDB`
+pre-populated with three accounts and a Prague-enabled
+`ChainConfig` (`PragueTime = 0`, `OsakaTime = 0`), then runs
+seven probe contracts under `runtime.Execute`:
+
+  * **A (authority)**: `nonce = 1`, `code =
+    types.AddressToDelegation(B)` (the canonical 23-byte
+    `0xef0100 ‖ B` designator), `codeHash = keccak256(designator)`.
+  * **B (target)**: `nonce = 1`, 100-byte deterministic non-`0xEF`
+    code starting with `0x60` (PUSH1).
+  * **Z (zero-delegated authority)**: `nonce = 1`, `code = ""`,
+    `codeHash = keccak256("")`.
+  * **U (unknown / non-existent)**: never touched.
+
+Setup-phase sanity (9 checks): `len(A.code) == 23`,
+`A.code[0..3] == 0xef0100`, `A.codeHash == keccak256(designator)`,
+`len(B.code) == 100`, `B.codeHash == keccak256(B.code)`,
+`len(Z.code) == 0`, `Z.codeHash == keccak256("")`.
+
+  * **D1 (priority)**: `EXTCODESIZE(A) = 23` — confirms geth's
+    `opExtCodeSize → StateDB.GetCodeSize(addr)` returns the raw
+    designator length, not `len(B.code) = 100`. Any regression
+    that mistakenly used the resolving `evm.resolveCode` would
+    return 100.
+  * **D2 (priority)**: `EXTCODEHASH(A) =
+    keccak256(0xef0100 ‖ B)`. Confirmed against
+    `crypto.Keccak256Hash(delegation)` — also explicitly checks
+    `gotHash != keccak256(B.code)` to catch any
+    synthetic-hash bug. The result is the canonical 32-byte hash
+    (revm's dead-code `EIP7702_MAGIC_HASH` is NOT used in any
+    path; geth uses the live `keccak` of the actual designator).
+  * **D3 (priority)**: `EXTCODECOPY(A, 0, 0, 23)` — `memory[0] =
+    0xEF`, `memory[1] = 0x01`, `memory[2] = 0x00`,
+    `memory[3..23] = B`. The `0xEF` first byte unambiguously
+    distinguishes the raw designator from `B.code`'s `0x60`
+    prologue. Plus `memory[23..32]` zero-fill verifies the EVM
+    memory's auto-zero-fill semantics across the 32-byte
+    word boundary.
+  * **D4**: `EXTCODESIZE(B) = 100` — sanity that target B's own
+    code is unaffected by A's delegation.
+  * **D5**: `EXTCODECOPY(A, 0, 0, 48)` — `bytes[0..23] =
+    designator`, `bytes[23..48] = 25 zero bytes` (zero-fill past
+    the 23-byte boundary).
+  * **D6**: `EXTCODECOPY(B, 0, 0, 32) = codeB[0..32]` with
+    `out[0] = 0x60` (the PUSH1 prologue, not 0xEF) — explicit
+    target-vs-designator distinction.
+  * **Z1**: `EXTCODESIZE(Z) = 0` — zero-delegated authority
+    correctly observes empty code.
+  * **Z2 (priority)**: `EXTCODEHASH(Z) = keccak256("")` because
+    `Z.nonce = 1` (the auth tuple itself bumped the nonce, so Z
+    is non-empty per EIP-1052; `keccak256("") =
+    0xc5d246…d85a470`). Anchors the EIP-1052 × EIP-7702 corner.
+  * **U**: `EXTCODEHASH(U) = 0` — non-existent account returns 0
+    per EIP-1052 (the empty-account predicate fires).
+  * **G1/G2**: `EIP-2929 cold/warm` — `PUSH20 A, EXTCODESIZE,
+    POP, PUSH20 A, EXTCODESIZE, MSTORE, RETURN` consumes
+    `2723 = 3 + 2600 + 2 + 3 + 100 + 3 + 6 + 3 + 3` gas (cold
+    EXTCODESIZE charges 2600, warm second access charges 100).
+
+26 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. Setup is built around
+`types.AddressToDelegation(B)` (which produces exactly
+`append([0xef, 0x01, 0x00], B.bytes...)`) and `StateDB.SetCode` /
+`SetNonce`, which are the same API geth's `state_transition.go`
+authorization-apply path uses — so the pre-populated state is
+indistinguishable from a state produced by a real type-4
+SET_CODE transaction. The probe drives the live EVM dispatch
+loop end-to-end, so the EIP-2929 cold/warm gas accounting
+exercises the real `gasEip2929AccountCheck` prelude that geth
+attaches to EXTCODE* in `core/vm/jump_table.go`.
