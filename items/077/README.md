@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [69, 76]
 eips: []
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -1064,3 +1064,63 @@ must produce 1); `MOD(7, 1)` (exercises nethermind's
 zero — must produce 0); `MULMOD` with random non-zero operands
 (exercises ethrex's `vm.crypto.mulmod256` byte-array round-trip
 vs the other five clients' library-integrated 512-bit path).
+
+## Empirical anchor
+
+`probe/check_arithmetic.go` runs against geth's vendor tree via
+`runtime.Execute`. Each test pushes operands deepest-first,
+runs the opcode, MSTOREs the result at offset 0, and RETURNs 32
+bytes. Per-frame bookkeeping is `21 + OP` for binary opcodes and
+`24 + OP` for ternary opcodes (3 × PUSH32 plus the standard
+MSTORE / RETURN tail), and the probe asserts both the 32-byte
+result and the gas total on every test.
+
+  * **H1 constants**: `vm.GasFastestStep == 3` (ADD/SUB),
+    `vm.GasFastStep == 5` (MUL/DIV/SDIV/MOD/SMOD),
+    `vm.GasMidStep == 8` (ADDMOD/MULMOD).
+  * **ADD**: `ADD(1, 2) = 3`; `ADD(1, MAX) = 0` (wraparound).
+  * **SUB (priority)**: `SUB(0, MAX) = 1` — anchors the besu
+    33-byte `BigInteger.subtract` two's-complement slice path
+    against geth's holiman `wrapping_sub`. Plus `SUB(5, 7) = -2`
+    (= `0xFF…FE`).
+  * **MUL**: `MUL(2, MAX) = MAX − 1` (wraparound), `MUL(7, 11) = 77`.
+  * **DIV**: `DIV(7, 0) = 0` (zero divisor short-circuit),
+    `DIV(20, 7) = 2`.
+  * **SDIV (priority)**: `SDIV(MIN_NEG, −1) = MIN_NEG`
+    (yellow-paper carve-out — the mathematical `+2^255` overflows
+    signed 256-bit; all five carve-out encodings must converge on
+    `MIN_NEG`). Plus `SDIV(−8, 2) = −4`, `SDIV(0, −3) = 0`.
+  * **MOD (priority)**: `MOD(7, 1) = 0` — anchors nethermind's
+    `IsZeroOrOne` short-circuit against the other five clients'
+    arithmetic-derived zero. Plus `MOD(7, 0) = 0`,
+    `MOD(20, 7) = 6`.
+  * **SMOD**: `SMOD(−8, 3) = −2` (sign of dividend), `SMOD(8, −3) = 2`.
+  * **ADDMOD (priority)**: `ADDMOD(2^255, 2^255, 3) = 1` —
+    anchors the 257-bit precision claim (the buggy
+    `((a + b) mod 2^256) mod 3 = 0` would fail). Plus
+    `ADDMOD(MAX, 1, 7) = 2`, `ADDMOD(_, _, 0) = 0`.
+  * **MULMOD (priority)**: `MULMOD(2^255, 2, 5) = 1` — anchors
+    the 512-bit precision claim. Plus `MULMOD(MAX, MAX, MAX) = 0`,
+    `MULMOD(7, 11, 0) = 0`.
+  * **MULMOD random sweep**: 50 random `(a, b, N)` triples (with
+    `N ≥ 2`) cross-checked against `big.Int` reference. 50/50
+    match — confirms the holiman `MulMod` 512-bit precision path
+    is consistent with the canonical reference for arbitrary
+    inputs. Symmetric `ADDMOD random sweep` of 50 inputs also
+    matches 50/50.
+
+28 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+EVM dispatch loop end-to-end, so the gas totals confirm each
+opcode's tier assignment in `core/vm/jump_table.go` (3 / 5 / 8
+gas per VeryLow / Low / Mid tier) — every test reports
+`bookkeep + OP` gas, with no surprises. The yellow-paper SDIV
+carve-out (`SDIV(MIN_NEG, −1) = MIN_NEG`) and the ADDMOD/MULMOD
+extended-precision claims are the load-bearing semantic
+hypotheses in this audit; both are validated by direct
+execution under geth (which delegates to holiman/uint256 — the
+shared backend for geth and erigon — the same library that has
+carried its own consensus test suite since 2019). The remaining
+five clients' source-only paths are documented in the Findings
+sections, and each cross-references the same modular-arithmetic
+invariant that the geth-only run exercises here.
