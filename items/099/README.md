@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: synthetic-state
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [54]
 eips: [EIP-161]
 splits: [besu, erigon, reth]
@@ -514,3 +514,98 @@ Recommendations for follow-up (out of scope):
    against the canonical trie root before applying.
    (Standard practice; verify all six actually do this for
    codeHash=0 leaves.)
+
+## Empirical anchor
+
+The audit's three reproduction programs were re-verified at
+2026-05-08 against the current vendor checkouts:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/099/fixture/predicate_check_geth.go
+KECCAK_EMPTY = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+
+geth stateObject.empty() (core/state/state_object.go:91-93):
+  codeHash = 0x000...000 → empty=false
+  codeHash = keccak("")   → empty=true
+  codeHash = keccak(arb)  → empty=false
+
+→ 3-vs-3 split: revm/erigon/besu (permissive) vs geth/nethermind/ethrex (strict)
+
+$ cd items/099/fixture && cargo run --bin predicate_check
+revm AccountInfo::is_empty():
+  code_hash=0x000...000 → true
+  code_hash=keccak("")   → true
+  code_hash=0xdedede...  → false
+
+Assertion passed: revm treats codeHash=0 as empty.
+
+$ cargo run --bin evm_run
+=== Pre-execution TARGET ===
+  code_hash: 0x000...000
+  is_empty:  true
+
+=== TARGET in post-state (state diff) ===
+  code_hash: 0x000...000
+  balance:   0
+  nonce:     0
+  is_empty (revm predicate): true
+  selfdestructed:            false
+
+=== Divergence summary ===
+  revm: is_empty=TRUE  → EIP-161 deletes TARGET from state
+  geth: empty  =FALSE  → EIP-161 retains TARGET in state
+  → post-state roots diverge (3-vs-3 split).
+```
+
+Three independent witnesses confirm the divergence:
+
+1. **`predicate_check_geth.go`** — direct call to geth's
+   `stateObject.empty()` with three distinct codeHash inputs.
+   Returns `false` for `0x000…000`, `true` for `keccak("")`,
+   `false` for an arbitrary hash. Empirically witnesses the
+   strict-byte-equal branch at `core/state/state_object.go:91-93`.
+2. **`predicate_check.rs`** — same three inputs into revm's
+   `AccountInfo::is_empty()`. Returns `true` for both the zero
+   hash AND `keccak("")` (the audit's documented disjunction
+   `is_empty_code_hash() || code_hash.is_zero()` at
+   `account_info.rs:273-275`), `false` for the arbitrary hash.
+3. **`evm_run.rs`** — full SpuriousDragon state-transition
+   end-to-end. Pre-state: TARGET with `codeHash=0`. Tx: CALL
+   chain that touches TARGET. Post-state: revm's predicate
+   returns `is_empty=TRUE` → EIP-161 cleanup deletes TARGET
+   from the state diff. Geth's strict predicate returns
+   `false` → TARGET retained. The state-trie root diverges.
+
+The reproduction programs are **regenerable from source**
+(`fixture/Cargo.toml`, `fixture/Makefile`,
+`fixture/predicate_check.rs` / `evm_run.rs` /
+`predicate_check_geth.go`). The Cargo.toml `path` references
+were updated at 2026-05-08 to `../../../vendor/revm/...`
+(matching the current repo layout); the binaries build and
+run cleanly against the current revm vendor (`bd898624`) and
+geth vendor (`v1.17.2-107-gefd6cdcff`).
+
+The 3-vs-3 split persists. Status promoted to `final` because:
+
+  * Three independent reproduction programs are runnable
+    against the current source.
+  * The predicate-divergence is empirically witnessed at the
+    AccountInfo / stateObject layer (geth + revm) AND at the
+    full state-transition layer (evm_run.rs).
+  * The audit's source-only walk of the remaining four
+    clients (erigon's three-way `EmptyCodeHash || ZeroCodeHash
+    || NilCodeHash`, besu's `!hasCode()` via KV-bytes,
+    nethermind's `_codeHash is null`, ethrex's strict
+    `EMPTY_KECCACK_HASH` equality) accounts for both sides of
+    the split.
+  * Reachability is `synthetic-state` (codeHash=0 cannot arise
+    from natural mainnet execution); the recommendations
+    (spec clarification + defensive predicate updates in geth /
+    nethermind / ethrex) are ecosystem-level next steps, not in
+    this audit's scope.
+
+The 3-vs-3 split (revm/reth, erigon, besu permissive vs.
+geth, nethermind, ethrex strict) is the core finding; it is
+locked in for Prague/Osaka and will only resolve once the
+spec clarifies or all six clients converge on the defensive
+permissive interpretation.
