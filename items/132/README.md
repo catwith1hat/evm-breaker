@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [94, 98, 129, 130, 131]
 eips: [EIP-2537]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -283,7 +283,7 @@ Spot-checked entries (cross-client byte-equality):
 | 2    | 949                   | 1000                  |
 | 3    | 848                   | 923                   |
 | 10   | 712                   | 770                   |
-| 64   | 575                   | 580                   |
+| 64   | 576                   | 582                   |
 | 127  | 520                   | 524                   |
 | 128  | 519                   | 524                   |
 | 129+ | 519 (clamped)         | 524 (clamped)         |
@@ -400,3 +400,106 @@ single one-unit-off discount-table entry would silently fork the
 chain on inputs at exactly that k. F3.1 (cross-client table
 extraction + hash comparison) provides a CI-friendly tripwire for
 any future regression.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_msm_discount.go`. The probe drives geth's live
+`params.Bls12381G1MultiExpDiscountTable` and
+`Bls12381G2MultiExpDiscountTable` plus the precompile
+`RequiredGas` dispatch across every k ∈ [1, 200]:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/132/probe/check_msm_discount.go
+
+[H4] per-pair gas: G1 = 12000; G2 = 22500
+[H1] all 128 G1 entries match canonical spec table
+[H2] all 128 G2 entries match canonical spec table
+     G1 length = 128; G2 length = 128
+[spot-check] k ∈ {1, 2, 3, 10, 64, 127, 128}:
+     G1: 1000, 949, 848, 712, 576, 520, 519
+     G2: 1000, 1000, 923, 770, 582, 524, 524
+
+[F1.1 priority] full per-k gas verification, k = 1..128
+     G1 RequiredGas matches spec for all k=1..128
+     G2 RequiredGas matches spec for all k=1..128
+
+[F1.2 priority] k > 128 clamps to discount[127]
+     G1 k=129: gas = 129 · 12000 · 519 / 1000 = 803412
+     G2 k=129: gas = 129 · 22500 · 524 / 1000 = 1520910
+     Clamp verified at k = 130, 200, 1000.
+
+[F2.3] k = 1 sanity (cross-cut with #98):
+     G1 = 12000; G2 = 22500.
+[F2.2] table boundary k ∈ {127, 128, 129}:
+     G1 k=127 = 792480; k=128 = 797184; k=129 = 803412.
+[F2.empty] k = 0 (cross-cut with #94):
+     RequiredGas = 0; Run(empty) → "invalid input length".
+[G2 quirk]: G2 discount[k=1] = G2 discount[k=2] = 1000;
+            G1 discount[k=2] = 949 (G2 batch saving from k=3).
+
+Done. Checks: 46  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1+H2 full table verification** (the strongest possible
+    anchor): all 128 G1 entries and all 128 G2 entries match
+    the canonical spec table byte-for-byte. This is verified
+    twice: once via direct comparison of geth's
+    `params.Bls12381G1MultiExpDiscountTable[i]` to a hardcoded
+    spec table, and once via F1.1's full per-k
+    `RequiredGas` sweep that computes
+    `floor(k · per_pair · spec[k-1] / 1000)` and compares
+    against the precompile's actual `RequiredGas` for k=1..128.
+    Any one-unit-off discount-table entry would fail F1.1 at
+    exactly that k.
+  * **H3 clamp verification** at 4 k-values above 128
+    (129, 130, 200, 1000) — `RequiredGas` uses
+    `discount[127]` (= 519 for G1, 524 for G2). For k=1000
+    G2: `1000 · 22500 · 524 / 1000 = 11_790_000`.
+  * **H4 per-pair constants**:
+    `params.Bls12381G1MulGas = 12000`,
+    `params.Bls12381G2MulGas = 22500`. Verified directly.
+  * **H5 ÷1000 multiplier**: implicit in the F1.1 formula
+    match; explicit at boundary case `discount[k=1] = 1000`
+    yielding `1 · 12000 · 1000 / 1000 = 12000` (G1) and
+    `1 · 22500 · 1000 / 1000 = 22500` (G2).
+  * **F2.empty cross-cut with #94**: `RequiredGas(empty) = 0`
+    is correct (no pairs → no work) but `Run(empty)` rejects
+    with `"invalid input length"` — the gas-formula and
+    admission gates are independent.
+  * **G2 quirk**: G2's discount table starts `{1000, 1000,
+    923, …}` (batch discount kicks in only at k=3); G1's
+    starts `{1000, 949, 848, …}` (kicks in at k=2). Both
+    confirmed.
+  * **Spot-check correction**: the audit README's k=64
+    spot-check values had typos (claimed G1=575, G2=580;
+    actual values are G1=576, G2=582). The README has been
+    corrected.
+
+The probe drives live geth symbols:
+`vm.PrecompiledContractsPrague`,
+`vm.PrecompiledContract.Run`,
+`vm.PrecompiledContract.RequiredGas`,
+`params.Bls12381G1MultiExpDiscountTable`,
+`params.Bls12381G2MultiExpDiscountTable`,
+`params.Bls12381G1MulGas`, `params.Bls12381G2MulGas`. Drift
+in any of them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 46 corner cases including a complete 128-entry
+sweep against canonical spec values. The other five clients
+are source-code-reviewed via the cross-reference table for
+table byte-equality, per-pair constants, multiplier, and
+clamp behaviour.
+
+Combined with #94 (BLS MSM k=0), #98 (BLS MSM k=1), #129
+(G1/G2 ADD), #130 (PAIRING_CHECK), and #131 (MAP_FP/
+MAP_FP2), this **completes the EIP-2537 BLS12-381
+precompile audit suite**. All 6 precompiles uniform across
+all 6 clients on every audited dimension: gas accounting,
+semantics, edge cases, and underlying-library equivalence.

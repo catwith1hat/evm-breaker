@@ -138,7 +138,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#129](items/129/) | EIP-2537 BLS12-381 G1_ADD / G2_ADD precompile point-at-infinity at Prague | final |
 | [#130](items/130/) | EIP-2537 BLS12-381 PAIRING_CHECK precompile (0x0f) at Prague | final |
 | [#131](items/131/) | EIP-2537 BLS12-381 MAP_FP_TO_G1 (0x10) / MAP_FP2_TO_G2 (0x11) at Prague | final |
-| [#132](items/132/) | EIP-2537 BLS12-381 G1_MSM / G2_MSM gas discount table at Prague | source-code-reviewed |
+| [#132](items/132/) | EIP-2537 BLS12-381 G1_MSM / G2_MSM gas discount table at Prague | final |
 | [#133](items/133/) | EIP-7702 PER_AUTH_BASE_COST / PER_EMPTY_ACCOUNT_COST gas constants at Prague | source-code-reviewed |
 | [#134](items/134/) | EIP-3860 initcode size limit and word gas cost at Prague | source-code-reviewed |
 | [#135](items/135/) | EIP-7702 access list pre-warming of authority addresses (EIP-2929) at Prague | source-code-reviewed |
