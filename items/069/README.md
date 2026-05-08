@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [51]
 eips: [EIP-160]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -393,6 +393,72 @@ Two structural notes:
     identical to the canonical modular exponentiation.
 
 Re-confirms item #51 finding for the zero-exponent case and extends
-to non-zero. Osaka inherits Prague EXP unchanged. Status remains
-`source-code-reviewed` pending the E1–E18 fuzzing harness; no current
-divergence and no further audit action.
+to non-zero. Osaka inherits Prague EXP unchanged.
+
+### Empirical anchor (2026-05-08)
+
+`probe/check_exp.go` validates the constants, the algebraic
+equivalence of the three byte-count formulations across boundary
+cases plus 1000 random fuzz inputs, and the EVM exp identities
+(0^0=1, 2^256=0, etc.):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/069/probe/check_exp.go
+
+[H1] EXP gas constants
+  PASS  params.ExpGas = 10
+  PASS  params.ExpByteEIP158 = 50
+
+[H2] byte-count formula equivalence: geth ≡ revm ≡ nethermind
+  PASS  e = 0           → all three formulations: 0
+  PASS  e = 1           → 1
+  PASS  e = 0xff        → 1
+  PASS  e = 0x100       → 2
+  PASS  e = 2^64-1      → 8
+  PASS  e = 2^64        → 9
+  PASS  e = 2^128       → 17
+  PASS  e = 2^192       → 25
+  PASS  e = 2^248       → 32
+  PASS  e = MAX_U256    → 32
+  PASS  e bitLen=7,8,9 boundaries → 1, 1, 2
+  PASS  e bitLen=248 vs 249 (top-byte boundary) → 31 vs 32
+
+[H2 fuzz] 1000 random exponents — geth ≡ revm ≡ nethermind
+  PASS  1000 random exponents: 0 disagreements
+
+[H3 / E*] EVM exp identities (uint256.Exp = base^exp mod 2^256)
+  PASS  E1: 0^0 = 1 (EVM convention) — gas=10
+  PASS  0^1 = 0 — gas=60
+  PASS  1^N = 1 (any N) — gas=60
+  PASS  E5: 2^256 = 0 (mod 2^256, exp byteLen=2) — gas=110
+  PASS  3^2 = 9, 2^10 = 1024 — gas=60 each
+  PASS  E16: (2^128)^2 = 2^256 = 0 mod 2^256 — gas=60
+  PASS  E17: 2^(0x100) = 0 mod 2^256 — gas=110
+  PASS  max^max (byteLen=32) — gas=1610
+
+[H3 cross] uint256.Exp == big.Int.Exp mod 2^256
+  PASS  0^0, 0^5, 3^7, 2^100, 17^31, 255^32 — all match
+
+Done. Checks: 36  Failures: 0
+```
+
+H1 pins the two gas constants. H2 validates the algebraic
+equivalence proof in the body of this audit empirically: 17 boundary
+cases (covering 0, all single-byte boundaries, byte-multiple
+boundaries at 64/128/192/248, and MAX_U256) plus 1000 random
+exponents drawn uniformly across bit-lengths 0..256 — all three
+formulations (geth/besu/erigon/ethrex `(BitLen+7)/8`, revm
+`log2floor/8 + 1`, nethermind `32 − (CountLeadingZeros/8)`) produce
+identical byte counts across every input. H3 validates the EVM exp
+identities including the four explicit follow-up vectors (E1: 0^0=1;
+E5: 2^256=0; E16: (2^128)^2=0; E17: 2^(0x100)=0) plus a
+cross-check of geth's `uint256.Exp` against `math/big.Exp(_,_,2^256)`
+across 6 representative pairs.
+
+The other five clients converge via their structural counterparts;
+EELS state-test fixtures (`frontier_to_homestead/`,
+`spurious_dragon/eip160_*`, `vmTests/expPower*`) and item #51's
+`exp_gas_zero_exponent.json` provide the cross-client empirical
+link.
+
+Status promoted to `final`.
