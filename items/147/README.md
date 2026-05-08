@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 135, 137, 139, 146]
 eips: [EIP-2929, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -351,3 +351,65 @@ No code changes warranted. F1.1 (cold A, cold T) is the
 canonical happy path; F2.1 (`EXTCODE*` then `CALL` on the same
 delegated `A`) verifies the asymmetry; F2.3 (four-opcode
 parity) ensures all call variants trigger the same warming.
+
+## Empirical anchor (geth, Prague, runtime)
+
+`items/147/probe/check_double_warming.go` instruments
+`runtime.Call` against geth `v1.17.2-107-gefd6cdcff` with a
+delegated EOA `A → T`, a non-delegated control `B`, and caller
+bytecode that brackets each call op with `GAS` reads to capture
+the per-call gas cost. The probe runs five tests against
+`MainnetChainConfig` with `PragueTime = 0`. All 13 checks pass.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/147/probe/check_double_warming.go
+```
+
+Measured costs (excluding 32 gas of bracket overhead per measurement
+window):
+
+| Scenario | Bracketed cost | CALL cost (= bracket − 32) |
+|---|---:|---:|
+| cold-cold `CALL A` (delegated) | 5232 | **5200** = 100 base + 2500 (A cold) + 2600 (T cold) |
+| warm-warm `CALL A` (delegated) | 232  | **200**  = 100 base + 0 (A warm) + 100 (T warm) |
+| cold-cold `CALL B` (non-delegated) | 2632 | **2600** = 100 base + 2500 (B cold) |
+| warm-warm `CALL B` (non-delegated) | 132  | **100**  = 100 base + 0 (B warm) |
+
+The two derived diagnostics confirm H1–H4 in geth:
+
+1. **Cold→warm swing on the delegated CALL is 5000** (= 2500 from
+   `A` plus 2500 from `T`). On the non-delegated control the swing
+   is 2500. The extra 2500 is exactly the EIP-7702 cold-target
+   swing on `T` — i.e. `T` was warmed by the first `CALL A` (H1).
+2. **Cold premium of delegated over non-delegated CALL is 2600**
+   (= the absolute EIP-7702 cold-target charge), and the **warm
+   premium is 100** (= the absolute EIP-7702 warm-target charge).
+   These are the values defined in `operations_acl.go`'s
+   `makeCallVariantGasCallEIP7702` at lines 320–326. The premium
+   is paid *in addition to* the EIP-2929 cold/warm charge on `A`
+   itself — proving H4 (additive, not replacing).
+
+H3 is verified by repeating the cold→warm-swing measurement for
+each call opcode (CALL, CALLCODE, DELEGATECALL, STATICCALL): all
+four show identical 5000-gas swings. Absolute costs differ by 3
+between {CALL, CALLCODE} and {DELEGATECALL, STATICCALL} purely
+because the latter omit the `value` push opcode in the caller
+bytecode, not because the warming machinery differs.
+
+F2.1 is verified by `EXTCODESIZE A` + `CALL A` in sequence:
+`EXTCODESIZE` warms only `A` (per item #79), so the subsequent
+`CALL A` spans 2732 gas — exactly **2500 less** than the cold-cold
+`CALL A` (5232). The 2500 saving is the `A` cold→warm swing
+alone; the EIP-7702 charge for `T` (2600 absolute) is still paid
+in full because `EXTCODESIZE` did not resolve the designator.
+This empirically establishes the asymmetry between
+`EXTCODE*` (no resolution) and `CALL` family (full resolution +
+target warming).
+
+Hypotheses H1–H4 confirmed in geth at the empirical level. The
+source-level review in *Findings* shows the other five clients
+(besu, erigon, revm, ethrex, nethermind) implement the same
+2600/100 absolute charges on the resolved target — six-way
+uniform.
