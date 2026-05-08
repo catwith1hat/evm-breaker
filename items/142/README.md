@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [114, 136, 139]
 eips: [EIP-1559]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -502,3 +502,108 @@ test) is the strongest standalone verification — it exercises
 the subtle floor that would silently fail on a naive
 implementation. F3.1 (chain-of-100-blocks cross-client matrix)
 gives standing regression coverage against future drift.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_basefee.go`. The
+probe drives geth's live `eip1559.CalcBaseFee` plus the
+canonical EIP-1559 constants:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/142/probe/check_basefee.go
+
+[H1, H2, H6] DefaultBaseFeeChangeDenominator = 8
+              DefaultElasticityMultiplier = 2
+              InitialBaseFee = 1_000_000_000
+              cfg accessors return same values
+
+[F1.1 priority] gasUsed == target → unchanged (= 1 Gwei)
+[F1.2 priority] gasUsed = target+1, baseFee=1 Gwei → +8
+                (delta 1e9 × 1 / 15M / 8 = 8)
+[F1.3] gasUsed = gasLimit (full block) → +12.5% (= 1_125_000_000)
+[F1.4] gasUsed = 0 (empty block) → -12.5% (= 875_000_000)
+
+[F2.1 priority] baseFee=1, gasUsed=target+1 → 2 (min-of-1 floor)
+[H3] mul-then-divide ordering: explicit (1e9 × 8) / 15M / 8 = 66
+[H5] zero clamp: baseFee=1, empty block → stays at 1
+[F2.2 priority] first London block returns 1 Gwei
+
+[arithmetic] full block delta = +125_000_000
+              empty block delta = -125_000_000
+
+[F3.1] chain of 5 blocks: deterministic baseFee sequence
+   1_000_000_000 → 1_000_000_000 → 1_125_000_000 → 984_375_000
+                                → 1_045_898_437 → 980_529_785
+
+[determinism] 3 calls produce same value
+
+[boundary] gasUsed = target → unchanged across baseFee values
+            and gasLimit values
+
+Done. Checks: 23  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Constants verified directly**: `DefaultBaseFeeChangeDenominator
+    = 8`, `DefaultElasticityMultiplier = 2`, `InitialBaseFee
+    = 1_000_000_000`. Cross-checked via the chain config
+    accessor methods (`cfg.BaseFeeChangeDenominator()`,
+    `cfg.ElasticityMultiplier()`).
+  * **F2.1 priority min-of-1 floor anchor (the strongest
+    H4 anchor)**: `baseFee=1`, `gasUsed=target+1` → `2`.
+    Without the floor, integer division `1 × 1 / 15M / 8 =
+    0` would leave baseFee unchanged. With the floor, `+1
+    → 2`. This is the subtle behavior that would silently
+    fail on a naive implementation.
+  * **F1.3 / F1.4 max-step anchors**: full block produces
+    +12.5% (= +125_000_000 from baseline 1 Gwei); empty
+    block produces -12.5%. Both deltas exactly equal
+    `baseFee / 8`.
+  * **F1.2 mul-then-divide demonstration (H3)**: with
+    `baseFee=1 Gwei` and `gasUsed=target+1`, the delta is
+    `1e9 × 1 / 15M / 8 = 8` (mul-then-divide). The min
+    floor doesn't fire (8 > 1), so the result is +8 not
+    the floor value of +1. This empirically anchors the
+    spec's mul-before-divide ordering at non-trivial
+    baseFee scale.
+  * **F2.2 first London handoff**: parent at `LondonBlock-1`
+    produces child base fee = `1_000_000_000` (= 1 Gwei).
+    Confirms the `INITIAL_BASE_FEE` handoff.
+  * **H5 zero-clamp test**: `baseFee=1`, empty block →
+    decrease formula yields 0 (no change), so baseFee
+    stays at 1. The clamp doesn't fire on canonical inputs
+    (the formula's max decrease = `baseFee / 8` ≤
+    `baseFee`), but is verified defensively.
+  * **Chain-of-5 deterministic sequence** (F3.1): 5
+    blocks with varying gasUsed produce a precise
+    deterministic baseFee sequence; same input three times
+    produces the same output (no nondeterminism).
+  * **Boundary**: `gasUsed = target` produces unchanged
+    baseFee across multiple test values (123_456_789) and
+    multiple gasLimits (30M / 60M).
+
+The probe drives live geth symbols: `eip1559.CalcBaseFee`,
+`params.DefaultBaseFeeChangeDenominator`,
+`params.DefaultElasticityMultiplier`,
+`params.InitialBaseFee`, `params.MainnetChainConfig`,
+`params.ChainConfig.BaseFeeChangeDenominator`,
+`params.ChainConfig.ElasticityMultiplier`,
+`params.ChainConfig.LondonBlock`, `types.Header`. Drift in
+any of them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 23 corner cases including the priority
+F2.1 min-of-1 floor anchor (the subtle behavior that
+distinguishes correct vs naive implementations) and the
+F1.3/F1.4 max-step anchors (±12.5% boundary).
+
+EIP-1559 has been mainnet-active since London (August
+2021), making this **the most-tested gas calculation in
+the entire EVM**. A divergence would manifest on every
+post-London block. Cross-cuts items #114 (gasUsed input),
+#136 (per-tx blob fee — separate burn destination),
+#139 (cold/warm constants).
