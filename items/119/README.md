@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [100, 101, 109, 110, 111, 113, 117]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -609,3 +609,123 @@ Recommendations for follow-up (out of scope):
 5. **System-call gas accounting at block level**.
 6. **Block header field fork-gating** for
    `withdrawalsRoot` (per #108 audit class).
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_sighash.go`. The
+probe drives geth's live `SetCodeAuthorization.SigHash()`,
+`PragueSigner.Hash(tx)`, `PragueSigner.Sender`,
+`SignSetCode`, `SignNewTx`, `crypto.Keccak256`, and
+`crypto.S256()` against a hand-rolled canonical re-impl:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/119/probe/check_sighash.go
+
+[H2, H3, H4] auth.SigHash matches canonical re-impl across
+             8 (chain_id, address, nonce) tuples:
+  chainID=1, 1, 1 (deadbeef nonce), 0 (universal),
+  0+zero-addr, u8 chain_id + large nonce, huge chain_id,
+  addr-with-leading-zeros — all match canonical.
+
+[T3.1 priority] MAGIC inside RLP list → DIFFERENT hash
+  canonical 0x3580c2fb… vs misplaced 0xb8f470f0…
+  (confirms MAGIC is prepended outside the list)
+
+[T3.2] using 0x04 prefix instead of 0x05 → DIFFERENT hash
+  (locks in MAGIC = 0x05, not 0x04)
+
+[H1, H5] tx sigHash matches canonical re-impl
+  (10 fields, sig components excluded)
+
+[T1.2 priority] sign auth with real key →
+                Authority() recovers expected signer
+                ✓ auth.SigHash() == canonical
+
+[T2.1 priority] universal auth (chain_id=0) recovers
+                expected signer; sigHash matches canonical
+
+[T1.1 priority] sign type-4 tx with real key →
+                PragueSigner.Sender recovers expected signer
+
+[H6 cross-check] high-s twin auth rejected at Authority()
+                 (per #110)
+
+[H4 explicit] preimage[0] = 0x05 raw byte; not RLP-wrapped
+[H5 explicit] preimage RLP body decodes as 10-field list
+
+Done. Checks: 22  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Auth sigHash byte-equality across 8 tuples** vs an
+    independent canonical `keccak256(0x05 || RLP([cid, addr,
+    nonce]))` re-implementation. Any drift in field order,
+    MAGIC value, MAGIC placement, or RLP encoding breaks
+    byte-equality.
+  * **MAGIC placement (T3.1)**: a hand-built misplaced
+    encoding (MAGIC inside a 4-field RLP list:
+    `[0x05, cid, addr, nonce]`) produces a *different* hash
+    (`0xb8f470f0…`) than the canonical
+    `keccak256(0x05 || RLP([cid, addr, nonce]))`
+    (`0x3580c2fb…`). Empirically anchors the
+    "MAGIC outside the RLP list" rule.
+  * **MAGIC value (T3.2)**: using `0x04` as the auth-sigHash
+    prefix produces a different hash than `0x05`. This locks
+    in `MAGIC = 0x05` as the spec value (not `0x04` which is
+    the type-4 tx prefix).
+  * **Tx sigHash byte-equality**: geth's
+    `PragueSigner.Hash(tx)` matches a hand-rolled
+    `keccak256(0x04 || RLP(10 fields))` re-impl byte-for-byte.
+  * **Tx field count (H5 explicit)**: the preimage RLP body
+    decodes as a 10-field list — confirming signature
+    components `(y_parity, r, s)` are excluded.
+  * **Sign-and-recover round-trip (T1.1, T1.2)**: a real
+    secp256k1 key signs both an auth tuple (recovered via
+    `Authority()`) and a type-4 tx (recovered via
+    `PragueSigner.Sender`); both recover the expected
+    address.
+  * **Universal chain_id (T2.1)**: an auth with
+    `chain_id = 0` recovers the same signer; the sigHash
+    matches `keccak256(0x05 || RLP([0, addr, nonce]))` —
+    cross-cuts item #100.
+  * **Cross-cut with #110 (H6)**: the high-s twin auth
+    (parity-flipped, s ← n-s) is rejected at `Authority()`
+    with `ErrInvalidSig` — empirically anchors the low-s
+    rule integration with sigHash recovery.
+  * **MAGIC byte placement (H4 explicit)**: the preimage's
+    byte 0 is `0x05` directly (a raw single byte), and
+    `rlp.EncodeToBytes(uint8(5)) == [0x05]` confirms that
+    the raw-byte form is bytewise identical to the
+    1-byte-as-RLP form — but list positioning differs (so
+    the hash differs).
+
+The probe drives live geth symbols:
+`types.SetCodeAuthorization`,
+`types.SetCodeAuthorization.SigHash`,
+`types.SetCodeAuthorization.Authority`,
+`types.SignSetCode`, `types.SignNewTx`, `types.PragueSigner`,
+`types.PragueSigner.Hash`, `types.PragueSigner.Sender`,
+`types.NewPragueSigner`, `types.SetCodeTx`,
+`crypto.Keccak256`, `crypto.S256`,
+`crypto.PubkeyToAddress`. Drift in any of them at vendor
+bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side with byte-equality across both auth and tx
+sigHash paths, plus the MAGIC-placement and MAGIC-value
+negative tests. The other five clients are
+source-code-reviewed via the cross-reference table for
+shared `prefixedRlpHash`-equivalent helper, MAGIC named
+constant, 10-field tx sigHash list, and 3-field auth
+sigHash list.
+
+Combined with #100 (universal chain_id), #101 (self-
+delegation nonce), #109 (empty auth list rejection), #110
+(low-s rule), #111 (y_parity ∈ {0, 1}), and #113 (multi-
+auth cascade), this completes the **EIP-7702
+signature/recovery audit subsystem at Prague** with full
+empirical anchoring.

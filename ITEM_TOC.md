@@ -125,7 +125,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#116](items/116/) | Log entry RLP encoding `[address, topics[], data]` at Prague | final |
 | [#117](items/117/) | Transactions trie RLP encoding for typed transactions at Prague | final |
 | [#118](items/118/) | Withdrawals trie RLP encoding (EIP-4895) at Prague | final |
-| [#119](items/119/) | EIP-7702 transaction sigHash + authorization sigHash at Prague | source-code-reviewed |
+| [#119](items/119/) | EIP-7702 transaction sigHash + authorization sigHash at Prague | final |
 | [#120](items/120/) | System-call gas accounting at block level at Prague | source-code-reviewed |
 | [#121](items/121/) | Block header `withdrawalsRoot` fork-gating at Prague | fuzzed |
 | [#122](items/122/) | Block header `parentBeaconBlockRoot` fork-gating at Prague | fuzzed |
