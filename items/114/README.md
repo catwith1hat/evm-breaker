@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [87, 93]
 eips: [EIP-3529, EIP-7623]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -542,3 +542,84 @@ Recommendations for follow-up (out of scope):
    30M budget; does refund propagate to block-level?
 3. **Receipt RLP encoding for typed transactions** — does
    each client include the type prefix uniformly?
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_gas_used_formula.go`. The probe drives geth's
+live `core.FloorDataGas` and `params.RefundQuotientEIP3529`
+against the spec-mandated formula
+`gasUsed = max(floor, gasSpent - refund)`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/114/probe/check_gas_used_formula.go
+
+[precondition]
+  PASS  RefundQuotientEIP3529 = 5
+  PASS  legacy RefundQuotient = 2
+
+[floor] core.FloorDataGas vs hand-calc
+  PASS  floor(nil) = TxGas = 21000
+  PASS  floor(100 nz bytes) = 25000
+  PASS  floor(1024 nz bytes) = 61960
+  PASS  floor(50 zero + 50 nz) = 23500
+
+[T1.1] canonical 21000-gas tx → 21000
+[T1.2] refund < spent/5 → applied fully (95000)
+[T1.3] refund > spent/5 → capped at spent/5 (80000)
+[T1.4] floor binds (calldata-heavy, low spent → 25000)
+[T2.1] priority: calldata-heavy with full refund cap
+       1024 bytes data, spent=70_000, refund=15_000:
+       cap=14_000, post-refund=56_000, floor=61_960 → gasUsed=61_960
+       and: spent=50_000, no refund, floor=61_960 → gasUsed=61_960
+[T2.2] boundary spent-refund == floor exactly → floor
+[T2.3] cumulativeGasUsed across 5 txs:
+       21000 + 50000 + 80000 + 25000 + 61960 = 237960
+
+[invariant] refund applied BEFORE floor — order matters
+  spec   max(floor, spent-refund) = max(25000, 17000) = 25000
+  wrong  max(floor, spent) - refund = max(25000, 22000) - 5000 = 20000
+  Different! Order verified.
+
+[exhaustive] refund cap = gasSpent / 5 exactly
+  spent ∈ {21000, 50000, 100000, 250000, 1000000} all match.
+
+Done. Checks: 25  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Floor formula precision**: 4 sample inputs verify
+    `core.FloorDataGas` matches the hand-calculated formula
+    `TxGas + (nz * TxTokenPerNonZeroByte + z) * TxCostFloorPerToken`
+    (with `TxTokenPerNonZeroByte = 4`, `TxCostFloorPerToken = 10`,
+    `TxGas = 21000`). 100 nz bytes → 21000 + 100·4·10 = 25000.
+    1024 nz bytes → 21000 + 1024·4·10 = 61960. 50 zero + 50 nz →
+    21000 + (200 + 50)·10 = 23500.
+  * **Order-matters invariant**: the probe constructs a
+    counter-example where the spec order
+    `max(floor, spent - refund)` and the wrong order
+    `max(floor, spent) - refund` produce different results
+    (25000 vs 20000) — empirically anchoring the
+    "refund first, then floor" requirement from the
+    cross-reference table.
+  * **Refund cap precision**: 5 spent values verify
+    `cap = spent / 5` (integer division) exactly across the
+    domain.
+  * **Cumulative accumulation**: 5 txs of varying shapes
+    sum to 237960 (= 21000 + 50000 + 80000 + 25000 + 61960),
+    with each individual `gasUsed` value verified
+    independently.
+
+The probe drives geth's live `core.FloorDataGas` (the
+EIP-7623 floor function) and `params.RefundQuotientEIP3529`
+constant — drift in either at vendor bumps would break the
+probe immediately. Status promoted to `final`.
+
+Hypothesis-disconfirmed conclusion (uniform-strict across
+all six clients) holds with empirical anchoring on the
+geth side; the other five clients are source-code-reviewed
+via the cross-reference table for refund cap, floor
+enforcement, ordering, and cumulative accumulation.
