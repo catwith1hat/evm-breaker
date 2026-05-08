@@ -82,7 +82,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#73](items/073/) | MLOAD / MSTORE / MSTORE8 at Prague/Osaka — six-client memory primitives | final |
 | [#74](items/074/) | JUMP / JUMPI / JUMPDEST / PC / GAS at Prague/Osaka — six-client control-flow primitives | final |
 | [#75](items/075/) | RETURN / REVERT / STOP / INVALID at Prague/Osaka — six-client frame-exit primitives | final |
-| [#76](items/076/) | SHL / SHR / SAR / BYTE / SIGNEXTEND at Prague/Osaka — six-client bitwise-shift band | source-code-reviewed |
+| [#76](items/076/) | SHL / SHR / SAR / BYTE / SIGNEXTEND at Prague/Osaka — six-client bitwise-shift band | final |
 | [#77](items/077/) | ADD / SUB / MUL / DIV / SDIV / MOD / SMOD / ADDMOD / MULMOD at Prague/Osaka — six-client arithmetic band | source-code-reviewed |
 | [#78](items/078/) | LT / GT / SLT / SGT / EQ / ISZERO / AND / OR / XOR / NOT at Prague/Osaka — six-client comparison and bitwise-logic band | source-code-reviewed |
 | [#79](items/079/) | EXTCODESIZE / EXTCODEHASH / EXTCODECOPY on EIP-7702-delegated accounts at Prague/Osaka | source-code-reviewed |

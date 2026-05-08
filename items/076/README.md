@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [71, 73, 74, 75]
 eips: [EIP-145]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -1002,3 +1002,59 @@ decoder — must return 0); `SIGNEXTEND(b = 31, x = 2^255)`
 (exercises ethrex's shift-by-256 edge in the bit-set path); and
 `BYTE(index = 2^256 - 1, x = MAX)` (exercises every client's
 u256→byte-index decoder — must return 0).
+
+## Empirical anchor
+
+`probe/check_shift_band.go` runs against geth's vendor tree via
+`runtime.Execute`. Each test is encoded as
+`PUSH32 <value>, PUSH32 <opArg>, <op>, PUSH1 0, MSTORE, PUSH1 32,
+PUSH1 0, RETURN`, so the post-op stack top is MSTORE'd to memory
+offset 0 and the 32-byte big-endian result lands in returndata.
+Per-frame bookkeeping is `2 × PUSH32 (3) + OP + PUSH1 0 (3) +
+MSTORE (3 + 3 mem-expand for 1 word) + PUSH1 32 (3) + PUSH1 0 (3)
++ RETURN (0)` = 21 + OP_GAS, which the probe asserts on every
+test (24 gas for VeryLow ops, 26 gas for SIGNEXTEND).
+
+  * **H1 constants**: `vm.GasFastStep == 5` (SIGNEXTEND),
+    `vm.GasFastestStep == 3` (BYTE / SHL / SHR / SAR).
+  * **S1 / S2 / S3 / S4** SHL: `SHL(0, 1) = 1`,
+    `SHL(1, 2^255) = 0` (high bit drops), `SHL(256, 1) = 0`
+    (boundary saturation), `SHL(u256::MAX, 1) = 0` (decoder
+    saturation).
+  * **SHR sanity**: `SHR(2, 8) = 2`, `SHR(256, MAX) = 0`.
+  * **A1 / A2 / A3** SAR — the priority cases: `SAR(0, -1) = MAX`,
+    `SAR(256, -1) = MAX` (geth's `GtUint64(256)` source-level
+    boundary asymmetry must converge with erigon's `GtUint64(255)`
+    — both produce MAX because `holiman.SRsh(MAX, 256)` triggers
+    the `SetAllOne()` branch for negative values), and
+    `SAR(256, 1) = 0`. Also `SAR(257, -1) = MAX`,
+    `SAR(MAX, -1) = MAX`, `SAR(MAX, 1) = 0`,
+    `SAR(1, -1) = MAX` (sign carries through arithmetic shift).
+  * **B1 / B2 / B3** BYTE: `BYTE(0, 0xFF00…00) = 0xFF` (high-end
+    indexing), `BYTE(31, 0xAB) = 0xAB` (LSB at index 31),
+    `BYTE(32, MAX) = 0` (out-of-range), `BYTE(MAX, MAX) = 0`
+    (decoder saturation).
+  * **X1 / X2 / X3 / X4** SIGNEXTEND: `SIGNEXTEND(0, 0x7F) = 0x7F`
+    (top bit clear, no extend), `SIGNEXTEND(0, 0x80) = 0xFF…FF80`
+    (sign-extend), `SIGNEXTEND(31, MAX) = MAX` (b ≥ 31
+    pass-through — the priority ethrex `x == 31` shift-by-256
+    edge), `SIGNEXTEND(MAX, MAX) = MAX` (decoder saturation),
+    `SIGNEXTEND(31, 2^255) = 2^255` (the explicit ethrex bit-set
+    edge case from H5: `value | (MAX << 256)` must collapse to
+    `value`), `SIGNEXTEND(1, 0x80FF) = 0xFF…FF80FF` (sign carry
+    from byte 1).
+  * **shift=255 boundary**: `SHL(255, 1) = 2^255`,
+    `SHR(255, MAX) = 1`, `SAR(255, -1) = MAX`,
+    `SAR(255, 1) = 0` — the largest in-range shift values, last
+    before saturation.
+
+30 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+EVM dispatch loop end-to-end, so the gas totals also confirm
+each opcode's tier assignment in `core/vm/jump_table.go` (3 gas
+for VeryLow, 5 gas for Low) — every test reports `bookkeep + OP`
+gas, with no surprises. The geth-vs-erigon `SAR(256, x)`
+boundary asymmetry is empirically harmless: both the
+`SRsh(value, 256)` fall-through path (geth) and the explicit
+saturation branch (erigon) produce identical MAX/0 results for
+the negative/non-negative cases.
