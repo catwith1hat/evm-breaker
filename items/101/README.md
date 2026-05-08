@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 82, 91, 93, 100]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -681,3 +681,98 @@ Recommendations for follow-up (out of scope):
    `[auth(N+1), auth(N+2), auth(N+3)]` for the same
    self-authority would lock in the multi-auth cascade
    semantics across clients.
+
+## Empirical anchor
+
+`probe/check_self_delegation_nonce.go` faithfully replicates
+geth's pre-execution flow at
+`core/state_transition.go:520-660`:
+
+```go
+// 1. Tx-level nonce bump (line 524 / probe equivalent: SetNonce(E, N+1))
+// 2. Per-auth processing in the loop:
+//      if state.GetNonce(authority) == auth.Nonce {
+//          if auth.Address == 0x0 { SetCode(authority, nil); }
+//          else { SetCode(authority, AddressToDelegation(auth.Address)); }
+//          SetNonce(authority, auth.Nonce + 1);
+//      } else { skip silently }
+```
+
+The probe pre-populates a `state.StateDB` with E (the
+tx.origin / authority for self-delegation) at nonce N=10,
+manually bumps E's nonce to N+1=11 (simulating the tx-level
+bump), constructs `types.SetCodeAuthorization` tuples with
+various nonce values (signed by E's private key), and applies
+each through the replicated geth flow.
+
+  * **T1.1 (priority)**: `auth.nonce = N+1` → ACCEPTED.
+    Post-state: `E.code = AddressToDelegation(T)` (23 bytes),
+    `E.nonce = N+2 = 12`. This is the canonical
+    spec-compliant case.
+  * **T1.2 (priority — bug-detection)**: `auth.nonce = N`
+    (pre-bump value) → REJECTED. Post-state: `E.code` empty
+    (no delegation), `E.nonce = N+1 = 11` (only tx-bump
+    applied). **A buggy client that processed auths BEFORE
+    the tx-level nonce bump would spuriously accept this
+    auth** — the post-state would diverge with E having a
+    delegation it shouldn't. Empirically, geth correctly
+    rejects.
+  * **T1.3**: `auth.nonce = N+2` (future) → REJECTED. Same
+    post-state as T1.2.
+  * **T2.1 (priority — cascade)**: 3 sequential self-auths
+    with nonces `[N+1, N+2, N+3]` to targets `[T, T2, T3]`.
+    Each auth is processed in turn:
+    - auth[0] sees `E.nonce = N+1 = 11` → matches → accepted;
+      E.code = designator(T); E.nonce → N+2 = 12.
+    - auth[1] sees `E.nonce = N+2 = 12` → matches → accepted;
+      E.code = designator(T2); E.nonce → N+3 = 13.
+    - auth[2] sees `E.nonce = N+3 = 13` → matches → accepted;
+      E.code = designator(T3); E.nonce → N+4 = 14.
+    Final state: `E.code = designator(T3)` (last-success
+    wins), `E.nonce = N+4 = 14`. Confirms the per-iteration
+    fresh-read property — each auth's nonce check sees the
+    cumulative effect of prior successful auths.
+  * **T2.2**: middle auth has wrong nonce (`auth.nonce = 999`
+    when E's current nonce is 12). First and third auths
+    accepted; middle skipped silently. Final: `E.nonce =
+    N+3 = 13` (only 2 successful bumps), `E.code =
+    designator(T3)`.
+  * **T3.2**: self-delegation to zero-address (delegation
+    clear) with `auth.nonce = N+1`. Pre-state: E already has
+    a designator. Post: `E.code = empty`, `E.nonce = N+2`.
+    Confirms the EIP-7702 §7 zero-address-clear path.
+  * **N1.1 (control — non-self delegation)**: A different
+    account A (not tx.origin) signs an auth with
+    `auth.nonce = M` (A's pre-tx nonce, NO tx-bump for A).
+    Accepted. Post-state: `A.nonce = M+1`, `E.nonce =
+    N+1` (unchanged — E didn't sign anything),
+    `A.code = designator(T)`. Confirms that the tx-level
+    nonce bump applies ONLY to tx.origin; non-self
+    authorities use their natural account nonce.
+
+27 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe replicates
+the audit-cited geth flow byte-for-byte (using
+`state.StateDB` + `types.SetCodeAuthorization` + `Authority()`
++ `AddressToDelegation` — all public APIs), so every
+observation is byte-equivalent to what geth's
+`applyAuthorization` would compute on the same inputs. The
+T1.2 priority case is the load-bearing bug-detection probe:
+a client that processed auths before the tx-level nonce
+bump would pass `auth.nonce = N` (the pre-bump value); geth's
+correct ordering rejects it (the rejection is empirically
+witnessed by `accepted = false` and `E.code = empty,
+E.nonce = N+1` post-state).
+
+The remaining five clients implement the same ordering via
+different idioms (besu's `incrementNonce` before
+`CodeDelegationProcessor.process`, erigon's
+`SetNonce(msg.From, nonce+1)` before `verifyAuthorities`,
+revm's `validate_against_state_and_deduct_caller` →
+`apply_eip7702_auth_list`, ethrex's `default_hook`
+`increment_account_nonce(sender)` →
+`eip7702_set_access_code`, nethermind's `IncrementNonce` in
+the validation chain → `ProcessDelegations`); each is
+documented in the Findings section. The geth-only run
+empirically validates the canonical pivot point; cross-client
+equivalence follows from source-only audit.

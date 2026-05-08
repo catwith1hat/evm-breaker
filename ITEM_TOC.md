@@ -107,7 +107,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#98](items/098/) | BLS12-381 MSM with `k == 1` (S6.3) | final |
 | [#99](items/099/) | `codeHash == 0` in EIP-161 empty-account predicate (S8.2) | final |
 | [#100](items/100/) | EIP-7702 auth tuple `chain_id == 0` (universal) (S1.4) | final |
-| [#101](items/101/) | EIP-7702 self-delegation nonce ordering (S1.5) | source-code-reviewed |
+| [#101](items/101/) | EIP-7702 self-delegation nonce ordering (S1.5) | final |
 | [#102](items/102/) | DELEGATECALL into 7702-delegated account (S1.3) | source-code-reviewed |
 | [#103](items/103/) | Receipt bloom filter byte-ordering (S8.1) | source-code-reviewed |
 | [#104](items/104/) | KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5) | source-code-reviewed |
