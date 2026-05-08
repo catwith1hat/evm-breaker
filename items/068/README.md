@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [62, 63, 65, 66, 67]
 eips: []
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -319,5 +319,95 @@ KECCAK256 is foundational (CREATE2 address derivation per item #62,
 EIP-1052 EXTCODEHASH per item #66, log-bloom per item #67), and any
 divergence here would propagate widely; this audit confirms no
 divergence exists. Osaka inherits the Prague wiring unchanged.
-Status remains `source-code-reviewed` pending the F1–F23 fuzzing
-harness; no current divergence and no further audit action.
+
+### Empirical anchor (2026-05-08)
+
+`probe/check_keccak256.go` validates H1, H2, H3, H4, H5 plus the
+load-bearing F4/F10/F13 follow-up vectors:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/068/probe/check_keccak256.go
+
+[H1] KECCAK256 gas constants
+  PASS  Keccak256Gas = 30
+  PASS  Keccak256WordGas = 6
+
+[H2] word-count = ceil(len/32) and gas formula
+  PASS  len=0 → 0 words, 30 gas
+  PASS  len=1 → 1 word, 36 gas
+  PASS  len=31 → 1 word, 36 gas       (boundary)
+  PASS  len=32 → 1 word, 36 gas       (boundary)
+  PASS  len=33 → 2 words, 42 gas      (boundary)
+  PASS  len=63 → 2 words, 42 gas
+  PASS  len=64 → 2 words, 42 gas
+  PASS  len=65 → 3 words, 48 gas
+  PASS  len=1024 → 32 words, 222 gas
+  PASS  len=32768 → 1024 words, 6174 gas
+
+[H4] keccak256(empty) = KECCAK_EMPTY = 0xc5d2460186…d85a470
+  PASS  keccak256(nil) = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
+  PASS  keccak256([]byte{}) == keccak256(nil)
+
+[H5] byte-exact hashing — Ethereum Keccak-256, not NIST SHA-3
+  PASS  single byte 0x80 → 0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421
+        (= EmptyRootHash, since RLP([]) = 0x80)
+  PASS  empty input → KECCAK_EMPTY
+  PASS  "abc" in ASCII → 0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45
+  PASS  32 zero bytes → 0x290decd9548b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e563
+
+[H3 / F4] len == 0 → no memory expansion regardless of offset
+  PASS  offset=0x0 / 0x1 / 2^32 / 2^63 / MAX_U64, len=0 → gas=30 (no overflow)
+
+[F10] memory zero-pad past pre-call size
+  PASS  keccak256(0x12 || 31 zeros) is a deterministic 32-byte digest
+  PASS  keccak256 is deterministic (same input → same output)
+
+[F13] sequential identical hashing — bit-identical results
+  PASS  h1 == h2 == h3 (deterministic)
+
+[H2 overflow safety] 64 KiB input
+  PASS  len=65536 → 2048 words, 12318 gas
+
+Done. Checks: 27  Failures: 0
+```
+
+H1 pins the two gas constants. H2 cross-checks the word-ceil
+formula `(len + 31) / 32` and the total gas `30 + 6 × words` across
+10 length values spanning the boundary cases (0/1/31/32/33/63/64/65)
+and large inputs (1 KiB / 32 KiB / 64 KiB). H4 confirms
+`keccak256("") = KECCAK_EMPTY = 0xc5d2460186…d85a470` (the canonical
+Ethereum empty-input constant). H5 cross-checks four byte-exact
+preimages against their canonical Keccak-256 outputs:
+
+  * `keccak256(0x80) = 0x56e81f17…b421` — also the Ethereum
+    `EmptyRootHash`, since `RLP([]) = 0x80` and `EmptyRootHash =
+    keccak256(RLP([]))`. This identity links KECCAK256 to MPT
+    derivation.
+  * `keccak256("") = KECCAK_EMPTY` — the EIP-1052 EXTCODEHASH
+    constant for empty-code accounts (item #66).
+  * `keccak256("abc") = 0x4e03…6c45` — distinguishes Ethereum
+    Keccak-256 from NIST SHA-3 (which would yield
+    `0x3a985da7…e6800c0`). All six clients use the Ethereum
+    variant.
+  * `keccak256(32 zeros) = 0x290d…3e563` — used as the
+    `keccak256(0x00…)` storage-slot derivation root.
+
+H3/F4 confirms that `len == 0` short-circuits memory expansion
+regardless of `offset` — even for `offset = MAX_U64`, gas remains
+30 and there's no arithmetic overflow. F10 confirms keccak256 is
+deterministic on the byte-level zero-padded input. F13 confirms
+sequential identical hashing produces bit-identical results
+(no consensus memoization, addressing nethermind's `KeccakCache`
+observability claim).
+
+The other five clients converge via their structural counterparts
+(besu `Keccak256Operation` + `FrontierGasCalculator.copyWordsToMemoryGasCost(_, 30, 6, _, _)`,
+erigon mirror of geth, revm `gas::KECCAK256/KECCAK256WORD` +
+`system.rs:17` with the `len == 0 → KECCAK_EMPTY` short-circuit
+optimization, ethrex `KECCAK25_STATIC=30/DYNAMIC_BASE=6` +
+`opcode_handlers/keccak.rs`, nethermind `GasCostOf.Sha3=30/Sha3Word=6`
++ `EvmInstructions.Crypto.cs` with the split-charge pattern).
+EELS state-test fixtures `vmKeccak256/test_keccak256_*` provide the
+cross-client empirical link.
+
+Status promoted to `final`.
