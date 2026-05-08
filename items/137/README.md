@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [93, 133, 135]
 eips: [EIP-2929, EIP-2930]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -378,3 +378,95 @@ intrinsic-gas additions. No code changes warranted. F1.1 (1
 address + 5 keys, 11 900 gas) gives the simplest cross-client
 verification target; F2.3 (duplicate address with different keys)
 exercises the no-deduplication-at-intrinsic-time rule.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_access_list_gas.go`.
+The probe drives geth's live `params.TxAccessListAddressGas`,
+`params.TxAccessListStorageKeyGas`, `types.AccessList.StorageKeys`,
+and `core.IntrinsicGas` across boundary access-list shapes:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/137/probe/check_access_list_gas.go
+
+[H1, H2] TxAccessListAddressGas=2400; TxAccessListStorageKeyGas=1900
+
+[F1.3] empty access list → 0 adder (= 21000 TxGas only)
+[F1.1 priority] 1 address + 5 keys → +11_900 (= 1×2400 + 5×1900)
+[F1.2] 10 addresses × 5 keys → +119_000 (= 24_000 + 95_000)
+[F2.2] 1 address + 0 keys → +2400 (per-address always charged)
+[F2.3 priority] same address twice (no dedup) → 2 addresses charged
+[F2.1 priority] 1000 addresses × 100 keys = 100_000 keys
+                → +192_400_000 (= 2_400_000 + 190_000_000)
+
+[H4 deltas]
+  Δ(add 1 key)  = 1900
+  Δ(add 1 addr) = 2400
+
+[F3.1] IntrinsicGas is tx-type-agnostic (same access list →
+       same gas regardless of wrapping type)
+
+[identity] empty list and nil list both = 21000 (baseline)
+[arithmetic] address cost - storage cost = 500
+
+Done. Checks: 23  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1 + H2 constants** verified directly against geth's
+    `params` package: `TxAccessListAddressGas = 2400`,
+    `TxAccessListStorageKeyGas = 1900`. Drift in either
+    constant breaks the probe immediately.
+  * **F1.1 priority anchor** (1 address + 5 keys → 11_900):
+    canonical example matches the audit's spec-example
+    formula exactly.
+  * **F1.2 anchor** (10 addresses × 5 keys = 119_000):
+    multi-row scaling verified.
+  * **F2.1 stress** (1000 addresses × 100 keys = 192_400_000
+    gas): no-overflow for large access lists; uint64 arithmetic
+    handles canonical inputs without saturation.
+  * **F2.2 per-address-always-charged**: 1 address with 0
+    keys still costs 2400 — confirms the `(address, [])`
+    entry is not free.
+  * **F2.3 priority no-dedup**: same address listed twice
+    with different keys is charged twice (2 × 2400 + 5 ×
+    1900 = 14_300 adder). Empirically anchors the
+    no-deduplication-at-intrinsic-time rule. The dedup
+    happens only at EIP-2929 access-set semantics
+    (idempotent re-warming), not at the gas charge.
+  * **H4 delta verification**: `Δ(adding 1 key) = 1900` and
+    `Δ(adding 1 address) = 2400` empirically witness the
+    per-component contributions.
+  * **`AccessList.StorageKeys()` flattening verified** at
+    every shape: 0, 5, 50, 100_000.
+  * **F3.1 tx-type agnosticism**: `IntrinsicGas` signature
+    has no tx-type parameter — same access list →
+    same gas regardless of which typed wrapper carries it.
+  * **Identity**: nil and empty access lists both give
+    21000 = TxGas baseline.
+  * **Arithmetic identity**: `address_cost − storage_key_cost
+    = 500` (a known cross-fork constant).
+
+The probe drives live geth symbols:
+`params.TxAccessListAddressGas`,
+`params.TxAccessListStorageKeyGas`, `params.TxGas`,
+`types.AccessList`, `types.AccessTuple`,
+`types.AccessList.StorageKeys`, `core.IntrinsicGas`,
+`common.HexToAddress`, `common.BigToAddress`. Drift in any
+of them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 23 corner cases including the no-dedup F2.3
+anchor and the 1000×100 stress test. The other five
+clients are source-code-reviewed via the cross-reference
+table for constants, formula, and iteration shape.
+
+EIP-2930 has been mainnet-active since Berlin (April 2021),
+so this is a mature subsystem with widely-shared test
+vectors. The "uniform across all six clients" pattern
+matches the BLS12-381 (#94/#98/#129–#132), sigHash
+(#119/#126/#128), and EIP-3860 (#134) audit families.
