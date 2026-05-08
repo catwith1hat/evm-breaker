@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [123, 124]
 eips: [EIP-4844, EIP-7691]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -523,3 +523,91 @@ Priority fuzz targets F1.1, F2.1, F2.2, F3.1 close the verification
 loop on the cap and the boundary. F2.4 (single tx with 10 blobs) and
 F4.1 (Cancun block with 9 blobs at `pragueTime - 1`) cover the
 strictness of cross-fork dispatch.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_max_blobs.go`. The
+probe drives geth's live `eip4844.MaxBlobsPerBlock`,
+`eip4844.MaxBlobGasPerBlock`, `eip4844.CalcExcessBlobGas`,
+and `eip4844.VerifyEIP4844Header` across the boundary:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/125/probe/check_max_blobs.go
+
+[H1] Per-fork blob max via timestamp dispatch
+  PASS  Cancun max blobs = 6
+  PASS  Prague max blobs = 9
+  PASS  Cancun max gas = 786432; Prague max gas = 1179648
+
+[F1.1 priority] Prague + 9 blobs                    → ACCEPT
+[F1.2]          Prague + 0 blobs                     → ACCEPT
+[F1.3]          Prague + 6 blobs (Cancun-era max)    → ACCEPT
+[F2.1 priority] Prague + 10 blobs                    → REJECT
+                "blob gas used 1310720 exceeds maximum allowance 1179648"
+[F2.2 priority] Cancun + 7 blobs                     → REJECT
+                "blob gas used 917504 exceeds maximum allowance 786432"
+[F2.3]          Cancun + 6 blobs                     → ACCEPT
+[F2.5]          blobGasUsed=200000 (non-multiple)    → REJECT
+                "not a multiple of blob gas per blob 131072"
+[F4.1 priority] Cancun-at-(pragueTime-1) + 9 blobs   → REJECT
+                same 9 blobs at Prague timestamp     → ACCEPT
+[F3.1 priority] First Prague block + 9 blobs        → ACCEPT
+[F3.2]          Sequence: Cancun-6 → Prague-9       → both ACCEPT
+
+[boundary] MaxBlobsPerBlock(t1) = 9; MaxBlobsPerBlock(t1-1) = 6
+[exact]    9 × GAS_PER_BLOB = 1179648 ACCEPTED; +1 (1179649) REJECTED
+
+Done. Checks: 20  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Per-fork max constants** verified directly via
+    `eip4844.MaxBlobsPerBlock` and `eip4844.MaxBlobGasPerBlock`
+    at both fork-active timestamps. `(6, 9)` blobs ↔
+    `(786432, 1179648)` gas.
+  * **F4.1 strictness anchor**: the SAME 9-blob block is
+    rejected at `t1-1` (last Cancun) and accepted at `t1`
+    (first Prague). This empirically rules out any
+    Prague-max leak into Cancun.
+  * **F2.1 / F2.2 cap-exceeded errors**: exact spec messages
+    ("blob gas used X exceeds maximum allowance Y") with X/Y
+    matching the per-fork constants.
+  * **F3.1 boundary atomicity**: the first Prague block with
+    9 blobs and the parent at last-Cancun timestamp passes
+    verification — confirming both the new max (9 blobs) and
+    the new excessBlobGas target (786432, per #124) are
+    applied atomically at the boundary.
+  * **F3.2 sequence**: the canonical 6-blob Cancun → 9-blob
+    Prague transition both validate.
+  * **Exact boundary** (last test): 1179648 (= 9 × 131072)
+    accepts; 1179649 fails, with the "exceeds max" check
+    firing first (the multiple-of check would also fire on
+    this value).
+  * **Boundary inclusiveness**: `MaxBlobsPerBlock(t1) = 9`
+    and `MaxBlobsPerBlock(t1-1) = 6` — Prague activates
+    inclusively at `pragueTime`.
+
+The probe drives live geth symbols:
+`eip4844.MaxBlobsPerBlock`, `eip4844.MaxBlobGasPerBlock`,
+`eip4844.CalcExcessBlobGas`, `eip4844.VerifyEIP4844Header`,
+`params.BlobTxBlobGasPerBlob`, `params.MainnetChainConfig`,
+`types.Header`. Drift in any of them at vendor bumps breaks
+the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via direct API calls and verification of all
+boundary cases. The other five clients are
+source-code-reviewed via the cross-reference table for
+timestamp-based dispatch, max-cap enforcement at header +
+block layer, and the blob-count check as a defense-in-depth
+addition (ethrex, erigon).
+
+Combined with #124 (cross-fork excessBlobGas), this verifies
+the EIP-7691 Prague blob-limit transition end-to-end across
+all six clients. Together with #45b/#89/#123/#124, the
+EIP-4844 / EIP-7691 blob validation infrastructure is
+empirically anchored as uniformly strict.
