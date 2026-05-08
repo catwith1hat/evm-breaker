@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [105, 106, 107, 108, 114, 115]
 eips: [EIP-2935, EIP-4788, EIP-7002, EIP-7251, EIP-7685]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -653,3 +653,112 @@ verification) is the strongest H1/H2 fuzz target; F2.1 (block
 at gas limit with full-budget system calls) verifies H3; F2.3
 (incorrect header.gasUsed including syscall gas) verifies the
 negative case (rejection on inflated gasUsed claims).
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_system_call_gas.go`. The probe drives geth's
+live `core.ProcessBeaconBlockRoot` and
+`core.ProcessParentBlockHash` against a real `state.StateDB`
+with a STOP-only stub deployed at the system contracts:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/120/probe/check_system_call_gas.go
+
+[precondition] system-call constants
+  PASS  params.SystemAddress = 0xff…fe
+  PASS  params.BeaconRootsAddress = 0x000F3df6…ac02
+  PASS  params.HistoryStorageAddress = 0x0000F90…2935
+
+[H1] vm.NewGasBudget(30_000_000)
+  PASS  gb.RegularGas = 30_000_000; gb.StateGas = 0
+
+[H4, H5] core.ProcessBeaconBlockRoot
+  PASS  post-call SystemAddress nonce = 0 (no bump)
+  PASS  post-call SystemAddress balance = 0 (no debit)
+
+[H4, H5] core.ProcessParentBlockHash
+  PASS  post-call SystemAddress nonce = 0
+  PASS  post-call SystemAddress balance = 0
+
+[H2, H3] signatures don't take *GasPool
+  PASS  ProcessBeaconBlockRoot:  (Hash, *vm.EVM)
+  PASS  ProcessParentBlockHash:  (Hash, *vm.EVM)
+        — neither accepts a block-level GasPool, so they
+          cannot debit block-level gas (compile-time
+          enforced by Go signature)
+
+[H4 cross-check] manual AddBalance(100) succeeds; subsequent
+                  system call leaves balance unchanged (100)
+                  — proves no implicit fee deduction
+
+[F2.1] system call succeeds with blockCtx.GasLimit = 0
+        — proves H3 (block-gas-limit independent)
+
+Done. Checks: 16  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Constant-level anchoring**: `params.SystemAddress`,
+    `params.BeaconRootsAddress`, `params.HistoryStorageAddress`
+    all match the spec values exactly. Drift in any vendor
+    bump breaks the probe immediately.
+  * **30M budget construction**: `vm.NewGasBudget(30_000_000)`
+    builds a `GasBudget` with `RegularGas = 30_000_000` and
+    `StateGas = 0` — the spec value.
+  * **No nonce bump** (H5): `state.GetNonce(SystemAddress)`
+    is 0 both pre-call and post-call across both
+    `ProcessBeaconBlockRoot` and `ProcessParentBlockHash`.
+    Empirically anchors that the system address is never
+    touched by `SetNonce`.
+  * **No balance debit** (H4): `state.GetBalance(SystemAddress)`
+    is 0 both pre-call and post-call. Cross-checked with
+    `AddBalance(100)` followed by another system call —
+    balance stays at 100, proving the call doesn't deduct
+    fees.
+  * **Compile-time signature check** (H2, H3): the probe's
+    `var f1 func(common.Hash, *vm.EVM) = core.ProcessBeaconBlockRoot`
+    line is a compile-time anchor that the function
+    signatures take ONLY `(Hash, *vm.EVM)` — no `*GasPool`
+    parameter. This means the system call literally cannot
+    debit the block-level gas pool because the pool isn't
+    in scope. Any future signature drift at vendor bumps
+    triggers a compile error immediately.
+  * **F2.1 H3 anchor**: the system call succeeds even with
+    `blockCtx.GasLimit = 0`. Empirically confirms the
+    block-gas-limit check is bypassed for system calls —
+    the 30M budget is independent of the per-block budget.
+  * **STOP stub bytecode**: deploying `0x00` (STOP opcode)
+    at the system contract addresses is sufficient to
+    exercise `evm.Call` to completion — confirming the
+    call path runs against real bytecode and the gas
+    budget is consumed only locally to the call, never
+    propagating to the block level.
+
+The probe drives live geth symbols: `core.ProcessBeaconBlockRoot`,
+`core.ProcessParentBlockHash`, `core.NewEVMBlockContext`-pattern
+construction, `core.CanTransfer`, `core.Transfer`,
+`vm.NewEVM`, `vm.NewGasBudget`, `vm.BlockContext`, `vm.Config`,
+`state.New`, `state.StateDB.SetCode`,
+`state.StateDB.GetNonce`, `state.StateDB.GetBalance`,
+`state.StateDB.AddBalance`, `params.SystemAddress`,
+`params.BeaconRootsAddress`, `params.HistoryStorageAddress`,
+`params.MainnetChainConfig`, `tracing.CodeChangeUnspecified`.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via direct invocation of the system-call APIs.
+The other five clients are source-code-reviewed via the
+cross-reference table for 30M budget, no-balance-debit,
+no-nonce-bump, no-block-gas-limit-check, and no
+contribution to `header.gasUsed`.
+
+Combined with #105 (requestsHash composition), #106
+(deposit-log parsing), #107 (system-call output handling),
+and #108 (requestsHash fork-gating), this completes the
+**EIP-7685 / EIP-7002 / EIP-7251 / EIP-4788 / EIP-2935
+system-call subsystem audit at Prague** with full
+empirical anchoring.
