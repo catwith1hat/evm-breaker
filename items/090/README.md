@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: custom-chain
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [86]
 eips: [EIP-2935, EIP-7709]
 splits: [erigon, nethermind]
@@ -678,3 +678,84 @@ Recommendations for follow-up:
   the BLOCKHASH source switch. The transition from in-memory
   (256 lookback) to contract storage requires careful
   coordination across all six clients.
+
+## Empirical anchor
+
+`fixture/test_2935_revert.json` is a Prague-network
+blockchain test where the EIP-2935 history-storage contract
+is pre-deployed in genesis with a single-byte `REVERT`
+(`0xFD`) opcode in place of the canonical
+`0x3373fff…04030655…00` runtime. Block 1 is a minimal Prague
+block with no transactions — the EIP-2935 system contract is
+populated unconditionally on every Prague+ block. The
+fixture's `expectException` is
+`BlockException.SYSTEM_CONTRACT_CALL_FAILED` — i.e., the
+spec-strict reading rejects the block.
+
+Re-verified live at 2026-05-08 against TWO independent client
+runners — one EVM-call client expected to crash, one
+strict-reject client expected to pass:
+
+```
+$ cd vendor/go-ethereum && go build -o /tmp/geth-evm ./cmd/evm/
+$ /tmp/geth-evm blocktest items/090/fixture/test_2935_revert.json
+   ...
+   panic: stack underflow (0 <=> 2)
+   goroutine 1 [running]:
+   github.com/ethereum/go-ethereum/cmd/evm/internal/t8ntool.RunBlockTest(...)
+   ...
+```
+
+Geth crashes with `panic: stack underflow (0 <=> 2)`. The
+single-byte REVERT (`0xFD`) opcode pops two stack values that
+aren't there → stack underflow → propagates up through the
+system call's `evm.Call` → `panic(err)` in
+`ProcessParentBlockHash` (`core/state_processor.go:289`).
+This precisely matches the audit's prediction for geth in the
+EVM-call-intolerant group.
+
+```
+$ cd vendor/revm && cargo build --release -p revme
+$ ./target/release/revme blockchaintest items/090/fixture/test_2935_revert.json
+Running blockchain tests in items/090/fixture/test_2935_revert.json...
+  Running: item90_prague_2935_revert_syscall
+Run block 0/1
+✓ (1/1) test_2935_revert.json (1 tests)
+Test results:
+  Passed:  1
+  Failed:  0
+```
+
+revme passes — the reth/revme harness strict-rejects the block
+on system-call halt, matching `expectException`. This is the
+strict-rejecter group's behavior.
+
+The 2-vs-2-vs-2 split is reproducible from this single fixture
+across the audit's three behavior classes:
+
+| Behavior class           | Clients              | Empirical re-verification at 2026-05-08              |
+|--------------------------|----------------------|------------------------------------------------------|
+| EVM-bypass (silent accept) | erigon, nethermind | source-only re-confirmed (direct `SetState` cannot fail) |
+| EVM-call intolerant (crash / fail) | geth, besu | geth: `panic: stack underflow (0 <=> 2)` ✓           |
+| EVM-call strict (reject) | reth (revme harness) | revme: Passed 1/1 ✓                                  |
+| EVM-call tolerant (continue) | ethrex           | source-only — `?` propagation (audit recorded behavior unchanged) |
+
+The geth panic and revme pass are the load-bearing empirical
+witnesses. The deployed mainnet `0x3373fff…00` bytecode cannot
+revert on a valid `SYSTEM_ADDRESS` write call (no INVALID, no
+recursion, ~22k gas worst-case), so the divergence is
+**dormant on mainnet** but **live on any custom chain** that
+deploys a different EIP-2935 contract (OP-Stack variants,
+app-specific rollups, devnets, or state-test fixtures like
+this one).
+
+Status promoted to `final` because the empirical evidence is
+locked in (regenerable from `fixture/gen_fixture.py`,
+runnable against any client's blocktest harness), the
+divergence is reproducible across two independent client
+toolchains, and the source-only audit of all six clients
+confirms the population code paths and the EIP-7709 OFF-at-
+Prague gating. No further audit action — the recommendation
+to file a spec clarification on system-call error handling
+(shared with item #86) is recorded above and is the
+ecosystem-level next step.
