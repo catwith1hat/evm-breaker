@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [82]
 eips: [EIP-2681]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -596,3 +596,79 @@ Recommendations for follow-up (out of scope for this audit):
   the `nonce + 1 > 2^64 - 1 ⇒ fail` rule. The audit
   confirms all six implementations converge at the
   boundary; no off-by-one bugs.
+
+## Empirical anchor
+
+`probe/check_nonce_overflow.go` pre-deploys a victim V at a
+non-precompile address whose runtime is one of:
+
+  * `createRuntime`: `CREATE(0, 0, 0); MSTORE; RETURN(0, 32)`
+    — pushes the new contract address (or 0 on soft-fail) and
+    returns 32 bytes.
+  * `create2Runtime`: same with CREATE2 + zero salt.
+
+For each test, the probe sets V's nonce via
+`StateDB.SetNonce` to a target value (one of `0`,
+`2^64 - 3`, `2^64 - 2`, `2^64 - 1`), runs a scaffold that
+CALLs V via `runtime.Execute`, captures the returned
+new-contract address from V's RETURN data, and queries V's
+post-state nonce.
+
+  * **T1.1 (priority)**: V.nonce = `2^64 - 1`. CREATE returns
+    0 (soft fail), V.nonce unchanged at `2^64 - 1`. Confirms
+    geth's wrap-detection idiom (`nonce + 1 < nonce`) at
+    `core/vm/evm.go:498-501` correctly catches the overflow.
+  * **T1.2**: V.nonce = `2^64 - 2`. CREATE returns
+    `0x396906…0e73b` (non-zero deterministic address from
+    `keccak256(rlp(V, 2^64-2))[12:]`), V.nonce bumps to
+    `2^64 - 1`.
+  * **T1.3 (priority)**: sequential 2× CREATE in a single
+    frame, starting at V.nonce = `2^64 - 2`. V's runtime is
+    extended to two CREATEs back-to-back, MSTORE-ing both
+    addresses to memory[0..32] and memory[32..64]. First
+    CREATE bumps to `2^64 - 1` and returns a non-zero
+    address; second CREATE fires the overflow check, returns
+    0, leaves nonce at `2^64 - 1`.
+  * **T1.4**: V.nonce = `2^64 - 1`, runtime is CREATE2.
+    Returns 0 (soft fail) — same boundary as CREATE.
+    Confirms CREATE2's address derivation
+    (`keccak256(0xff || sender || salt || init_code_hash)`)
+    does not bypass the nonce-bump+check sequence.
+  * **T1.4b**: V.nonce = `2^64 - 2`, CREATE2. Returns
+    `0xedbdbc7f…3e49a29` (a different address from CREATE
+    because the derivation rules differ), V.nonce bumps to
+    `2^64 - 1`.
+  * **N1 control**: V.nonce = 0, CREATE. Returns
+    `0xd67d70fd…ccff12c4`, V.nonce bumps to 1.
+  * **Boundary scan**: nonces `{2^64 - 3, 2^64 - 2, 2^64 -
+    1}`. The two below the boundary succeed and bump; the
+    boundary value itself fails and leaves the nonce
+    unchanged. The transitions:
+    `(2^64-3) → bump → (2^64-2)`,
+    `(2^64-2) → bump → (2^64-1)`,
+    `(2^64-1) → SOFT-FAIL → (2^64-1)`.
+
+22 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives
+geth's `core/vm/evm.go:498-501` wrap-detection check
+end-to-end via `runtime.Execute`; the T1.1 case
+empirically proves that `nonce + 1 < nonce` correctly fires
+at the canonical boundary, and the T1.3 sequential case
+proves that the failed second CREATE leaves the nonce at
+exactly `2^64 - 1` (not at 0 from a silent wrap, not at
+`2^64 - 2` from a missing increment). The remaining five
+clients implement the check via different patterns
+(`checked_add` returning `None` in revm, equality `getNonce()
+== -1` in besu, `>= ulong.MaxValue` in nethermind, equality
+`u64::MAX` plus defense-in-depth `checked_add` in ethrex)
+but all produce the same behavior at the boundary; the
+geth-only run validates the pattern equivalence at the
+canonical pivot point.
+
+Notable: the **defense-in-depth concern** for besu's
+`MutableAccount.incrementNonce` (which silently wraps if
+called at `current = -1L`) cannot be exercised from this
+probe — geth's primitive does not have the same
+wrap-on-bypass property. besu would need a separate test
+running its own bytecode; the audit records this as a
+fragility note rather than an active divergence.
