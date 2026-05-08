@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [81, 83]
 eips: [EIP-1153]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -918,3 +918,74 @@ children — H7); `T4.1` (zero-write displaces prior — H8);
 `T6.1` (deep nested stack with per-layer writes-and-reverts);
 `T6.2` (interleaved write/call/revert); `T7` (TSTORE in
 7702-delegated context — item #83 cross-check).
+
+## Empirical anchor
+
+`probe/check_transient.go` deploys a small set of "victim"
+contracts at non-precompile addresses (`0x101+`; `0x01..0x11`
+are reserved for Prague/Osaka precompiles) and uses
+DELEGATECALL into each victim so their TSTORE writes land in
+the SCAFFOLD's transient-storage namespace. The scaffold then
+TLOADs the slot and RETURNs the value for assertion. Each
+victim is one of: `TSTORE(slot, value); REVERT`,
+`TSTORE(slot, value); STOP`, or `TSTORE(slot, value); INVALID`.
+
+  * **T1.1 (priority)**: DELEGATECALL X (`TSTORE(5, 1); REVERT`);
+    TLOAD(5). Returns 0 — child's TSTORE rolled back by REVERT.
+    Anchors the canonical sibling-revert-replay invariant.
+  * **T2.1**: parent TSTORE(5, 0x11); DELEGATECALL X
+    (`TSTORE(5, 0x22); REVERT`); TLOAD(5). Returns 0x11 —
+    parent's earlier write survives the child's revert.
+  * **T3.1 (H5)**: DELEGATECALL Z (`TSTORE(5, 0x77); STOP`);
+    TLOAD(5). Returns 0x77 — successful child's commit flows
+    up to the parent.
+  * **T4.1 (priority, H8)**: parent TSTORE(5, 0x55);
+    DELEGATECALL W (`TSTORE(5, 0); REVERT`); TLOAD(5). Returns
+    0x55 — confirms that an explicit zero-write is journaled
+    (would otherwise be a "no-op when prev == 0" bug; here
+    prev = 0x55 ≠ 0, so the zero-write must capture and the
+    revert restores 0x55).
+  * **T6.2 (priority)**: interleaved write/call/revert.
+    `TSTORE(1, 0xAA); DELEGATECALL Z2; TSTORE(1, 0xCC);
+    DELEGATECALL X3 (revert); TLOAD(1); TLOAD(2)`. Z2 commits
+    `TSTORE(2, 0xBB)`; X3 attempts `TSTORE(2, 0xDD)` then
+    reverts. Result: slot 1 = 0xCC, slot 2 = 0xBB. Z2's commit
+    survived; X3's revert undid 0xDD only.
+  * **T6.5**: INVALID-halt in child rolls back TSTORE.
+    parent TSTORE(5, 0x66); DELEGATECALL W2 (`TSTORE(5, 0xEE);
+    INVALID`); TLOAD(5). Returns 0x66 — confirms that
+    exceptional halt (INVALID, full gas burn) invokes the same
+    rollback as REVERT.
+  * **T5.1**: CALL (not DELEGATECALL) Z3
+    (`TSTORE(5, 0x99); STOP`); TLOAD(5) in scaffold. Returns 0
+    — Z3's TSTORE landed in Z3's own namespace. Cross-check
+    that namespace separation works.
+  * **T7 (priority)**: 7702 cross-check. A delegated to B; B's
+    code is `TSTORE(5, 0x99); STOP`. Scaffold CALLs A. After:
+    `state.GetTransientState(A, 5) = 0x99`,
+    `state.GetTransientState(B, 5) = 0`. The TSTORE keys on
+    the executing account (A) per item #83, NOT the bytecode
+    source (B).
+  * **E0 control**: same-frame round-trip TSTORE(5, 0xab);
+    TLOAD(5) returns 0xAB.
+
+13 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the
+live EVM dispatch loop end-to-end through `runtime.Execute`,
+exercising geth's `transientStorageChange` journal entry on
+both REVERT and INVALID-halt paths. The T1.1 / T4.1 / T6.2
+priority cases would each surface a regression in the
+journal-replay machinery as a different observed value (a
+client that retained X's `0x22` write past the revert would
+return `0x22` from T2.1's TLOAD; a client that didn't journal
+zero-writes would return `0` from T4.1's TLOAD). The T7
+case directly exercises the EIP-7702 × EIP-1153 invariant
+that TSTORE keys on `executing_account = A`, not
+`code_source = B`. The remaining five clients implement the
+revert mechanism via different data structures (revm's
+`JournalEntry::TransientStorageChange`, besu's `UndoTable`
+with per-frame `undoMark`, ethrex's `Substate` parent-chain
+stack, nethermind's `PartialStorageProviderBase` shared with
+SSTORE, erigon's geth-derived journal); the geth-only run
+validates the structural invariant and the source-only audit
+covers the remaining five.
