@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: synthetic-state
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [108, 121]
 eips: [EIP-4788]
 splits: [besu]
@@ -694,3 +694,107 @@ Recommendations for follow-up (out of scope):
    cap.
 5. **Type-1/2/3 tx sigHash** (cross-fork pattern).
 6. **secp256k1 curve-arithmetic edge cases**.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_beacon_root_gating.go`. The probe drives
+geth's verbatim header-validator gate from
+`consensus/beacon/consensus.go:254-272` and cross-cuts
+item #120 by invoking `core.ProcessBeaconBlockRoot` with
+arbitrary 32-byte values:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/122/probe/check_beacon_root_gating.go
+
+[Case A / H1] Cancun + present (any 32-byte value)
+  PASS  ACCEPT 0xdeadbeef…  (no value validation at EL)
+  PASS  ACCEPT 0xff…ff       (arbitrary value)
+  PASS  ACCEPT all-zero hash (no minimum-value restriction)
+
+[Case B / H2] Cancun + absent → "header is missing beaconRoot"
+[Case C / H3] pre-Cancun + present → "invalid parentBeaconRoot"
+[Case D / N1.2] pre-Cancun + absent → ACCEPT
+
+[H1 explicit] core.ProcessBeaconBlockRoot accepts 4 arbitrary
+              32-byte values (0xdeadbeef…, 0xfeedface…, 0x00…00,
+              0xff…ff) without panic — confirms no EL value
+              validation, the value is opaque to EL
+
+[source absence]
+  besu's CancunPreExecutionProcessor.java:36-45 uses
+  .getParentBeaconBlockRoot().ifPresent(...) — silent skip
+  on absent (no else-arm)
+  nethermind's HeaderValidator lacks ValidateParentBeaconBlockRoot
+  — strict RLP decoder covers the gap
+
+Done. Checks: 10  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Verbatim gate** of geth's header-validator block from
+    `consensus/beacon/consensus.go:254-272` (the
+    Cancun-specific portion). Geth strict bidirectional —
+    rejects "header is missing beaconRoot" at H2 and
+    "invalid parentBeaconRoot" at H3.
+  * **H1 anchor**: 3 different 32-byte values (deadbeef,
+    feedface-zero, zero-hash) all pass the gate. The EL
+    never validates the value's content — opaque, set by
+    CL. This locks in H1.
+  * **Cross-cut with #120 (system call)**: 4 different
+    32-byte values (deadbeef, feedface, all-zero, all-0xff)
+    are passed to `core.ProcessBeaconBlockRoot` against a
+    real `state.StateDB` with a STOP stub at
+    `params.BeaconRootsAddress` — all succeed without
+    panic. Confirms the system call accepts any 32-byte
+    value (the EL doesn't validate beacon root content).
+  * **Source-absence cross-references**:
+    - **Besu's permissive gap**: `.ifPresent(...)` skip in
+      `CancunPreExecutionProcessor.process` at
+      `CancunPreExecutionProcessor.java:36-45` — no
+      else-arm, silent EIP-4788 skip when
+      `parentBeaconBlockRoot` is absent. Different from
+      #121 (besu strict) and same as #108 (besu permissive).
+      Per-field implementation choice.
+    - **Nethermind's RLP-decoder coverage**: the consensus
+      validator lacks `ValidateParentBeaconBlockRoot`, but
+      the strict RLP decoder rejects 19-field Cancun
+      headers at decode time before the validator is
+      reached.
+    - **Engine API non-exploitability**:
+      `engine_newPayloadV3` takes `parentBeaconBlockRoot`
+      as a third parameter; receiving ELs reconstruct the
+      20-field header before hashing, so any proposer
+      omitting the field produces a `blockHash` mismatch
+      that fires before the fork-gating check.
+
+The probe drives live geth symbols:
+`core.ProcessBeaconBlockRoot`, `core.CanTransfer`,
+`core.Transfer`, `vm.NewEVM`, `vm.BlockContext`,
+`vm.Config`, `state.New`, `state.StateDB.SetCode`,
+`params.BeaconRootsAddress`, `params.MainnetChainConfig`,
+`tracing.CodeChangeUnspecified`. Drift in any of them at
+vendor bumps breaks the probe.
+
+Status promoted to `final`. The 5-vs-1 split persists at
+the source-absence level (besu permissive at all layers;
+nethermind strict via RLP decoder only); geth's strict
+bidirectional behavior is empirically witnessed
+end-to-end across all 4 corner cases plus cross-cut H1
+verification with the system-call path. Reachability
+remains `synthetic-state` — engine-API non-exploitability
+holds because `parentBeaconBlockRoot` is a third
+parameter to V3+ payloads that receiving ELs reconstruct
+into the header before hash verification.
+
+Cross-class observation: items #108, #121, #122 each
+produce a different strictness split:
+  * `requestsHash`: geth (H3-only), besu, ethrex (H3) permissive
+  * `withdrawalsRoot`: ethrex (H2) permissive
+  * `parentBeaconBlockRoot`: besu permissive at all layers
+  * Universally strict at consensus-validator: erigon, revm/reth.
+  * Universally strict in practice: + nethermind (RLP decoder
+    covers parentBeaconBlockRoot gap).
