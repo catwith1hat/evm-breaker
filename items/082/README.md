@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [6, 53, 63, 79]
 eips: [EIP-3541, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -739,3 +739,64 @@ cycle — separate code path from CALL); `C7` (tx-entry resolver
 independently of in-EVM call opcodes — particularly relevant
 for revm's `create_init_frame` and besu's
 `MainnetTransactionProcessor`).
+
+## Empirical anchor
+
+`probe/check_delegation_cycle.go` builds three distinct
+designator-graph scenarios in a fresh `state.StateDB` and
+exercises geth's `evm.resolveCode` end-to-end via
+`runtime.Execute`. Each test contract pushes
+`(retLen=32, retOffset=0, argsLen=0, argsOffset=0, value=0,
+PUSH20 target, GAS)` and invokes `CALL`, then MSTOREs the
+status flag at memory offset 32. The 64-byte RETURN exposes
+both the inner frame's returndata (memory[0..32]) and the inner
+CALL status (memory[32..64]).
+
+  * **C1 (priority)**: cycle A→B→A. After CALL A: inner
+    CALL status = 0 (the inner frame halted INVALID on the
+    `0xef` byte of B's marker, EIP-3541 reservation), inner
+    returndata = 32 zero bytes (empty — the inner frame never
+    reached a RETURN).
+  * **C2**: self-delegation A→A. Same INVALID-halt behavior;
+    inner status = 0, returndata empty.
+  * **C3 (priority)**: chain A→B→C where C is a real contract
+    whose runtime returns the literal `42`. After CALL A:
+    inner status = 0, inner returndata = 0 — C's code is
+    **NOT** executed because resolution stops at B (which is
+    itself a marker; the interpreter halts INVALID on B's
+    `0xef`). A faulty multi-hop client would chase the chain to
+    C and return `(status=1, retdata=42)`. As a sanity
+    cross-check, the probe also CALLs C directly and verifies
+    `(status=1, retdata=42)` — proving the test bytecode is
+    correct and the C3 zero-result is purely the result of
+    one-hop semantics.
+  * **C4**: EXTCODESIZE(A) on the C1 cycle returns 23 — the
+    raw designator length, NOT B's code length. Anchors the
+    EXTCODE*-uses-raw-accessor invariant from item #79 against
+    the cyclic state.
+  * **C4b**: in the C3 chain, EXTCODESIZE(A) = 23,
+    EXTCODESIZE(B) = 23 (both are designators), and
+    EXTCODESIZE(C) = 10 (C's actual runtime length). Confirms
+    that EXTCODE* bypasses the resolver in every link of the
+    chain.
+
+16 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+EVM dispatch loop end-to-end through
+`evm.resolveCode` (which contains the literal comment
+`// Note we only follow one level of delegation.`), so the
+one-hop semantics are validated against the actual code path
+that fires for CALL / CALLCODE / DELEGATECALL / STATICCALL in
+geth. The C3 priority case is the sharpest one-hop enforcement
+vector: any regression that chased a two-hop chain would be
+immediately visible as `retdata=42` on the inner call — and the
+direct-CALL-C cross-check proves the bytecode would in fact
+produce 42 if the resolver mistakenly followed the chain. The
+remaining five clients implement the resolver via different
+data structures (revm `Bytecode::eip7702_address`, besu
+`CodeDelegationHelper.getTarget`, erigon
+`IntraBlockState.ResolveCode`, ethrex `eip7702_get_code`,
+nethermind `GetCachedCodeInfo` with `followDelegation: true`)
+but each contains exactly one designator-prefix check and no
+nested check on the loaded bytes — so the C3 zero-result is
+expected to hold structurally across all six clients.
