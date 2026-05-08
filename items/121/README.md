@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: synthetic-state
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [108]
 eips: [EIP-4895]
 splits: [ethrex]
@@ -671,3 +671,85 @@ Recommendations for follow-up (out of scope):
 5. **Type-1 / Type-2 / Type-3 tx sigHash** (cross-fork
    pattern).
 6. **secp256k1 curve-arithmetic edge cases**.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_withdrawals_root_gating.go`. The probe drives
+geth's verbatim header-validator gate from
+`consensus/beacon/consensus.go:246-253` and the body
+validator from `core/block_validator.go:74-86`, plus the
+live `types.DeriveSha` over `Withdrawals` and
+`types.EmptyRootHash`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/121/probe/check_withdrawals_root_gating.go
+
+[precondition] empty Withdrawals list → types.EmptyRootHash
+               = 0x56e81f17…b421 (the well-known empty trie root)
+
+[Case A / H1] Shanghai + present + body match → ACCEPT
+[Case B / H2] Shanghai + absent (header) → "missing withdrawalsHash"
+[Case C]      Shanghai + body absent → "missing withdrawals in block body"
+[Case D]      Shanghai + body mismatch → "withdrawals root hash mismatch"
+[Case E]      pre-Shanghai + both absent → ACCEPT
+[Case F / H3] pre-Shanghai + header present → "invalid withdrawalsHash"
+[Case G]      pre-Shanghai + body present → "withdrawals present in block body"
+[Case H]      Shanghai + empty body + EmptyRootHash → ACCEPT
+
+[constant]    types.EmptyRootHash = 0x56e81f17…b421
+
+Done. Checks: 13  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Verbatim gate** of geth's header-validator block from
+    `consensus/beacon/consensus.go:246-253` and body
+    validator block from `core/block_validator.go:74-86`,
+    inlined into the probe so any drift at vendor bumps
+    breaks the probe immediately.
+  * **8 corner cases** cover all combinations of (Shanghai
+    fork-active, header present/absent, body present/absent,
+    body matches/mismatches). Geth's behavior is uniform
+    across all 8.
+  * **EmptyRootHash anchor** (precondition + Case H): the
+    empty-withdrawals trie root is `0x56e81f17…b421`, the
+    well-known constant from cross-cuts with item #118
+    (`compute_withdrawals_root`).
+  * **Real `DeriveSha` invocation**: the probe constructs a
+    real 2-element `Withdrawals` list, computes its root via
+    `types.DeriveSha(body, trie.NewStackTrie(nil))`, then
+    drives the body validator with both matching and
+    mismatched header values. This anchors H1
+    end-to-end through geth's actual trie computation.
+  * **Source-absence cross-reference for ethrex**: ethrex's
+    `validate_prague_header_fields` at
+    `crates/common/types/block.rs:738-758` checks 4 fields
+    (`excess_blob_gas`, `blob_gas_used`,
+    `parent_beacon_block_root`, `requests_hash`) but NOT
+    `withdrawals_root`. The `(None, None)` arm of
+    `validate_block_body` at `block.rs:729` passes without
+    a fork-activation guard. These two gaps form the
+    5-vs-1 H2 split (geth + erigon + besu + nethermind +
+    revm/reth strict; ethrex permissive).
+
+The probe drives live geth symbols: `types.Withdrawals`,
+`types.Withdrawal`, `types.DeriveSha`, `types.EmptyRootHash`,
+`trie.NewStackTrie`, `common.HexToAddress`,
+`common.HexToHash`. Drift in any of them at vendor bumps
+breaks the probe immediately.
+
+Status promoted to `final`. The 5-vs-1 split persists at
+the source-absence level (verified by the audit's grep
+finding) and the geth-side strict-bidirectional behavior
+is empirically witnessed end-to-end across all 8 corner
+cases. Reachability is `synthetic-state` — post-Pectra
+mainnet has no pre-Shanghai EL slots, and engine-API
+non-exploitability holds because `withdrawalsRoot` is
+computed by receiving ELs from the `withdrawals` list in
+the payload (a proposer omitting `withdrawalsRoot` would
+produce a `blockHash` mismatch detected before the gate
+fires).

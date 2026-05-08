@@ -127,7 +127,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#118](items/118/) | Withdrawals trie RLP encoding (EIP-4895) at Prague | final |
 | [#119](items/119/) | EIP-7702 transaction sigHash + authorization sigHash at Prague | final |
 | [#120](items/120/) | System-call gas accounting at block level at Prague | final |
-| [#121](items/121/) | Block header `withdrawalsRoot` fork-gating at Prague | fuzzed |
+| [#121](items/121/) | Block header `withdrawalsRoot` fork-gating at Prague | final |
 | [#122](items/122/) | Block header `parentBeaconBlockRoot` fork-gating at Prague | fuzzed |
 | [#123](items/123/) | Block header `excessBlobGas` / `blobGasUsed` fork-gating at Prague | source-code-reviewed |
 | [#124](items/124/) | Cross-fork `excessBlobGas` calculation at Cancun → Prague transition (EIP-7691) | source-code-reviewed |
