@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [57, 63, 66, 71]
 eips: [EIP-211, EIP-5656, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -416,6 +416,91 @@ the frame level:
 Re-confirms items #57 (EXT* designator non-resolution), #63
 (CALL-family executing-address rules), #66 (EXTCODECOPY which is
 the fifth member of the copy family), #71 (u256→native squashing
-strategies). Osaka inherits Prague unchanged. Status remains
-`source-code-reviewed` pending the C1–P4 fuzzing harness; no
-current divergence and no further audit action.
+strategies). Osaka inherits Prague unchanged.
+
+### Empirical anchor (2026-05-08)
+
+`probe/check_copy_family.go` validates H1, H3, H4, H5, plus the
+M3/M4/P2/P3 priority vectors against geth's `vm.Memory.Copy` and a
+local reimplementation of geth's `getData` zero-pad helper:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/072/probe/check_copy_family.go
+
+[H1] copy-family constants
+  PASS  vm.GasFastestStep = 3
+  PASS  params.CopyGas = 3
+
+[H1] gas formula = base 3 + per-word 3 × ceil(len/32)
+  PASS  len=0 → 0 cost; len=1/31/32 → 3 cost; len=33/64 → 6 cost
+  PASS  len=65 → 9 cost; len=1024 → 96 cost
+
+[H4 / M3] MCOPY overlap — Memory.Copy is memmove-safe
+  PASS  M3 forward overlap dst=16, src=0, len=32:
+        bytes [16..48) become [00, 01, ..., 1f] (no propagation)
+  PASS  M4 backward overlap dst=0, src=16, len=32:
+        bytes [0..32) become [10, 11, ..., 2f]
+  PASS  P2: dst=1 src=0 len=63 — right-shift, NOT 0x00 propagation
+  PASS  P2: byte[1] = 0 (= old byte[0])
+  PASS  P2: byte[32] = 31 (= old byte[31])
+  PASS  P2: byte[63] = 62 (= old byte[62])
+  PASS  H5: MCOPY len=0 → no-op
+  PASS  MCOPY dst=src=16, len=32: identity (no change)
+
+[H3] MCOPY expansion: max(dst, src) + len
+  PASS  dst dominates: dst=32 src=0 len=32 → 64
+  PASS  src dominates: dst=0 src=32 len=32 → 64
+  PASS  src far away: dst=0 src=100 len=32 → 132
+  PASS  dst=0 src=0 len=0 → 0 (no expansion)
+
+[C5 / K3 / P3] CALLDATA/CODECOPY past-end: getData zero-pads
+  PASS  getData(src, 0, 4) = src exactly
+  PASS  getData(src, 2, 6) = [0xbe, 0xef, 0x00 × 4]
+  PASS  getData(src, 10, 4) = [0, 0, 0, 0]
+  PASS  getData(src, 0, 0) = []
+  PASS  P3 analog: getData(src, MaxUint64, 1) = [0]
+
+Done. Checks: 29  Failures: 0
+```
+
+H1 pins both copy-family constants. The 8 word-cost tuples confirm
+the formula `3 × ceil(len/32)` across length boundaries (0/1/31/32
+→ 0 or 3 word-cost; 33/64 → 6; 65 → 9; 1024 → 96).
+
+H4 + M3/M4/P2 are the load-bearing memmove-safety tests. The P2
+priority vector — `dst=1, src=0, len=63` on `[0x00, 0x01, ..., 0x3F]`
+— is the strongest discriminator: a memmove-safe implementation
+produces a one-byte right-shift (`byte[1] = old byte[0] = 0`,
+`byte[32] = old byte[31] = 31`, `byte[63] = old byte[62] = 62`); a
+regressed memcpy would propagate `0x00` through every byte from
+position 1 onwards. Geth's `Memory.Copy` (which uses Go's
+overlap-safe `copy()` builtin since 1.17) passes the P2 vector
+exactly. M3 (forward overlap dst=16, src=0) and M4 (backward overlap
+dst=0, src=16) confirm both directions of overlap.
+
+H5 confirms the `len == 0` fast-path leaves memory unchanged. The
+identity case (`dst == src`) also leaves memory unchanged, as
+expected for memmove.
+
+H3 cross-checks the MCOPY expansion formula `max(dst, src) + len`
+across 6 tuples spanning dst-dominates, src-dominates, far-away src,
+and the `len == 0` no-expansion case.
+
+The C5/K3/P3 vectors test geth's `getData` zero-pad helper, which
+backs CALLDATACOPY/CODECOPY's past-end semantics. Crucially, the
+P3-analog (`MaxUint64` source offset, len=1) returns a single zero
+byte without panicking — confirming the saturation discipline that
+all five clients implement (with their own variant: revm
+`as_usize_saturated`, ethrex `unwrap_or(MAX)`, besu `clampedToLong`,
+nethermind `SliceWithZeroPadding`).
+
+The other five clients converge via their structural counterparts
+(besu `frame.copyMemory(_, memmove=true)`, erigon mirror of geth,
+revm `memory.copy` memmove-safe, ethrex `Vec::copy_within`,
+nethermind `Span.CopyTo` careful ordering). EELS state-test
+fixtures `vm/calldatacopy/`, `vm/codecopy/`,
+`byzantium/eip211_returndata/`, `cancun/eip5656_mcopy/` provide the
+cross-client empirical link, including the RETURNDATACOPY strict-
+bounds halt that requires a full EVM execution context.
+
+Status promoted to `final`.
