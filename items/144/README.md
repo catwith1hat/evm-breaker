@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 82, 91, 109]
 eips: [EIP-684, EIP-7610, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -388,3 +388,117 @@ the strongest H2/H3 fuzz target — the single test that verifies
 the EIP-684/EIP-7702 composition. F2.1 (delegation cleared in
 same tx then `CREATE2`) verifies that the nonce predicate alone
 is sufficient.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_create2_collision.go`. The probe drives geth's
+verbatim collision-check predicate from `evm.go:522-536` against
+a real `state.StateDB` seeded with various account states:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/144/probe/check_create2_collision.go
+
+[precondition] vm.ErrContractAddressCollision = "contract address collision"
+[precondition] types.EmptyCodeHash = 0xc5d2…a470 = keccak256(nil)
+
+[F1.3] fresh address → NO collision (nonce=0, codeHash=zero)
+[F1.1 priority] delegated EOA (nonce=1, code=0xef0100||target):
+  designator length = 23; starts 0xef0100
+  BOTH predicates fire → COLLISION
+[H3 / F1.2] nonce-only EOA (nonce=5) → COLLISION on nonce predicate
+[H2 / code-only] code present, nonce=0 → COLLISION on code predicate
+
+[F2.1 priority] cleared delegation (nonce=2, code empty):
+  codeHash = EmptyCodeHash; nonce predicate alone → COLLISION
+[F2.2] codeHash = EmptyCodeHash + nonce = 1 → COLLISION
+
+[H2 explicit] designator-only (no nonce):
+  codeHash = 0xb93c… ≠ EmptyCodeHash ≠ zero hash
+  Code predicate fires on the 23-byte designator
+  Stored code is 23 bytes
+
+[delegation parse] designator round-trips through ParseDelegation:
+  recovered target = 0x000…c0DE (matches input)
+
+[no-collision] balance-only EOA → NO collision
+[defense-in-depth] delegated EOA: BOTH predicates fire
+
+Done. Checks: 35  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Error symbol**: `vm.ErrContractAddressCollision` exists
+    with message "contract address collision";
+    `errors.Is(err, ErrContractAddressCollision)` works as
+    expected.
+  * **EmptyCodeHash constant**:
+    `types.EmptyCodeHash = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470`
+    = `keccak256(nil)`.
+  * **F1.1 priority anchor (delegated EOA)**: a delegated EOA
+    with `nonce=1` and `code=0xef0100||target` (23 bytes)
+    triggers BOTH the nonce predicate and the code
+    predicate. The 23-byte designator's `codeHash` is
+    distinct from both `EmptyCodeHash` and the zero hash.
+  * **H3 nonce-only anchor**: `nonce=5, code empty`
+    triggers collision via the nonce predicate alone.
+    Confirms each predicate stands independently.
+  * **H2 code-only anchor**: code present, nonce=0
+    triggers collision via the code predicate alone.
+  * **F2.1 priority cleared-delegation anchor**: after a
+    delegation is cleared (`SetCode(nil)`, nonce stays
+    bumped), `codeHash = EmptyCodeHash` but `nonce > 0`,
+    so the nonce predicate alone catches the collision.
+    This empirically witnesses the defense-in-depth
+    property: even if the code predicate fails, the nonce
+    predicate still fires.
+  * **H2 designator-recognized anchor (the strongest H2
+    test)**: planting only the 23-byte designator (without
+    bumping nonce) produces `codeHash = 0xb93c…` (the
+    designator's keccak), which is distinct from both
+    `EmptyCodeHash` and the zero hash. `collisionCheck`
+    fires via the code predicate alone. Confirms that
+    geth's `GetCodeHash` returns the designator hash, not
+    the target's hash (matching the deliberate erigon
+    design choice documented at `evm.go:550-553`).
+  * **ParseDelegation round-trip**: the designator stored
+    via `SetCode` round-trips through `types.ParseDelegation`
+    to recover the target address — confirms the wire
+    format is consistent.
+  * **Defense-in-depth verification**: a delegated EOA
+    triggers BOTH predicates simultaneously. Even if a
+    future fork relaxed one predicate, the other would
+    still catch the attack.
+  * **No-collision controls**: fresh address (no
+    state) and balance-only EOA (no nonce, no code) both
+    return `false` from `collisionCheck` — confirms the
+    predicate only fires when warranted.
+
+The probe drives live geth symbols:
+`vm.ErrContractAddressCollision`, `types.EmptyCodeHash`,
+`types.AddressToDelegation`, `types.ParseDelegation`,
+`state.New`, `state.StateDB.SetNonce`, `state.StateDB.SetCode`,
+`state.StateDB.GetCodeHash`, `state.StateDB.GetNonce`,
+`state.StateDB.GetCode`, `state.StateDB.AddBalance`,
+`tracing.NonceChange*` / `CodeChange*` /
+`BalanceIncreaseGenesisBalance`. Drift in any of them at
+vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict three-predicate collision check across all
+six clients) anchored on the geth side via 35 corner cases.
+The other five clients are source-code-reviewed via the
+cross-reference table for the same predicates and error
+type.
+
+Cross-cuts items #79 (EXTCODE* on delegated), #82
+(delegation cycles), #91 (CREATE at nonce 2^64-1), #109
+(CREATE-as-type-4). The EIP-684/EIP-7610 collision check
+composes cleanly with EIP-7702's design — both the bumped
+nonce and the designator code trigger collision, providing
+defense-in-depth against any attacker attempting to
+overwrite an EOA's delegation via a `CREATE2` salt
+collision.
