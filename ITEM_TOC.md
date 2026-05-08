@@ -146,7 +146,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#137](items/137/) | EIP-2930 access list intrinsic gas cost at Prague | final |
 | [#138](items/138/) | EIP-3855 PUSH0 opcode (0x5F) at Prague | final |
 | [#139](items/139/) | EIP-2929 cold-vs-warm access cost constants at Prague | final |
-| [#140](items/140/) | EIP-7516 BLOBBASEFEE opcode (0x4A) at Prague | source-code-reviewed |
+| [#140](items/140/) | EIP-7516 BLOBBASEFEE opcode (0x4A) at Prague | final |
 | [#141](items/141/) | EIP-3651 Warm COINBASE address at Prague | source-code-reviewed |
 | [#142](items/142/) | EIP-1559 base fee calculation across blocks at Prague | source-code-reviewed |
 | [#143](items/143/) | ECRECOVER precompile high-s acceptance vs EIP-7702 low-s rejection asymmetry at Prague | source-code-reviewed |

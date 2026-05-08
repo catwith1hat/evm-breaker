@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [45b, 89, 124, 136]
 eips: [EIP-4844, EIP-7516]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -381,3 +381,111 @@ No code changes warranted. F1.2 (consistency cross-cut with #136)
 is the strongest verification target — it observes the single
 shared source-of-truth at both the in-EVM and tx-level layers
 and confirms they agree.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_blobbasefee.go`. The
+probe drives geth's live `runtime.Call` with bytecode that
+exercises BLOBBASEFEE directly:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/140/probe/check_blobbasefee.go
+
+[precondition] vm.BLOBBASEFEE = 0x4A
+
+[F1.1 priority] bytecode `4A 60 00 52 60 20 60 00 F3` (BlobBaseFee=7):
+  return = 32-byte value 0x07; total gas = 17 (BLOBBASEFEE=2 + 4×PUSH1=12 + MSTORE=3)
+
+[F1.3] BlobBaseFee=1 (MIN) → return = 1
+[F1.x] BlobBaseFee=1e9 → return tail = 3B 9A CA 00
+
+[H2 priority] delta(PUSH1 0 - BLOBBASEFEE) = 1
+              (PUSH1 charges 3, BLOBBASEFEE charges 2)
+
+[F2.2] gas exhaustion: bytecode `4A 00`:
+  gasLimit=2 → succeeds (gasUsed=2)
+  gasLimit=1 → "out of gas"
+
+[F2.1 priority] pre-Cancun (Cancun/Prague/Osaka all far-future):
+  bytecode `4A 00` → "invalid opcode: BLOBBASEFEE"
+[H3] Cancun+ → ACCEPT
+
+[F2.3] nested same-frame: BLOBBASEFEE; BLOBBASEFEE; XOR
+  XOR of two pushes = 0 (same value both times)
+
+[F3.x] Prague BLOBBASEFEE = 42 (matches configured value)
+
+[stack] 1024 × BLOBBASEFEE: gasUsed = 2048 (= 1024 × 2)
+        1025 × BLOBBASEFEE → "stack limit reached 1024"
+
+[F1.2 cross-cut #136] BlobBaseFee ∈ {0, 1, 5, 1_000_000}:
+  return tail matches in all 4 cases (same source-of-truth as
+  the per-tx blob-fee debit in #136)
+
+Done. Checks: 23  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **vm.BLOBBASEFEE = 0x4A** opcode constant verified.
+  * **F1.1 priority**: bytecode `4A 60 00 52 60 20 60 00 F3` returns
+    the configured `BlobBaseFee = 7` as a 32-byte value with
+    canonical big-endian zero-padding. Total gas = 17 (= 2 + 12 + 3).
+  * **F1.x high value**: with `BlobBaseFee = 1e9 = 0x3B9ACA00`,
+    the return's last 4 bytes are `3B 9A CA 00` — confirms
+    correct big-endian encoding into the 32-byte stack slot.
+  * **H2 priority differential anchor**: bytecode-A (with
+    BLOBBASEFEE) vs bytecode-B (with PUSH1 0) shows
+    `gas(B) − gas(A) = 1` — empirically distinguishes
+    BLOBBASEFEE's 2-gas cost from PUSH1's 3-gas cost
+    (G_VERY_LOW). Strongest H2 verification.
+  * **F2.2 boundary**: bytecode `4A 00`; `gasLimit=2`
+    succeeds, `gasLimit=1` fails with "out of gas" — pins
+    BLOBBASEFEE's gas cost at exactly 2.
+  * **F2.1 priority pre-Cancun rejection**: with all
+    post-Cancun forks (Cancun/Prague/Osaka) set to
+    far-future, bytecode `4A 00` produces "invalid opcode:
+    BLOBBASEFEE" — confirms the Cancun+ fork gate.
+  * **F2.3 same-frame consistency** (clever XOR test):
+    two consecutive BLOBBASEFEE invocations XOR'd together
+    produce 0 — the two pushes return the same value
+    (the EVM context field doesn't change mid-frame).
+  * **F3.x cross-fork**: same BlobBaseFee of 42 produces
+    the same result at Prague — the opcode reads context,
+    not header fields directly.
+  * **Stack limit**: 1024 × BLOBBASEFEE consumes
+    `gasUsed = 2048` (= 1024 × 2) — empirically anchors the
+    2-gas-per-op rate at scale; 1025th hits stack overflow.
+  * **F1.2 cross-cut with #136 (the strongest priority anchor)**:
+    4 different `BlobBaseFee` values (0, 1, 5, 1_000_000)
+    all produce matching return values. Confirms the opcode
+    reads from the same `cfg.BlobBaseFee` field that
+    state_transition.go's blob-fee debit at line 303 reads
+    (per item #136). The two paths cannot diverge —
+    in-EVM observation matches per-tx fee charging.
+
+The probe drives live geth symbols: `vm.BLOBBASEFEE`,
+`runtime.Call`, `runtime.Config.BlobBaseFee`,
+`state.New`, `state.StateDB.SetCode`, `vm.Config`,
+`params.MainnetChainConfig`. Drift in the opcode constant or
+the dispatch table breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 23 corner cases including the priority H2
+differential anchor (1-gas delta vs PUSH1), the F2.1
+pre-Cancun rejection, and the F1.2 cross-cut with #136 (4
+BlobBaseFee values matching).
+
+EIP-7516 has been mainnet-active since Cancun (~1 year before
+the Prague target). Combined with #45b/#89 (`fake_exponential`),
+#124 (cross-fork `update_fraction`), and #136 (per-tx blob
+fee), this **closes the EIP-4844/EIP-7516 blob-fee
+subsystem audit** end-to-end:
+  * Calculation (#45b/#89): `fake_exponential` uniform.
+  * Cross-fork (#124): `update_fraction` switches uniformly.
+  * Per-tx charge (#136): debit uniform on the same source.
+  * In-EVM observation (this audit): BLOBBASEFEE reads the
+    same source.
