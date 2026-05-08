@@ -117,7 +117,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#108](items/108/) | Block header `requestsHash` fork-gating validation | final |
 | [#109](items/109/) | EIP-7702 type-4 transaction with empty auth list & CREATE-type-4 | final |
 | [#110](items/110/) | EIP-7702 auth signature low-s rule (EIP-2 enforcement) | final |
-| [#111](items/111/) | EIP-7702 auth signature `y_parity ∈ {0, 1}` enforcement | source-code-reviewed |
+| [#111](items/111/) | EIP-7702 auth signature `y_parity ∈ {0, 1}` enforcement | final |
 | [#112](items/112/) | EIP-2718 typed transaction RLP boundary at Prague | source-code-reviewed |
 | [#113](items/113/) | EIP-7702 multi-auth-same-authority "last-valid-wins" semantics | source-code-reviewed |
 | [#114](items/114/) | Per-tx `gasUsed` computation with EIP-3529 refund cap + EIP-7623 floor at Prague | source-code-reviewed |

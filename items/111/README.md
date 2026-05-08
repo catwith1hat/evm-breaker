@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [110]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -455,3 +455,74 @@ Recommendations for follow-up (out of scope):
 5. **EIP-7691 blob constants at Prague** (target = 6,
    max = 9) — already covered by #45b/#62 but worth a
    focused re-audit if not already.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_y_parity.go`. The probe sweeps the V field
+across 13 boundary values and drives both
+`crypto.ValidateSignatureValues` (the final-return
+`(v == 0 || v == 1)` clause) and
+`types.SetCodeAuthorization.Authority()` directly. It also
+signs a real auth tuple with a fresh secp256k1 key and
+mutates V to verify rejection.
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/111/probe/check_y_parity.go
+
+[boundary] crypto.ValidateSignatureValues
+  v=0  → ACCEPT      v=1  → ACCEPT
+  v=2,3,4,26    → REJECT
+  v=27,28       → REJECT (legacy v form, pre-EIP-155)
+  v=29,99,200   → REJECT
+  v=254,255     → REJECT
+
+[Authority] SetCodeAuthorization.Authority()
+  V=0   → gate passes (err is NOT ErrInvalidSig)
+  V=1   → gate passes
+  V=2,3,4,26,27,28,29,99,200,254,255 → ErrInvalidSig
+
+[real-key] real secp256k1 sign → mutate V
+  canonical V (0 or 1) recovers expected signer
+  V mutated to 2/27/28/100/255 → ErrInvalidSig
+  V mutated to other parity (0↔1) → NOT ErrInvalidSig
+                                     (gate passes; recovery
+                                      yields wrong signer)
+
+Done. Checks: 35  Failures: 0
+```
+
+Notable structural property witnessed: the V field on
+`types.SetCodeAuthorization` is a `byte` (uint8), so the
+RLP wire format already constrains it to [0, 255]. The
+`(v == 0 || v == 1)` clause in `ValidateSignatureValues`
+narrows it further to {0, 1}. Legacy v values (27/28),
+which are valid for tx-level signatures but spec-invalid
+for EIP-7702 auth signatures, are rejected uniformly.
+
+The probe also demonstrates the *gate vs recovery*
+distinction: mutating V from 0→1 (or 1→0) does NOT
+produce `ErrInvalidSig` because the gate `(v == 0 || v == 1)`
+still passes. The recovered address is wrong (or recovery
+fails downstream), but the gate-layer error symbol is
+specifically reserved for the parity-out-of-range case.
+
+The six clients each use a structurally distinct idiom:
+geth's shared `ValidateSignatureValues` helper, besu's
+`SECPSignature.create` constructor invariant, erigon's
+explicit `yParity > 1` pre-recovery check, nethermind's
+`(V - VOffset > 1)` post-recovery check (with VOffset = 27),
+ethrex's `y_parity != U256::one() && y_parity != U256::zero()`
+direct comparison, and revm/reth's alloy `Parity` type
+constraint. All converge on the same observable boundary.
+
+Status promoted to `final`: the probe drives geth's live
+`crypto.ValidateSignatureValues`, `types.SetCodeAuthorization.Authority`,
+`types.SignSetCode`, and `types.ErrInvalidSig` —
+regression-target-stable. Hypothesis-disconfirmed
+(uniform-strict across all six). This completes the
+EIP-7702 auth-signature validation triplet (s ≤ halfN
+in #110, y_parity ∈ {0, 1} here, r-validity via the same
+shared helpers in #110).
