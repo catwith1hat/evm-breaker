@@ -73,7 +73,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#64](items/064/) | Transaction validation pipeline + intrinsic gas at Prague/Osaka | final |
 | [#65](items/065/) | SSTORE / SLOAD gas schedule at Prague/Osaka | final |
 | [#66](items/066/) | BALANCE / EXTCODESIZE / EXTCODECOPY / EXTCODEHASH at Prague/Osaka | final |
-| [#67](items/067/) | LOG0 / LOG1 / LOG2 / LOG3 / LOG4 at Prague/Osaka | source-code-reviewed |
+| [#67](items/067/) | LOG0 / LOG1 / LOG2 / LOG3 / LOG4 at Prague/Osaka | final |
 | [#68](items/068/) | KECCAK256 (0x20) at Prague/Osaka | source-code-reviewed |
 | [#69](items/069/) | EXP (0x0A) at Prague/Osaka — six-client byte-count formula equivalence | source-code-reviewed |
 | [#70](items/070/) | SELFDESTRUCT (0xFF) at Prague/Osaka — six-client 2×2 semantic matrix | source-code-reviewed |

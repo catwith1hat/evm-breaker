@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [55, 56, 58, 63, 65, 66]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -309,5 +309,74 @@ charging gas at `logging.rs:28, :38`; besu pops `offset, len` before
 checking `frame.isStatic()` at `LogOperation.java:49–52`), both
 observably equivalent because the halting frame discards stack and
 memory state in either case. Osaka inherits the Prague LOG family
-unchanged. Status remains `source-code-reviewed` pending the F1–F19
-fuzzing harness; no current divergence and no further audit action.
+unchanged.
+
+### Empirical anchor (2026-05-08)
+
+`probe/check_log_family.go` validates H1 (3 constants), H2 (gas
+formula across 10 (n_topics, data_len) tuples), H3 (log record shape
+with topic left-pad), H5 (journal rollback on REVERT), and H6 (bloom
+derivation):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/067/probe/check_log_family.go
+
+[H1] LOG family gas constants
+  PASS  LogGas = 375
+  PASS  LogTopicGas = 375
+  PASS  LogDataGas = 8
+
+[H2] gas formula = LogGas + n × LogTopicGas + len × LogDataGas
+  PASS  LOG0 len=0 → 375        LOG0 len=32 → 631
+  PASS  LOG1 len=0 → 750        LOG1 len=32 → 1006
+  PASS  LOG2 len=64 → 1637      LOG3 len=128 → 2524
+  PASS  LOG4 len=0 → 1875       LOG4 len=32 → 2131
+  PASS  LOG4 len=1024 → 10067   LOG4 len=32768 → 264019
+
+[H3] log record shape: address + topics (left-padded) + data
+  PASS  topic 0xff left-padded: byte[31]=0xff, byte[0]=0x00
+  PASS  after AddLog: Logs() length = 1
+  PASS  log address = executing-account address
+  PASS  log has 2 topics
+  PASS  log topic[0] = left-padded 0xff
+  PASS  log data preserved
+
+[H5] journal rollback: log emitted inside reverted frame discarded
+  PASS  after outer log: Logs() length = 1
+  PASS  inside inner frame: Logs() length = 2
+  PASS  after inner revert: Logs() length = 1 (inner discarded)
+  PASS  after inner revert: surviving log is the OUTER
+
+[H6] bloom filter from (address, topics)
+  PASS  CreateBloom == AddWithBuffer(addr) | AddWithBuffer(topic)
+  PASS  bloom is independent of log data
+  PASS  different topic → different bloom (almost surely)
+  PASS  empty logs → zero bloom
+
+[H2 oversize] LOG4 with 32 KiB data — gas = 264019, no overflow
+
+Done. Checks: 28  Failures: 0
+```
+
+H1 pins the three gas constants. H2 cross-checks the formula
+`375 + n×375 + len×8` across 10 tuples spanning empty LOG0, all four
+topic counts (0/1/2/3/4), data sizes from 0 to 32 KiB (which fits in
+u64 without overflow at 264 019). H3 validates the topic left-padding
+(bytes32 of `0xff` is `0x00…00ff`, not `0xff00…00`) and confirms
+`StateDB.AddLog` preserves the (address, topics, data) tuple. H5
+exercises journal rollback: outer-frame log persists; inner-frame log
+emitted inside snapshot is correctly discarded on `RevertToSnapshot`,
+with the outer log surviving. H6 cross-checks `CreateBloom` against
+the manual `AddWithBuffer` reference, confirms bloom is independent
+of log data, distinct topics produce distinct blooms, and empty
+receipts produce the zero bloom.
+
+The other five clients converge via their structural counterparts
+(besu `FrontierGasCalculator` constants + `LogOperation.java`, erigon
+mirror of geth, revm `gas::LOG/LOGTOPIC/LOGDATA` + `host.rs:316-347`,
+ethrex `gas_cost.rs:85-87` + `logging.rs`, nethermind `GasCostOf.cs`
++ `EvmInstructions.Stack.cs`). EELS state-test fixtures cover the
+canonical paths under `LOG0` through `LOG4` parameterized by `n` and
+`len`; all six clients pass on every CI run (item #25).
+
+Status promoted to `final`.
