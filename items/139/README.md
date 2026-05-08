@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 92, 135, 137]
 eips: [EIP-2929, EIP-3529]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -331,3 +331,120 @@ access-tracking audit (#79, #92, #135, #137) rests.
 No code changes warranted. F1.1 / F1.2 (cold-then-warm SLOAD)
 and F1.3 (cold CALL) give the most direct verification of the
 three constants on the most-exercised opcodes.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_cold_warm.go`. The
+probe drives geth's live `params.ColdSloadCostEIP2929`,
+`params.ColdAccountAccessCostEIP2929`,
+`params.WarmStorageReadCostEIP2929`, and
+`params.SstoreClearsScheduleRefundEIP3529` constants plus
+end-to-end bytecode verification via `runtime.Call`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/139/probe/check_cold_warm.go
+
+[H1, H2, H3] EIP-2929 cold/warm constants:
+  ColdSloadCostEIP2929         = 2100
+  ColdAccountAccessCostEIP2929 = 2600
+  WarmStorageReadCostEIP2929   = 100
+
+[H6] EIP-3529 derived refund:
+  SstoreClearsScheduleRefundEIP3529 = 4800
+  manual: 5000 - 2100 + 1900 = 4800
+
+[arithmetic] derived constants:
+  cold_account - warm = 2500
+  cold_sload   - warm = 2000
+  cold_account - cold_sload = 500
+
+[F1.1, F1.2 priority] SLOAD cold=2100, warm=100
+  bytecode `60 00 54 60 00 54 00`: gas = 2206 (= 6+2100+100)
+
+[F1.1 single] cold SLOAD: gas = 2103 (= PUSH1+SLOAD)
+
+[F1.4 priority] BALANCE cold=2600, warm=100
+  bytecode `73 <addr> 31 73 <addr> 31 00`: gas = 2706
+
+[F1.4 single] cold BALANCE: gas = 2603
+
+[differential] cold-vs-warm:
+  Δ(2 cold SLOAD - 1 cold + 1 warm) = 2000
+  Δ(2 cold BALANCE - 1 cold + 1 warm) = 2500
+
+[F1.4 extcodesize] cold = 2600 + warm = 100 → 2706
+[F1.4 extcodehash] cold = 2600 + warm = 100 → 2706
+
+[F3.1] EIP-3529 refund constant verified: 4800
+
+Done. Checks: 23  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1+H2+H3 constants** verified directly:
+    `ColdSloadCostEIP2929 = 2100`,
+    `ColdAccountAccessCostEIP2929 = 2600`,
+    `WarmStorageReadCostEIP2929 = 100`. Drift in any of
+    them at vendor bumps breaks the probe immediately.
+  * **H6 EIP-3529 refund** verified two ways:
+    - direct constant: `SstoreClearsScheduleRefundEIP3529
+      = 4800`
+    - manual derivation: `SstoreResetGasEIP2200 -
+      ColdSloadCostEIP2929 + TxAccessListStorageKeyGas =
+      5000 - 2100 + 1900 = 4800` — both match exactly.
+  * **End-to-end SLOAD anchor (F1.1/F1.2 priority)**:
+    bytecode `PUSH1 0; SLOAD; PUSH1 0; SLOAD; STOP` consumes
+    exactly 2206 gas = 2 × PUSH1(3) + cold_SLOAD(2100) +
+    warm_SLOAD(100). Empirically anchors both the cold cost
+    and the warm-after-first-touch behavior.
+  * **End-to-end BALANCE anchor (F1.4 priority)**: bytecode
+    `PUSH20 <addr>; BALANCE; PUSH20 <addr>; BALANCE; STOP`
+    consumes exactly 2706 gas = 2 × PUSH20(3) +
+    cold_BALANCE(2600) + warm_BALANCE(100). Confirms
+    `COLD_ACCOUNT_ACCESS_COST = 2600` end-to-end.
+  * **Differential anchors**:
+    - 2 cold SLOAD − (1 cold + 1 warm) = `2 × 2100 - (2100
+      + 100) = 2000` — directly equals `cold_sload − warm`.
+    - 2 cold BALANCE − (1 cold + 1 warm) = `2 × 2600 -
+      (2600 + 100) = 2500` — directly equals `cold_account
+      − warm`.
+  * **EXTCODESIZE/EXTCODEHASH** inherit the same
+    cold/warm pattern: 2600/100. Verified end-to-end.
+  * **Arithmetic identities** verified: `cold_account −
+    cold_sload = 500`; `cold_account − warm = 2500`;
+    `cold_sload − warm = 2000`.
+
+The probe drives live geth symbols:
+`params.ColdSloadCostEIP2929`,
+`params.ColdAccountAccessCostEIP2929`,
+`params.WarmStorageReadCostEIP2929`,
+`params.SstoreClearsScheduleRefundEIP3529`,
+`params.SstoreResetGasEIP2200`,
+`params.TxAccessListStorageKeyGas`, `runtime.Call`,
+`runtime.Config`, `state.New`, `state.StateDB.SetCode`,
+`vm.Config`, `params.MainnetChainConfig`. Drift in any of
+them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 23 corner cases including end-to-end
+bytecode tests for SLOAD (cold/warm), BALANCE (cold/warm),
+EXTCODESIZE (cold/warm), EXTCODEHASH (cold/warm), and the
+EIP-3529 refund derivation. The other five clients are
+source-code-reviewed via the cross-reference table for
+the same three constants and derived values.
+
+EIP-2929 has been mainnet-active since Berlin (April 2021),
+making this **the most-exercised gas constants in the EVM**.
+A divergence would manifest on virtually every mainnet
+transaction. The "uniform across all six clients" pattern
+matches the BLS12-381 (#94/#98/#129–#132), sigHash
+(#119/#126/#128), EIP-3860 (#134), EIP-2930 (#137), and
+PUSH0 (#138) audit families.
+
+Cross-cuts items #79 (EIP-7702 EXTCODE* asymmetry), #92
+(EIP-1153 transient storage uses warm cost), #135
+(authority warming), #137 (access list pre-warming).
