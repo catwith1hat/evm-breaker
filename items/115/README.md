@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [112, 114]
 eips: [EIP-658, EIP-2718, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -620,3 +620,97 @@ Recommendations for follow-up (out of scope):
    uses the correct form for each context (network vs
    trie). Reachability low (different code path; bug would
    manifest in eth/68+ messages, not block validation).
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_receipt_encoding.go`. The probe drives geth's
+live `Receipts.EncodeIndex`, `types.CreateBloom`,
+`types.DeriveSha`, `trie.NewStackTrie`, and `rlp.AppendUint64`
+across all 5 receipt types and both status outcomes:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/115/probe/check_receipt_encoding.go
+
+[H1, H4] EncodeIndex bytes match canonical re-impl across all types/statuses
+  PASS  legacy/0x01/0x02/0x03/0x04 × success/failure
+        (10 pairs, all byte-identical to canonical re-impl)
+
+[H2] type byte at offset 0 for typed; legacy starts with RLP list prefix
+  PASS  type-1..type-4 each have correct type byte at offset 0
+  PASS  legacy first byte is 0xf9 (>= 0xc0 RLP list prefix)
+
+[H3] field order: status, cumulativeGasUsed, bloom, logs
+  PASS  RLP-decode succeeds; fields 0..3 are status, cumGas, bloom, logs
+
+[H5] status: 0x01 success / RLP-empty (0x80) failure
+  PASS  success → []byte{0x01}; failure → []byte{}; rlp([]byte{}) = [0x80]
+
+[T2.1 priority] canonical minimum-size type-4 success receipt
+  PASS  266 bytes: 04 f9 01 06 01 80 b9 01 00 (256 zero-bloom) c0
+        — matches hand-computed expected exactly
+
+[T1.1] DeriveSha receipts root for mixed-type block (5 receipts: legacy
+       + access-list + dynamic-fee + blob + set-code, mixed status)
+  PASS  root = 0xaad0f3e8…; canonical re-impl produces identical root
+
+[T2.5 priority] failed type-4 receipt: status field = []byte{} (0x80)
+  PASS  cumGas pass-through correct
+
+[T3.3] trie key for index 0 = 0x80 (RLP of 0)
+  PASS  rlp(0)=80, rlp(1)=01, rlp(127)=7f, rlp(128)=8180
+
+[T2.3] bloom is exactly 256 bytes; RLP prefix b9 01 00 || 256 bytes
+  PASS  len(Bloom)=256; rlp(zero-bloom) = 259 bytes starting with b9 01 00
+
+Done. Checks: 35  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Byte-equality** of geth's `Receipts.EncodeIndex` vs an
+    independent canonical re-implementation
+    (`canonReceiptBytes`) across all 5 receipt types × both
+    status outcomes (10 pairs, all match). This is the
+    strongest H1 + H4 verification: any divergence in the
+    inner struct order, the type-byte placement, or the
+    inner-vs-outer RLP wrapping would break byte-equality.
+  * **Minimum-size type-4 success receipt** (T2.1 priority)
+    has a hand-computed canonical form (266 bytes:
+    `04 f9 01 06 01 80 b9 01 00 (256 zero-bloom-bytes) c0`)
+    that matches geth's output exactly. This locks in:
+    - Type byte at offset 0 (`0x04`).
+    - RLP list prefix `f9 01 06` (262-byte payload).
+    - Status `0x01` (1-byte RLP integer).
+    - cumGas `0x80` (RLP-empty for zero).
+    - Bloom `b9 01 00 ...` (256-byte string with long prefix).
+    - Empty logs `0xc0`.
+  * **Receipts trie root cross-check** for a 5-receipt
+    mixed-type block. Geth's `DeriveSha` produces the same
+    root as a hand-rolled stack-trie population using the
+    canonical re-impl bytes — empirically anchoring the
+    end-to-end receipts-root computation.
+  * **Trie key encoding boundaries** (T3.3): `rlp(0)=80`,
+    `rlp(1)=01`, `rlp(127)=7f`, `rlp(128)=8180` — verified
+    via `rlp.AppendUint64` matching the audit's expected
+    values.
+  * **Failed receipt status discrimination** (T2.5): an
+    explicit verification that `status=0` produces
+    `[]byte{}` (RLP `0x80`), not `0x00` or a list.
+
+The probe drives live geth symbols: `types.Receipt`,
+`types.Receipts.EncodeIndex`, `types.CreateBloom`,
+`types.Log`, `types.Bloom`, `types.DeriveSha`,
+`types.LegacyTxType`/`AccessListTxType`/`DynamicFeeTxType`/
+`BlobTxType`/`SetCodeTxType`, `types.ReceiptStatusSuccessful`,
+`trie.NewStackTrie`, `rlp.AppendUint64`, `rlp.EncodeToBytes`,
+`rlp.DecodeBytes`. Drift in any of them at vendor bumps
+breaks the probe. Status promoted to `final`.
+
+Hypothesis-disconfirmed (uniform-strict across all six
+clients) anchored on the geth side; the other five clients
+are source-code-reviewed via the cross-reference table for
+type-byte placement, field order, un-wrapped form, and
+status encoding.
