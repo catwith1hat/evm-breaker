@@ -152,7 +152,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#143](items/143/) | ECRECOVER precompile high-s acceptance vs EIP-7702 low-s rejection asymmetry at Prague | final |
 | [#144](items/144/) | CREATE2 collision check vs EIP-7702 delegated EOA address at Prague | final |
 | [#145](items/145/) | EIP-7702 auth list state persistence under tx revert at Prague | final |
-| [#146](items/146/) | CODESIZE/CODECOPY vs EXTCODESIZE/EXTCODECOPY asymmetry inside EIP-7702 delegated execution at Prague | source-code-reviewed |
+| [#146](items/146/) | CODESIZE/CODECOPY vs EXTCODESIZE/EXTCODECOPY asymmetry inside EIP-7702 delegated execution at Prague | final |
 | [#147](items/147/) | EIP-7702 designator-target warming on CALL into delegated EOA at Prague | source-code-reviewed |
 | [#148](items/148/) | EIP-3541 (London) reservation vs EIP-7702 (Prague) designator coexistence at Prague | source-code-reviewed |
 | [#149](items/149/) | CREATE/CREATE2 inside EIP-7702 delegated execution at Prague | source-code-reviewed |

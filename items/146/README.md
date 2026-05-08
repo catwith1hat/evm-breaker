@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 82, 83, 102]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -375,3 +375,119 @@ inside delegated `CALL`) is the canonical happy-path test;
 F1.4 (self-introspection comparison) is the strongest
 end-to-end verification that both views coexist correctly
 inside a single frame.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_codesize_asymmetry.go`. The probe builds a
+real `state.StateDB` with a target T, a delegated EOA A
+(code = 0xef0100 || T), and a caller contract; runs end-to-end
+through `runtime.Call`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/146/probe/check_codesize_asymmetry.go
+
+[precondition] target code length = 50; designator length = 23
+               designator starts 0xef0100
+
+[F1.1 priority] CALL A → CODESIZE inside delegated frame = 50
+                (= len(T.code), executing-code view)
+
+[F1.2 priority] CODECOPY inside delegated frame = T's bytes verbatim
+                copyTarget program returns its own bytecode
+                via CODECOPY+RETURN; output matches expected bytes
+
+[F1.3] EXTCODESIZE(A) from outside the frame = 23
+       (designator length, NOT target's code length)
+
+[F1.4 priority] dual-view simultaneously:
+  T inside delegated frame:
+    ADDRESS = A (per #83)
+    EXTCODESIZE(A) = 23 (per #79)
+    CODESIZE = len(T.code) = 12
+    SUB = 12 − 23 wraps in U256 → 2^256 − 11
+  Returns 0xfff…f5 — empirically witnesses BOTH views
+  coexisting in the same frame.
+
+[F2.3] cycle A→B→A (single-hop dispatch):
+  CALL A loads B's designator (0xef0100 || A) into frame
+  First byte 0xef trips EIP-3541 InvalidOpcode
+  CALL returns failure flag = 0
+
+[F2.1] target with code length 23 (coincidence):
+  CODESIZE inside delegated frame = 23 (= len(T.code))
+  EXTCODESIZE(A) = 23 (designator)
+  Values match for different reasons; both correct.
+
+Done. Checks: 19  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **F1.1 priority anchor (CODESIZE inside delegated frame)**:
+    a 50-byte target T returns its own CODESIZE via
+    `CODESIZE; PUSH1 0; MSTORE; RETURN 32`. After CALL A
+    (where A delegates to T), the returned value is 50,
+    NOT 23 (the designator length). Empirically witnesses
+    that geth's `resolveCode` (at `evm.go:640-651`)
+    correctly resolves the designator and loads T's actual
+    bytecode into the call frame.
+  * **F1.2 priority anchor (CODECOPY inside delegated frame)**:
+    a self-copying target T uses `CODECOPY` to read its
+    own bytes back. The returned bytes match T's actual
+    program verbatim — confirms `CODECOPY` reads the
+    executing code (T's bytes), not the designator.
+  * **F1.3 EXTCODESIZE anchor**: `EXTCODESIZE(A)` from
+    outside the frame returns 23 (the designator length),
+    NOT 50 (the target's length). Cross-cut with item #79.
+  * **F1.4 priority dual-view anchor (the strongest H4
+    test)**: a target T's program subtracts
+    `EXTCODESIZE(self)` from `CODESIZE` and returns the
+    difference. With T's code length 12 and designator
+    length 23, the U256 subtraction wraps to `2^256 - 11`
+    (= `0xfff…f5`). The probe verifies the exact 32-byte
+    output, empirically witnessing that BOTH views coexist
+    in the same frame:
+    - `CODESIZE = len(T.code) = 12` (executing-code view)
+    - `EXTCODESIZE(A) = 23` (stored-code view, designator)
+    The 11-byte difference confirms the two views are
+    simultaneously distinct.
+  * **F2.3 cycle (cross-cut #82)**: A → B → A both
+    delegated. Single-hop resolution loads B's designator
+    bytes (`0xef0100 || A`) into the frame. The first byte
+    `0xef` trips EIP-3541 → frame aborts with InvalidOpcode
+    → CALL returns failure flag = 0. Empirically anchors
+    the "single-hop only" rule (item #82).
+  * **F2.1 coincidence anchor**: when T's code happens to
+    be exactly 23 bytes (same as designator length),
+    `CODESIZE = EXTCODESIZE = 23` — values match but for
+    different reasons. Confirms neither view accidentally
+    re-uses the other's source.
+
+The probe drives live geth symbols: `runtime.Call`,
+`runtime.Config`, `state.New`, `state.StateDB.SetCode`,
+`state.StateDB.SetNonce`, `state.StateDB.CreateAccount`,
+`types.AddressToDelegation`, `tracing.CodeChange*` /
+`NonceChange*`, `params.MainnetChainConfig`. Drift in
+`resolveCode` or the `CODE*` / `EXTCODE*` opcode handlers
+breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict dual-view asymmetry across all six clients)
+anchored on the geth side via 19 corner cases including
+the F1.4 priority dual-view anchor and the F2.3 cycle
+abort.
+
+This is the **load-bearing asymmetry that makes EIP-7702
+function**. If any client loaded the designator into the
+frame, the first byte `0xef` would trip EIP-3541 and abort
+every delegated CALL — the entire mechanism would fail.
+F2.3's cycle-abort empirically witnesses this exact failure
+mode at the second hop, confirming that geth correctly
+loads target's code on the first hop.
+
+Cross-cuts items #79 (EXTCODE* on delegated), #82
+(delegation cycles), #83 (executing-account identity), and
+#102 (DELEGATECALL into 7702).
