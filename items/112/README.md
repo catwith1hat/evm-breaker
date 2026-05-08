@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: custom-chain
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: []
 eips: [EIP-2718, EIP-7702]
 splits: [erigon, ethrex]
@@ -620,3 +620,100 @@ Recommendations for follow-up (out of scope):
    block size cap.
 3. **EIP-7702 auth tuple processing order** — last-valid-
    wins semantics with multiple auths from same authority.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_2718_dispatch.go`. The probe constructs real
+type-1/2/3/4 transactions via `types.SignNewTx` + the
+`PragueSigner`, encodes them through `tx.MarshalBinary`,
+and round-trips via `tx.UnmarshalBinary`. It then drives
+the dispatch boundary directly with crafted byte
+sequences across the typed range and the legacy range:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/112/probe/check_2718_dispatch.go
+
+[H1] standardized types 0x01..0x04 round-trip
+  PASS  type 0x01 parses cleanly (100 bytes; tx.Type()=1)
+  PASS  type 0x02 parses cleanly (101 bytes; tx.Type()=2)
+  PASS  type 0x03 parses cleanly (136 bytes; tx.Type()=3)
+  PASS  type 0x04 parses cleanly (129 bytes; tx.Type()=4)
+
+[H2] reserved type bytes → ErrTxTypeNotSupported
+  PASS  type 0x00 rejected
+  PASS  type 0x05 rejected (erigon's RIP-7560 AA byte)
+  PASS  type 0x06 rejected
+  PASS  type 0x10 rejected
+  PASS  type 0x7c rejected
+  PASS  type 0x7d rejected (ethrex's FeeToken byte)
+  PASS  type 0x7e rejected (ethrex's PrivilegedL2 byte)
+  PASS  type 0x7f rejected
+
+[H5] b[0] > 0x7f routes to legacy decoder
+  PASS  legacy wire prefix is 0xf8 (>= 0xc0)
+  PASS  legacy tx round-trips
+  PASS  b[0]=0x80 routed to legacy (NOT ErrTxTypeNotSupported)
+
+[H4] trailing bytes after canonical RLP rejected
+  PASS  type-2 + trailing 0xaa rejected
+  PASS  error is RLP-layer, NOT ErrTxTypeNotSupported
+
+[boundary] short typed input
+  PASS  empty / 1-byte inputs → "typed transaction too short"
+
+[exhaustive] b[0] ∈ {0x80, 0xb7, 0xc0, 0xc1, 0xff}
+  All route to the legacy decoder (not ErrTxTypeNotSupported).
+
+Done. Checks: 31  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * Geth uniformly rejects every reserved type byte
+    (0x00, 0x05, 0x06, 0x10, 0x7c, 0x7d, 0x7e, 0x7f) with
+    `core/types.ErrTxTypeNotSupported` (`"transaction type
+    not supported"`). This includes precisely the bytes
+    that erigon (0x05) and ethrex (0x7d, 0x7e) extend.
+  * The legacy-vs-typed dispatch threshold is `b[0] > 0x7f`
+    (line 181 of `transaction.go`). The probe witnesses
+    that 0x80 routes to the legacy path even though it's
+    a malformed legacy payload — the error is an
+    RLP-decode error, NOT `ErrTxTypeNotSupported`. This is
+    important: clients that gate "is it typed or legacy?"
+    by `b[0] >= 0x80` (vs `>= 0xc0`) treat the gap
+    `[0x80, 0xbf]` as legacy, which gives a different
+    error class.
+  * Type 0x00 is not a special-case in geth — it falls
+    through `b[0] > 0x7f` (false), enters `decodeTyped`,
+    and hits the `default` arm of the switch, returning
+    `ErrTxTypeNotSupported`. This matches the spec
+    intent (type 0x00 reserved).
+
+The 31/31-check probe drives geth's live `UnmarshalBinary`,
+`decodeTyped`, `MarshalBinary`, `SignNewTx`, `PragueSigner`,
+and the `ErrTxTypeNotSupported` error symbol — any drift
+in the dispatch boundary breaks the probe.
+
+Status promoted to `final`. The parser-layer divergence
+on non-mainnet types (erigon's 0x05 with `--aa`, ethrex's
+0x7d/0x7e for L2) is structurally acknowledged and
+empirically anchored against geth's strict mainnet
+dispatch. Mainnet impact remains `custom-chain` —
+non-mainnet only, gated by chainspec or deployment
+context.
+
+This empirical anchor complements (and supersedes) the
+existing `fixture/aa_tx_parse.go` reproducer, which is
+focused on the erigon 0x05 dispatch in isolation. The
+probe here additionally:
+
+  * exercises the full 0x01..0x04 standardized range with
+    real wire-encoded txs;
+  * sweeps the reserved range (0x00, 0x05, 0x06, 0x10,
+    0x7c..0x7f) for completeness;
+  * exhaustively tests the typed-vs-legacy boundary at
+    {0x80, 0xb7, 0xc0, 0xc1, 0xff};
+  * confirms trailing-byte rejection at the RLP layer.
