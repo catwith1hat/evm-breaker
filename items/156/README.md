@@ -1,8 +1,8 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 main_md_summary: All six clients implement EIP-7951 P256VERIFY identically at address 0x100, activation fork Osaka, 6900 gas, exactly 160-byte input, 32-byte big-endian 1 on valid and empty on invalid, high-s accepted. Defensive structure differs (some clients gate r/s/pk in-tree, others delegate to the underlying library), but the runtime accept/reject decision converges across geth, erigon, besu (Bouncy Castle or BoringSSL), revm (p256 crate or aws-lc-rs), ethrex (k256/p256 trait), nethermind (Bouncy Castle or native).
-last_update: 2026-05-07
+last_update: 2026-05-08
 builds_on: [5, 33, 85, 110, 143]
 eips: [EIP-7212, EIP-7951]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -479,7 +479,64 @@ Defensive-only — not a consensus divergence — but worth surfacing
 upstream so consensus correctness does not rely on a
 dependency-internal range check.
 
-Closing this item at `status: source-code-reviewed`,
+Closing this item at `status: final`,
 `impact: none`. The first empirical run on EEST `eip7951_*`
 fixtures across all six should confirm the source review;
 nothing flagged as a candidate divergence.
+
+## Empirical anchor (geth, Osaka registration, runtime)
+
+`items/156/probe/check_p256verify.go` calls geth's
+`vm.PrecompiledContractsOsaka[0x0…0100]` directly — no
+`runtime.Call` needed because the precompile interface is
+exposed as a `Run([]byte)` method on the registered struct.
+29/29 checks pass against `v1.17.2-107-gefd6cdcff`.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/156/probe/check_p256verify.go
+```
+
+| # | Surface | Verifies | Result |
+|---|---|---|---|
+| H1 | precompile registration | `0x100 ∈ Osaka`, `0x100 ∉ Prague`, `0x100 ∉ Cancun` | ✓ |
+| H2 gas | `RequiredGas(input)` for `input` of length {0, 1, 159, 160, 161, 320, 1024} | `params.P256VerifyGas == 6900` independent of input length | ✓ |
+| F1 | valid P-256 sig (fresh `ecdsa.GenerateKey`, `ecdsa.Sign(SHA256("EIP-7951 empirical anchor"))`) | output is the canonical 32-byte `0x00..01` | ✓ |
+| H4 | high-s variant `s' = n − s` of the valid sig | accepted; output is `0x00..01` (no low-s requirement) | ✓ |
+| H3 | `r/s` domain: `r=0`, `s=0`, `r=n`, `s=n` | each returns empty bytes (boundary rejection) | ✓ |
+| H5 | invalid pubkey: `(0,0)` infinity, `(1,1)` off-curve, `qx=p`, `qy=p` | each returns empty bytes | ✓ |
+| F5 | input lengths {0, 1, 159, 161, 320} | each returns empty bytes (gas was already charged at 6900 by `RequiredGas`) | ✓ |
+| Sanity | tamper one bit of the message hash | empty bytes (verification fails) | ✓ |
+| Sanity | `params.P256VerifyGas == 6900` | constant matches EIP-7951 | ✓ |
+
+The probe directly drives the `*p256Verify` instance behind the
+Osaka precompile map. F1 runs an end-to-end roundtrip:
+`ecdsa.GenerateKey(P256)` → `ecdsa.Sign` of a SHA-256 message
+→ pack `hash || r || s || qx || qy` (32×5 = 160 bytes) →
+`Run(input)` → assert the 32-byte `0x00..01`. H4 then proves
+malleability acceptance by feeding `(r, n - s)` (the high-s
+mirror) — geth's stdlib `ecdsa.Verify` accepts both s and n−s
+by group symmetry, no low-s gate.
+
+H3/H5 are the boundary rejections. r/s outside `(0, n)` (zero
+and n itself) all reject; pubkey violations (off-curve, infinity,
+qx/qy = p) all reject — each via the stdlib's combined
+`IsOnCurve` + ECDSA range checks at `crypto/secp256r1/verifier.go:27-32`.
+
+F5 confirms the strict-160 input rule: `Run` returns empty
+bytes for any length other than 160. The gas (6900) is charged
+upstream by the EVM's precompile dispatcher *before* `Run` is
+called, so a length mismatch costs the full 6900 even though
+`Run` itself short-circuits.
+
+H1, H2, H3, H4, H5 + F1, F5 confirmed empirically in geth.
+Combined with the source-level review of besu (Bouncy Castle /
+BoringSSL), erigon (Go stdlib), revm (p256 / aws-lc-rs), ethrex
+(p256 / aws-lc-rs trait), and nethermind (Bouncy Castle /
+native) in *Findings*, all six implement the same accept/reject
+decision and same return shape — six-way uniform. The defensive
+in-tree-vs-library asymmetry across besu/revm/ethrex (some
+gate `r/s/pk` ranges in-tree, others delegate to the library)
+is not consensus-relevant because every backend itself enforces
+the EIP-7951 domain checks.
