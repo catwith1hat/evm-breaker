@@ -149,7 +149,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#140](items/140/) | EIP-7516 BLOBBASEFEE opcode (0x4A) at Prague | final |
 | [#141](items/141/) | EIP-3651 Warm COINBASE address at Prague | final |
 | [#142](items/142/) | EIP-1559 base fee calculation across blocks at Prague | final |
-| [#143](items/143/) | ECRECOVER precompile high-s acceptance vs EIP-7702 low-s rejection asymmetry at Prague | source-code-reviewed |
+| [#143](items/143/) | ECRECOVER precompile high-s acceptance vs EIP-7702 low-s rejection asymmetry at Prague | final |
 | [#144](items/144/) | CREATE2 collision check vs EIP-7702 delegated EOA address at Prague | source-code-reviewed |
 | [#145](items/145/) | EIP-7702 auth list state persistence under tx revert at Prague | source-code-reviewed |
 | [#146](items/146/) | CODESIZE/CODECOPY vs EXTCODESIZE/EXTCODECOPY asymmetry inside EIP-7702 delegated execution at Prague | source-code-reviewed |

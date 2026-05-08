@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [85, 110]
 eips: [EIP-2, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -331,3 +331,105 @@ No code changes warranted. Priority fuzz target F2.1
 (observe-and-flip malleability bypass) is the strongest
 end-to-end verification — it confirms that the deliberate
 asymmetry does not open a security gap.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_ecrecover_asymmetry.go`. The probe drives geth's
+live `crypto.ValidateSignatureValues`, the `vm.PrecompiledContractsPrague[0x01]`
+ECRECOVER precompile, `types.SignSetCode`, and
+`SetCodeAuthorization.Authority`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/143/probe/check_ecrecover_asymmetry.go
+
+[H1, H4] ValidateSignatureValues(homestead=false) — ECRECOVER mode:
+  s ∈ {halfN-1, halfN, halfN+1, n-1} all ACCEPT
+  s ∈ {0, n} REJECT (out of range)
+
+[H2, H4] ValidateSignatureValues(homestead=true) — tx mode:
+  s = halfN ACCEPT (boundary inclusive)
+  s = halfN+1 REJECT (high-s rejected at tx admission)
+  s = n-1 REJECT (high-s)
+
+[F1.1 priority] ECRECOVER precompile (real key + signed message):
+  signed s ≤ halfN (geth's signer canonicalizes low-s)
+  ECRECOVER(low-s) succeeds → recovers expected signer
+  ECRECOVER(high-s twin) succeeds → recovers SAME signer
+  (canonical malleability — both halves recover same address)
+
+[F1.2 priority] EIP-7702 auth REJECTS high-s twin
+  low-s auth Authority() → expected signer
+  high-s twin Authority() → ErrInvalidSig
+
+[F2.1 priority] Observe-and-flip malleability bypass:
+  step 1: low-s auth recovers signer
+  step 3a: ECRECOVER would accept high-s twin (same recovered addr)
+  step 3b: EIP-7702 REJECTS twin via low-s gate
+  ASYMMETRY VERIFIED: lenience + strictness compose securely
+
+[H4] halfN = 0x7fff…20a0 = secp256k1n/2 per EIP-2
+
+Done. Checks: 22  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1 priority anchor (ECRECOVER lenience)**: with a real
+    secp256k1 key signing a message, both the canonical
+    low-s sig and its high-s twin (`(r, n-s, 1-v)`)
+    successfully recover the SAME expected signer through
+    the ECRECOVER precompile. Empirically confirms that
+    backward-compat is preserved.
+  * **H2 anchor (tx-mode strictness)**: same
+    `ValidateSignatureValues` function with `homestead=true`
+    rejects all high-s values that the `homestead=false`
+    branch accepts. The single function parameterized by
+    one boolean produces both behaviors.
+  * **F1.2 priority anchor (EIP-7702 strictness)**: the
+    high-s twin of a real auth-tuple signature is rejected
+    by `SetCodeAuthorization.Authority()` with
+    `types.ErrInvalidSig`. Confirms #110's low-s rule is in
+    force.
+  * **F2.1 priority malleability-bypass anchor (the
+    strongest end-to-end test)**: a 3-step empirical
+    walkthrough shows:
+    1. Victim signs auth tuple with low-s; recovery yields
+       expected signer.
+    2. Attacker computes high-s twin `(r, n-s, 1-v)`.
+    3a. ECRECOVER on the same digest (per item #85) would
+        accept the twin and recover the *same* signer.
+    3b. EIP-7702 `Authority()` on the twin REJECTS via
+        the low-s gate.
+    The asymmetry blocks the attack. ECRECOVER's lenience
+    is preserved (backward compat) without exposing
+    EIP-7702 to malleability.
+  * **H4 threshold constant**: `halfN = 0x7fff…20a0` =
+    `secp256k1n / 2` per EIP-2. Same threshold value used
+    by both branches of `ValidateSignatureValues`; only the
+    `if homestead && s > halfN` gate differs.
+
+The probe drives live geth symbols:
+`crypto.ValidateSignatureValues`, `crypto.GenerateKey`,
+`crypto.PubkeyToAddress`, `crypto.S256`, `crypto.Sign`,
+`crypto.Keccak256`, `vm.PrecompiledContractsPrague` (at
+0x01), `types.SetCodeAuthorization`, `types.SignSetCode`,
+`types.SetCodeAuthorization.Authority`, `types.ErrInvalidSig`.
+Drift in any of them at vendor bumps breaks the probe
+immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict three-way asymmetry across all six clients)
+anchored on the geth side via 22 corner cases including the
+priority H1 ECRECOVER acceptance test (real-key signed
+high-s twin recovers same address), the F1.2 EIP-7702
+rejection, and the F2.1 end-to-end observe-and-flip
+malleability-bypass demonstration.
+
+The deliberate asymmetry — ECRECOVER lenient (backward
+compat) + tx admission strict (EIP-2) + EIP-7702 auth
+strict (cross-cut with #110/#135) — is empirically
+witnessed as a single coherent design. Cross-cuts items
+#85 (ECRECOVER input format), #110 (EIP-7702 low-s rule).
