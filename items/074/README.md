@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-05
+last_update: 2026-05-08
 builds_on: [71, 72, 73]
 eips: []
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -896,3 +896,65 @@ saturation encodings, and end-of-code PUSH32-overflow padding
 (each client's analysis pads differently — geth's bitvec stops at
 code length, revm pads the bytes with `0x00` STOP, ethrex uses
 sorted `Vec<u32>` and ignores positions ≥ `code.len()`).
+
+## Empirical anchor
+
+`probe/check_control_flow.go` runs against geth's vendor tree via
+`runtime.Execute` (a thin wrapper over `vm.EVM.Call`) and asserts
+both the gas consumed and the success / `ErrInvalidJump` outcome
+for the bytecodes from the README's `Empirical tests` section,
+plus the constants from H1.
+
+  * **H1 constants**: `vm.GasMidStep == 8`, `vm.GasSlowStep == 10`,
+    `vm.GasQuickStep == 2`, `params.JumpdestGas == 1`.
+  * **H2 saturation equivalence**: seven `uint256.Int` values
+    spanning `{0, 3, 2^32-1, 2^32, 2^64-1, 2^64, 2^256-1}` are
+    classified by the four documented idioms (geth's
+    `Uint64WithOverflow`, revm/ethrex's `as_usize_saturated!`,
+    nethermind's `> int.MaxValue`, besu's `dest.toInt()` after
+    `trimLeadingZeros`) — for code length 5 they all agree on the
+    same in-bounds / out-of-bounds verdict.
+  * **J1**: `PUSH1 0x03, JUMP, JUMPDEST, STOP` consumes exactly
+    `3 + 8 + 1 = 12` gas and returns no error.
+  * **J2**: `PUSH1 0x5B, JUMP, STOP` (target = 91, code length = 4)
+    halts with `ErrInvalidJump` and burns the full 100,000 gas
+    budget.
+  * **J3**: `PUSH32 0xFF…FF, JUMP, STOP` (`u256::MAX` target)
+    halts with `ErrInvalidJump` and burns the full budget.
+  * **J4 (PUSH-immediate masking)**: `PUSH1 5, JUMP, PUSH32 (32 ×
+    0x5B), JUMPDEST, STOP` — code byte at offset 5 is `0x5b` but
+    sits inside the PUSH32 immediate; jump to offset 5 is rejected
+    with `ErrInvalidJump`. **J4b**: same layout, target = 36 (the
+    real `JUMPDEST` after the immediate), succeeds with `12` gas
+    used.
+  * **I1**: JUMPI-taken `PUSH1 1, PUSH1 6, JUMPI, STOP, JUMPDEST,
+    STOP` consumes `3 + 3 + 10 + 1 = 17` gas.
+  * **I2**: JUMPI-not-taken `PUSH1 0, PUSH1 6, JUMPI, STOP, …`
+    consumes `3 + 3 + 10 = 16` gas (the JUMPDEST is never
+    executed).
+  * **P1**: `PC, MSTORE, RETURN(32)` returns 32 zero bytes — PC
+    opcode pushes its own offset (0).
+  * **P2**: `PUSH1 0, POP, PC, MSTORE, RETURN(32)` returns 3 — PC
+    pushes the byte offset of the PC opcode itself.
+  * **G1**: `GAS, MSTORE, RETURN(32)` with `GasLimit = 100,000`
+    returns 99,998 — GAS pushes `gas_remaining` AFTER the GAS
+    opcode's own 2-gas charge.
+  * **G2**: `GAS, GAS, MSTORE, RETURN(32)` returns 99,996 (second
+    GAS pushes first-GAS-result minus 2).
+  * **D1**: empty code halts immediately with no error and 0 gas.
+  * **D2**: `PUSH32 0xFF 0xFF` (truncated immediate) — PUSH32
+    reads its 32-byte immediate (zero-padded to 30 zero bytes),
+    PC reaches end of code → implicit STOP. Cost: just the
+    PUSH32's 3 gas.
+
+27 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe drives the live
+geth interpreter loop, so the J1/I1/G1/G2 gas totals exercise the
+two-step JUMP-then-JUMPDEST charge sequence end-to-end (8 gas in
+the JUMP handler, 1 gas in the next dispatch cycle's JUMPDEST
+handler) and confirm that the geth client matches the canonical
+schedule. ethrex's gas-fusion convention produces the same total
+(`8 + 1 = 9`) by construction (see Findings/ethrex), and the J3 /
+J4 PUSH-immediate masking outcomes are predicates over the
+bytecode (not the interpreter), so the geth-only run validates
+the audit's load-bearing claims for these vectors.
