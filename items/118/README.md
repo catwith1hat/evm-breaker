@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [96, 103, 114, 115, 116, 117]
 eips: [EIP-4895]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -628,3 +628,99 @@ Recommendations for follow-up (out of scope):
 4. **Transaction sigHash for type-4** — `keccak256(0x04 ||
    RLP(10 fields))`.
 5. **Authorization sigHash** (EIP-7702 MAGIC = 0x05).
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_withdrawal_encoding.go`. The probe drives
+geth's auto-generated `Withdrawal.EncodeRLP`,
+`Withdrawals.EncodeIndex`, `types.DeriveSha`,
+`trie.NewStackTrie`, `params.GWei`, and `types.EmptyRootHash`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/118/probe/check_withdrawal_encoding.go
+
+[precondition] params.GWei = 1_000_000_000
+
+[H1, H3, H6] EncodeIndex bytes match canonical re-impl across
+              7 amount values (0, 1, 32, 1e9, 2^32-1, 2^63, 2^64-1)
+
+[T1.2] hand-computed minimum-size withdrawal:
+       d8 80 80 94 <addr20> 80 (25 wire bytes)
+       — verified byte-for-byte
+
+[T2.1 priority] address 0x00…01 emitted as 0x94 || 19 zeros || 0x01
+[T2.2 priority] amount=0 → 0x80
+[T2.3]          amount=1 → 0x01
+[T2.4]          amount=u64::MAX → 0x88 + 8 0xff bytes
+[T2.5]          large CL-side index (2^63-1) → 0x88 + 8 bytes
+
+[H2] no Wei conversion at encode: amount=1 → 0x01 (NOT 0x84 3b9aca00)
+
+[T1.1] 16-withdrawal block: DeriveSha root matches canonical re-impl
+       = 0xbc59b3fc3ef38d0bef743c792eb863a54b0d5160991f292d09f412d753bb8011
+
+[T1.3] zero-withdrawals → empty-trie-root
+       = 0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421
+       (matches types.EmptyRootHash)
+
+[round-trip] encode → decode preserves all 4 fields
+[field count] decoded as 4-field RLP list
+[H4] 32 Gwei × params.GWei = 32_000_000_000 Wei
+
+Done. Checks: 29  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Byte-equality across 7 amount values** vs canonical
+    re-impl: 0, 1, 32, 1e9, 2^32-1, 2^63, 2^64-1. Tests all
+    RLP scalar encoding boundaries (empty, 1-byte, multi-byte
+    short, multi-byte long, max).
+  * **Hand-computed minimum-size** withdrawal (25 bytes:
+    `d8 80 80 94 <addr20> 80`) matches geth's output
+    exactly. Locks in the canonical layout for empty-amount
+    + zero-index + zero-validator cases.
+  * **No Wei conversion at encode** (H2): the encoding of
+    `amount=1` is `0x01` (1 byte), NOT `0x84 3b9a ca00`
+    (the encoding of 1e9). This empirically verifies that
+    the encoding is at the Gwei layer, not the Wei layer.
+  * **withdrawalsRoot end-to-end** for a 16-withdrawal
+    block: `DeriveSha` produces the same root as a
+    hand-rolled stack trie populated with canonical
+    re-impl bytes. This is the strongest H1+H5 anchor.
+  * **Empty-list root**: `withdrawalsRoot` for zero
+    withdrawals = `0x56e81f17…b421` = `types.EmptyRootHash`
+    = `keccak256(rlp(""))`. Matches the well-known empty
+    trie root constant.
+  * **Round-trip**: encoded withdrawal RLP-decodes back to
+    all 4 fields with values intact (Index 0xdeadbeef,
+    Validator 0xfeed, Address, Amount 32_000_000_000).
+  * **Field count**: decoded as exactly 4-field RLP list.
+  * **H4 Wei conversion**: `32 Gwei × params.GWei =
+    32_000_000_000 Wei` confirms `params.GWei = 1e9` is
+    used for the conversion at withdrawal-application time.
+
+The probe drives live geth symbols: `types.Withdrawal`,
+`types.Withdrawals`, `Withdrawals.EncodeIndex`,
+`Withdrawal.EncodeRLP`, `types.DeriveSha`,
+`types.EmptyRootHash`, `params.GWei`, `trie.NewStackTrie`,
+`rlp.AppendUint64`. Drift in any of them at vendor bumps
+breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side; the other five clients are source-code-reviewed
+via the cross-reference table for field order, Gwei
+encoding, address canonicalization, Wei conversion at
+application time, list-position trie key, and canonical
+scalar encoding.
+
+Together with #103 (bloom), #114 (cumGas), #115 (receipt
+RLP), #116 (log RLP), and #117 (tx RLP), this **completes
+the block-level trie-root subsystem audit at Prague**:
+end-to-end consensus computation of `transactionsRoot`,
+`receiptsRoot`, and `withdrawalsRoot` is empirically
+witnessed across the audit.
