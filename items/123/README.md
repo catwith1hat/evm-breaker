@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [108, 121, 122]
 eips: [EIP-4844]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -710,3 +710,97 @@ Recommendations for follow-up (out of scope):
    audit on the per-fork update-fraction constants.
 6. **Type-1 / Type-2 / Type-3 tx sigHash** (cross-fork
    pattern).
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_blob_gas_gating.go`. The probe drives geth's
+live `eip4844.VerifyEIP4844Header` and `eip4844.CalcExcessBlobGas`
+plus a verbatim re-statement of the pre/post-Cancun gate
+from `consensus/beacon/consensus.go:254-272`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/123/probe/check_blob_gas_gating.go
+
+[precondition] BlobTxBlobGasPerBlob = 131_072
+
+[Case A] Cancun + valid (blobGasUsed=0, expectedExcess) → ACCEPT
+[Case B] Cancun + blobGasUsed = 6 × GAS_PER_BLOB (target) → ACCEPT
+[Case C] Cancun + blobGasUsed missing → "header is missing blobGasUsed"
+[Case D] Cancun + excessBlobGas missing → "header is missing excessBlobGas"
+[Case E] Cancun + blobGasUsed = GAS_PER_BLOB+1 (not a multiple)
+         → "blob gas used 131073 not a multiple of blob gas per blob 131072"
+[Case F] Cancun + blobGasUsed = 1000 × GAS_PER_BLOB (above max)
+         → "blob gas used 131072000 exceeds maximum allowance 2752512"
+[Case G] Cancun + excessBlobGas mismatch
+         → "invalid excessBlobGas: have 1, want 0"
+[Case H] pre-Cancun + blobGasUsed present
+         → "invalid blobGasUsed: have 0, expected nil"
+[Case I] pre-Cancun + excessBlobGas present
+         → "invalid excessBlobGas: have 0, expected nil"
+[Case J] pre-Cancun + both absent → ACCEPT
+
+[sanity] CalcExcessBlobGas(parent.excess=0, parent.used=0) = 0
+
+Done. Checks: 12  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **All 5 H1 value-validation rules empirically witnessed**:
+    - presence of blobGasUsed (Case C)
+    - presence of excessBlobGas (Case D)
+    - blobGasUsed % BlobTxBlobGasPerBlob == 0 (Case E)
+    - blobGasUsed ≤ MaxBlobGasPerBlock (Case F)
+    - excessBlobGas == CalcExcessBlobGas(parent, ...) (Case G)
+  * **H2/H3 corner cases**: pre-Cancun + present (H, I) and
+    Cancun + missing (C, D) both reject. Pre-Cancun + absent
+    (J) accepts.
+  * **Real `eip4844.VerifyEIP4844Header` invocation**: the
+    probe constructs real `*types.Header` objects and passes
+    them to geth's verification function. Drift in the
+    function's behavior at vendor bumps breaks the probe
+    immediately.
+  * **Concrete error messages**: each rejection's exact
+    error string is captured and verified, locking in the
+    spec semantics.
+  * **CalcExcessBlobGas sanity**: `(parent.excess=0,
+    parent.used=0)` → child excess = 0, anchoring the
+    formula.
+  * **BlobTxBlobGasPerBlob = 131_072 = 2^17**: the spec
+    constant for blob gas per single blob.
+
+The probe drives live geth symbols:
+`eip4844.VerifyEIP4844Header`, `eip4844.CalcExcessBlobGas`,
+`params.BlobTxBlobGasPerBlob`, `params.MainnetChainConfig`,
+`types.Header`. Drift in any of them at vendor bumps breaks
+the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side with full value-validation testing of all 5
+H1/H2/H3 rules. The other five clients are
+source-code-reviewed via the cross-reference table for
+presence checks, value validation (parent-derived
+`CalcExcessBlobGas`, GAS_PER_BLOB modulo, max-blob check),
+and bidirectional fork-gating.
+
+This **closes the systematic header-field-fork-gating
+audit class** for Cancun-introduced fields. Cumulative
+profile across #108, #121, #122, #123:
+
+  * 4 fields audited; 3 of 4 show divergences at
+    reachability D for synthetic blocks.
+  * `excessBlobGas`/`blobGasUsed` (this item, #123) is the
+    only fork-gated field where all six are uniformly
+    strict — likely because EIP-4844 shipped with mature,
+    well-tested validation infrastructure across all
+    clients.
+  * Universal-strict clients across all 4 fields:
+    erigon, revm/reth.
+  * Per-client gaps cluster around fields requiring
+    fork-dispatch reasoning (`requestsHash`),
+    Shanghai-specific contexts (`withdrawalsRoot`), or
+    later-added validation paths (`parentBeaconBlockRoot`).
