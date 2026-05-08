@@ -160,7 +160,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#151](items/151/) | EIP-3675 post-merge header invariants enforcement at Prague | final |
 | [#152](items/152/) | CALL value transfer destination for delegated EOA at Prague | final |
 | [#153](items/153/) | secp256k1 recovery backend edge cases at Prague | final |
-| [#154](items/154/) | EIP-7708 transfer logs under EIP-7702 delegation | source-code-reviewed |
+| [#154](items/154/) | EIP-7708 transfer logs under EIP-7702 delegation | final |
 | [#155](items/155/) | EOF activation versus EIP-7702 designator namespace | source-code-reviewed |
 | [#156](items/156/) | EIP-7951 P-256 verify precompile edge cases | source-code-reviewed |
 | [#157](items/157/) | EIP-8037 state-gas implementation completeness at Amsterdam | source-code-reviewed |

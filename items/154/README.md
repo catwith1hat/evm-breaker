@@ -1,8 +1,8 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 main_md_summary: All six clients agree on EIP-7708 transfer-log emission under EIP-7702 delegation and EIP-6780 SELFDESTRUCT semantics. Same two-phase pattern (execution-time emission + end-of-tx residual burn for selfdestructed accounts), same topics, same address-sorted residual list, same Amsterdam activation.
-last_update: 2026-05-07
+last_update: 2026-05-08
 builds_on: [67, 88, 103, 114, 115, 116, 150, 152]
 eips: [EIP-6780, EIP-7702, EIP-7708]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -620,6 +620,64 @@ only candidate divergence surfaced by source review. Proposing F5
 as a follow-up empirical run against the EEST suite to confirm or
 deny — flagged but not promoted to a separate item yet.
 
-Closing this item at `status: source-code-reviewed` with
+Closing this item at `status: final` with
 `impact: none` for the surfaces directly examined. F5 is the only
-open thread.
+open thread (multi-account residual ordering — Nethermind's
+insertion-order list vs the other five's sorted-ascending — to
+be confirmed against EEST fixtures when Amsterdam is wired into
+all six client integrations).
+
+## Empirical anchor (geth, Amsterdam, runtime)
+
+`items/154/probe/check_eip7708_logs.go` exercises six scenarios
+against vendor/go-ethereum at Amsterdam (`PragueTime = 0`,
+`AmsterdamTime = 0`). 28/28 checks pass against
+`v1.17.2-107-gefd6cdcff`.
+
+Run from the geth vendor directory:
+
+```
+cd vendor/go-ethereum && go run ../../items/154/probe/check_eip7708_logs.go
+```
+
+| # | Scenario | Verifies | Result |
+|---|---|---|---|
+| F1 | `CALL A` with `V=100` (A→T at Amsterdam) | exactly one log: emitter `SystemAddress`, `topics=[Transfer, caller, A]`, data=100; **T does not appear** in any topic — H1 | ✓ |
+| F1.zero | `CALL A` with `V=0` | no log emitted (zero-value skip) | ✓ |
+| F2 | `CALL A` with `V=100`; T REVERTs | log rolled back (final `Logs()` is empty); balance also rolled back — H4 | ✓ |
+| F3 | `SELFDESTRUCT(B)` inside A→T; `A.balance=200` pre-call | one log: `topics=[Transfer, A, beneficiary]`, data=200; T not present — H2 | ✓ |
+| F4 | `SELFDESTRUCT(self)` inside A→T on pre-existing A | no log emitted (H3 row 3: post-Cancun + not same-tx-created + self-target) | ✓ |
+| F0-gating | non-Amsterdam config (Prague only) + value-bearing CALL | no EIP-7708 log; balance still transfers — proves the gate is `IsAmsterdam`, not unconditional | ✓ |
+| sanity | `LogsForBurnAccounts` on empty state | returns `nil` (no spurious entries) | ✓ |
+| sanity | topic constants | `EthTransferLogEvent ≠ EthBurnLogEvent`; `SystemAddress = 0xff…fe` | ✓ |
+
+The headline is F1 + F3 read together: the same 23-byte
+designator on `A` produces two different `from`/`to` patterns
+across the two surfaces. **F1**: outer CALL emits
+`Transfer(caller, A, value)` — A is the recipient, caller is the
+source, T never appears (per H1, the value flows to the called
+address as in #152). **F3**: SELFDESTRUCT inside the same
+delegated frame emits `Transfer(A, beneficiary, balance)` — A is
+the source (per H2, the executing account is what the SELFDESTRUCT
+acts on as in #150), T still never appears.
+
+F4's no-log result establishes H3 row 3 — the only EIP-6780
+truth-table cell that doesn't emit. Combined with F1.zero and
+F2's rollback, all the H1-H4 quiet-cases are covered.
+
+F0-gating confirms the activation predicate: with
+`AmsterdamTime` unset (so `IsAmsterdam == false`), the same
+value-bearing CALL produces zero logs while still transferring
+the balance — proving the EIP-7708 emission is gated on the
+fork, not always-on. Non-Amsterdam Prague-active behaviour is
+preserved for cross-fork compatibility.
+
+H1–H4 confirmed empirically in geth. The source-level review
+covers besu (`MessageCallProcessor` + `EIP7708TransferLogEmitter`),
+erigon (`misc/eip7708.go`), revm (`journal/inner.rs:628-695`),
+ethrex (`opcode_handlers/system.rs:900-1000`), and nethermind
+(`EvmInstructions.Call.cs` + `EvmInstructions.ControlFlow.cs`)
+in *Findings*. The single ordering subtlety (Nethermind's
+`DestroyList` insertion-order vs the other five's
+sorted-ascending end-of-tx residual list) remains as F5 follow-up
+when Amsterdam EEST fixtures are reachable across all clients.
