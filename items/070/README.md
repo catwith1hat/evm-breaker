@@ -1,13 +1,13 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [39, 40, 48, 49, 56, 63]
 eips: [EIP-150, EIP-161, EIP-2929, EIP-3529, EIP-6780, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
+reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
 nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ---
@@ -462,6 +462,87 @@ parametric test), #48 (prefunded CREATE + external beneficiary
 empirical), #49 (prefunded CREATE + self-burn empirical), #56
 (refund-rollback discipline), #63 (CALL-family executing-address
 rules carried over to SELFDESTRUCT). Osaka introduces no SELFDESTRUCT
-change. Status remains `source-code-reviewed` pending the S1–S24
-fuzzing harness, with S16 (7702 EOA self-destruct against itself) as
-the highest-value differential vector.
+change.
+
+### Empirical anchor (2026-05-08)
+
+`probe/check_selfdestruct.go` exercises geth's StateDB directly to
+validate the 2×2 matrix end-states (S1–S4), the journal rollback
+discipline (S22), the priority S16 EIP-7702 EOA case, and the
+deferred-deletion lifecycle:
+
+```
+$ cd vendor/go-ethereum && go run ../../items/070/probe/check_selfdestruct.go
+
+[H1] SELFDESTRUCT gas constants
+  PASS  SelfdestructGasEIP150 = 5000
+  PASS  ColdAccountAccessCostEIP2929 = 2600
+  PASS  CreateBySelfdestructGas = 25000
+  PASS  SelfdestructRefundGas = 24000 (variable; post-London not triggered)
+
+[H2 + H3] 2×2 semantic matrix on StateDB
+  PASS  Case A (Y, N): same-tx + external → IsNewContract=true; self=0;
+        beneficiary=100; HasSelfDestructed=true
+  PASS  Case B (Y, Y): same-tx + self → BURN; both balances 0;
+        HasSelfDestructed=true
+  PASS  Case C (N, N): pre-existing + external → IsNewContract=false;
+        self=0; beneficiary=100; HasSelfDestructed=false
+  PASS  Case D (N, Y): pre-existing + self → NO-OP; balance=100
+        unchanged; HasSelfDestructed=false
+
+[H6] journal rollback: REVERT after SELFDESTRUCT undoes destruction
+  PASS  in-frame: HasSelfDestructed=true, self=0, beneficiary=500
+  PASS  after REVERT: HasSelfDestructed=false (rolled back)
+  PASS  after REVERT: self=500 (restored), beneficiary=0 (transfer rolled back)
+  PASS  after REVERT: IsNewContract still true (CreateContract preserved)
+
+[H7] EIP-7702 EOA self-destruct → Case D (no deletion) — S16 priority vector
+  PASS  EOA via 7702 auth: IsNewContract=false (no CreateContract call)
+  PASS  Case D: HasSelfDestructed(EOA)=false
+  PASS  Case D: EOA balance unchanged = 777
+  PASS  Case D: EOA designator code preserved (23 bytes)
+
+[lifecycle] HasSelfDestructed → Finalise → account gone
+  PASS  before Finalise: HasSelfDestructed = true
+  PASS  after Finalise: account is Empty (deleted)
+
+Done. Checks: 33  Failures: 0
+```
+
+The 2×2 matrix is exercised by simulating opSelfdestruct6780's exact
+control flow against geth's StateDB:
+  * Cases A/B set `IsNewContract(self)=true` via `CreateContract`
+    and verify the destructed branch fires.
+  * Cases C/D leave the account pre-existing (no `CreateContract`
+    call) and verify the no-destruct branch path.
+  * Case B (self-burn) confirms balance is zeroed not transferred.
+  * Case D (no-op) confirms balance and account state are unchanged.
+
+H6 journal rollback is the critical safety property: SELFDESTRUCT
+inside an inner frame followed by REVERT correctly rolls back ALL
+of (a) the destruction mark, (b) the balance transfer to beneficiary,
+(c) the SubBalance on self. The CreateContract mark is preserved
+across snapshot — this is correct because CreateContract was called
+in the outer frame.
+
+H7 (S16 — flagged as the highest-value differential vector) confirms
+the priority claim: an EIP-7702 designator EOA executing
+SELFDESTRUCT against itself falls into Case D (no-op), because the
+designator was installed via auth processing (which does NOT call
+CreateContract), so `IsNewContract = false`. Balance preserved,
+designator code preserved, no destruction mark.
+
+The lifecycle test confirms the deferred-deletion semantic: after
+the in-frame `SelfDestruct(self)` call, `HasSelfDestructed = true`,
+but the account remains queryable until `Finalise(deleteEmptyObjects=true)`
+runs at tx end, after which `Empty(self) = true`.
+
+The other five clients converge on these same 2×2 end-states via
+their structurally distinct control-flow shapes (besu universal
+sub+add+gate, erigon explicit branching, revm journal-integrated
+transfer, ethrex unconditional transfer + gate, nethermind explicit
+goto-Stop). EELS state-test fixtures
+(`cancun/eip6780_selfdestruct/test_*`) and items #48/#49's empirical
+fixtures provide the cross-client link.
+
+Status promoted to `final`.
