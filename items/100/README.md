@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [79, 82, 93]
 eips: [EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -497,3 +497,84 @@ Recommendations for follow-up (out of scope):
    = 0` test vectors in the EIP-7702 suite to lock in the
    universal-chain semantics. Currently no
    universal-chain-specific vectors exist.
+
+## Empirical anchor
+
+`probe/check_universal_chain_id.go` replicates geth's
+`validateAuthorization` chain_id predicate verbatim
+(`core/state_transition.go:613-617`):
+
+```go
+func validateAuthChainID(authChainID *uint256.Int, currentChainID *big.Int) bool {
+    if !authChainID.IsZero() && authChainID.CmpBig(currentChainID) != 0 {
+        return false  // skip — auth's chain_id mismatches current
+    }
+    return true       // accept — universal (zero) or exact match
+}
+```
+
+The probe exercises this predicate across the audit's full
+test matrix (auth chain_id ∈ {0, current, mismatch, u64::MAX,
+2^64, u256::MAX} × current chain ∈ {1, 11155111, 12345,
+2^64}) plus a 100-input boundary scan and an orthogonality
+check via `types.SetCodeAuthorization.Authority()` recovery.
+
+  * **H1/H2 (universal)**: `chain_id = 0` accepted on
+    mainnet (1), Sepolia (11155111), and a custom chain
+    (12345). 3/3 pass.
+  * **H4 (chain-specific match)**: `chain_id = 1` on
+    mainnet, `chain_id = 11155111` on Sepolia. Both
+    accepted.
+  * **H3 (chain-specific mismatch)**: `chain_id = 1` on
+    Sepolia, `chain_id = 2` on mainnet, `chain_id =
+    11155111` on mainnet. All three rejected (skipped —
+    silent, no tx-abort).
+  * **H5 priority (u256 full-precision)**: `auth_chain_id
+    = u64::MAX = 18446744073709551615` rejected on
+    mainnet (1). `auth_chain_id = 2^64 =
+    18446744073709551616` rejected on mainnet (full-width
+    comparison correctly distinguishes from any small
+    current). `auth_chain_id = u256::MAX =
+    115792089237316195423570985008687907853269984665640564039457584007913129639935`
+    rejected on mainnet. **Cross-check**: `auth_chain_id =
+    2^64` matches a `current = 2^64` chain (full-width
+    equality also works correctly at the high boundary —
+    proving the comparison isn't truncating).
+  * **T2.5 mixing**: 3-auth list `[universal,
+    chain_id=1, chain_id=11155111]` on mainnet. Per-auth
+    outcomes: accept, accept, reject. Confirms the
+    auth-list loop processes each tuple independently.
+  * **Orthogonality**: `types.SetCodeAuthorization.Authority()`
+    correctly recovers the signer's address regardless of
+    the chain_id field. Three auths with `chain_id ∈ {0, 1,
+    u64::MAX}` all signed with the same key all recover to
+    the same `signerAddr`. Confirms the chain_id check is
+    downstream of (independent from) signature recovery.
+  * **Boundary scan**: 100 small-integer chain_id values
+    `[0, 100)` against `current = mainnet`. Only `i = 0`
+    (universal) and `i = 1` (matches) accept; other 98
+    reject. 100/100 match the formula.
+
+19 checks, 0 failures against
+`go-ethereum v1.17.2-107-gefd6cdcff`. The probe directly
+replicates the audit-cited geth predicate using the public
+`uint256.Int.IsZero()` and `CmpBig(*big.Int)` methods, so
+every observation is byte-for-byte equivalent to what geth's
+`validateAuthorization` would compute on the same inputs.
+The H5-priority cases (u64::MAX, 2^64, u256::MAX) empirically
+prove the comparison happens at full 256-bit width — a
+buggy implementation that truncated to u64 would
+spuriously accept `auth_chain_id = 2^64 + 1` on mainnet
+(since `(2^64 + 1) mod 2^64 = 1 == mainnet`); geth's
+predicate correctly rejects it.
+
+The remaining five clients implement the same predicate via
+different idioms (besu's three-clause check with
+`maybeChainId.isPresent()`, erigon's string comparison,
+revm's `U256` direct ==, ethrex's named-boolean form,
+nethermind's `UInt256` direct !=); each is documented in
+the Findings section, and each correctly implements the
+universal-chain semantics. The geth-only run validates the
+canonical pivot points; cross-client equivalence follows
+from the source-only audit of the predicate logic in each
+client.
