@@ -28,7 +28,7 @@ error when length ≠ 23 or version-byte ≠ `0x00`. reth wires
 `Bytecode::new_raw`, which `expect`s success) into RPC and state-provider
 paths. The asymmetry is **not** mainnet-reachable post-EIP-3541 (no contract
 created after London can have an `0xEF`-prefixed runtime), and a mainnet
-MDBX scan of 2.3 M bytecodes (item44 scanner) returned zero malformed
+MDBX scan of 2.3 M bytecodes (`items/044/scan_mdbx`) returned zero malformed
 `0xef01...` candidates. It remains exploitable on **custom genesis / state
 fixtures / CTF environments** that pre-load malformed `0xef01...` runtime
 code: the other five clients accept the state and execute the bytecode as

@@ -125,7 +125,7 @@ and 0x02 prefixes.
 ```bash
 # Prerequisites: kurtosis CLI, docker, python3 with eth-account/ckzg/trie packages
 
-cd item127/kurtosis/
+cd items/127/kurtosis/
 bash run.sh            # start ethrex+geth Prague devnet
 python3 prove_fork.py  # demonstrate the split
 ```
