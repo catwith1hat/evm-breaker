@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [99, 119]
 eips: [EIP-7702, EIP-8037]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -452,3 +452,100 @@ give the strongest gas-accounting verification; F2.1 (codeHash-0
 authority) exercises the #99 cross-cut; F3.1 / F3.2 are deferred
 until the four clients without EIP-8037 plumbing add it ahead of
 the Amsterdam activation.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_auth_gas_constants.go`. The probe drives
+geth's live `params.CallNewAccountGas`,
+`params.TxAuthTupleGas`, and `core.IntrinsicGas` across
+auth-list sizes 0..1000:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/133/probe/check_auth_gas_constants.go
+
+[H1] CallNewAccountGas = 25000 (PER_EMPTY_ACCOUNT_COST)
+[H2] TxAuthTupleGas = 12500 (PER_AUTH_BASE_COST)
+[H3] refund constant = CallNewAccountGas - TxAuthTupleGas = 12500
+
+[F1.x] IntrinsicGas across N = 0/1/2/10/100/1000 auths
+  N=0   → 21000 (TxGas)
+  N=1   → 46000 (TxGas + 25000)
+  N=2   → 71000
+  N=10  → 271000
+  N=100 → 2_521_000
+  N=1000 → 25_021_000
+
+  Δ(N=2 - N=1) = 25000 (per-tuple delta verified)
+  Δ(N=10 - N=1) = 9 × 25000
+  Δ(N=1000 - N=100) = 900 × 25000
+
+[F1.1, F1.2] net cost:
+  fresh authority: 25000 (no refund)
+  existing authority: 12500 (= 25000 - 12500 = TxAuthTupleGas)
+
+[F2.2] N=1000 (= 25M intrinsic gas) — no overflow
+
+[H4 cross-check] CallNewAccountGas != 7500
+                 TxAuthTupleGas != 7500
+                 (Prague uses 25000/12500, NOT Amsterdam's 7500)
+
+[arithmetic] PER_EMPTY_ACCOUNT_COST = 2 × PER_AUTH_BASE_COST
+             (25000 = 2 × 12500) — Prague identity
+
+Done. Checks: 21  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Constant values** verified directly against geth's
+    `params` package: `CallNewAccountGas = 25000` (=
+    PER_EMPTY_ACCOUNT_COST), `TxAuthTupleGas = 12500` (=
+    PER_AUTH_BASE_COST). Drift in either constant at vendor
+    bumps breaks the probe immediately.
+  * **`core.IntrinsicGas` formula verification**: 6 auth-list
+    sizes × per-tuple delta verification empirically anchors
+    the formula `gas += N × 25000`. The deltas
+    `Δ(N=10 − N=1) = 9 × 25000` and `Δ(N=1000 − N=100) =
+    900 × 25000` confirm linear scaling.
+  * **Net cost identity**: at Prague, the existing-authority
+    net cost (`CallNewAccountGas − refund`) equals
+    `TxAuthTupleGas` exactly — i.e., 12500 in, 12500 out
+    after refund. This is the spec-mandated "halving"
+    incentive for delegating to an existing account.
+  * **H4 negation**: empirically rules out any accidental
+    use of EIP-8037's 7500 value in geth's Prague path —
+    neither constant equals 7500.
+  * **Prague identity**: `PER_EMPTY_ACCOUNT_COST = 2 ×
+    PER_AUTH_BASE_COST` (25000 = 2 × 12500) — a structural
+    relation that the EIP-7702 spec encodes.
+  * **F2.2 no-overflow**: 1000-element auth list (= 25M
+    intrinsic gas) computed cleanly with `uint64`
+    arithmetic.
+
+The probe drives live geth symbols: `params.CallNewAccountGas`,
+`params.TxAuthTupleGas`, `params.TxGas`, `core.IntrinsicGas`,
+`types.SetCodeAuthorization`. Drift in any of them breaks
+the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 21 corner cases including a 6-point
+auth-list-size sweep with delta verification. The other
+five clients are source-code-reviewed via the cross-reference
+table for constant values, intrinsic-gas formula, refund
+formula, and EIP-8037 fork-gating (where present in
+erigon and ethrex).
+
+Cross-cuts items #99 (EIP-161 empty-account predicate),
+#119 (EIP-7702 auth tuple sigHash). The #99 3-vs-3 split
+on the codeHash-0-but-non-empty edge case propagates to
+this surface as a divergent refund decision on synthetic
+state — no own divergence in this audit.
+
+ethrex's naming quirk (`PER_AUTH_BASE_COST = 7500` holding
+the EIP-8037 value despite the EIP-7702 name) is a cosmetic
+maintenance concern; behaviour is correct because the
+constant is only consulted on the Amsterdam branch.
