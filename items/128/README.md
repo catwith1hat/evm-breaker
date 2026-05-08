@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [119, 126]
 eips: [EIP-155, EIP-2718]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -446,3 +446,104 @@ fields are where divergences cluster.
 No code changes warranted. F2.1 (cross-client byte-equality) is the
 strongest standing regression target alongside the typed-sigHash
 tests from items #119 and #126.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_legacy_sighash.go`. The probe drives geth's
+live `EIP155Signer.Hash`, `FrontierSigner.Hash`,
+`PragueSigner.Hash`, `SignNewTx`, and `Sender` against
+hand-rolled canonical re-implementations of the pre- and
+post-EIP-155 forms:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/128/probe/check_legacy_sighash.go
+
+[H1] post-EIP-155 (9 fields): signer.Hash byte-equal to canonical
+     sign-and-recover round-trip succeeds
+[H2] pre-EIP-155 (6 fields): Frontier signer.Hash byte-equal to canonical
+     sign-and-recover round-trip succeeds
+[H3] trailing zero placeholders RLP-encode as 0x80 (not 0x00)
+     rlp(uint(0)) = [0x80] verified directly
+[H4] EIP155Signer.Hash differs from FrontierSigner.Hash on same fields
+     EIP155Signer.Hash = canonPostEIP155
+     FrontierSigner.Hash = canonPreEIP155
+[H5] PragueSigner on legacy tx produces same Hash as EIP155Signer
+     (signer dispatch correct on legacy tx)
+[F2.2] chainID = u64::MAX: byte-equality vs canonical
+[F2.3] CREATE legacy (To=nil → 0x80): sigHash matches canonical
+[F2.4] chainID=0 form ends with [0x80, 0x80, 0x80]
+[F3.1] legacy hash differs from type-2 hash on same fields
+[layout] canonical post-EIP-155 ends with [0x01, 0x80, 0x80] for chainID=1
+
+Done. Checks: 18  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **Two-pair byte-equality** (post-EIP-155, pre-EIP-155):
+    geth's signers match independent canonical re-impls
+    byte-for-byte. Drift in either form's field structure
+    breaks byte-equality.
+  * **Three-signer cross-equivalence (H5)**: `PragueSigner`
+    and `EIP155Signer` produce the same hash on legacy txs
+    — empirically anchors the signer-dispatch-by-fork
+    pattern.
+  * **H3 zero-encoding**: the trailing `(0, 0)` placeholders
+    encode as the RLP empty-string byte `0x80`, NOT as
+    integer-zero. Verified both directly via
+    `rlp.EncodeToBytes(uint(0)) = [0x80]` and via the last
+    two bytes of the post-EIP-155 preimage. The chainID=0
+    edge case (F2.4) produces three trailing `0x80` bytes
+    (one for each of chainID, R, S placeholders).
+  * **Layout anchor**: for chainID=1 (mainnet), the
+    post-EIP-155 preimage ends with the literal bytes
+    `[0x01, 0x80, 0x80]` — the chainID byte (RLP integer 1
+    = `0x01`) followed by the two zero placeholders.
+  * **F2.2 u64::MAX boundary**: the largest representable
+    u64 chainID is handled correctly with no overflow.
+  * **F2.3 CREATE legacy**: `To=nil` encodes as `0x80`; the
+    canonical re-impl matches geth byte-for-byte.
+  * **F3.1 cross-class invariance**: legacy hash differs
+    from type-2 hash on same logical fields — confirms
+    type-byte placement is outside the RLP list (legacy has
+    no type byte; typed prepends one).
+
+The probe drives live geth symbols: `types.LegacyTx`,
+`types.EIP155Signer`, `types.FrontierSigner`,
+`types.PragueSigner`, `types.NewEIP155Signer`,
+`types.NewPragueSigner`, `types.SignNewTx`,
+`types.DynamicFeeTx`, `crypto.Keccak256`,
+`crypto.PubkeyToAddress`, `crypto.GenerateKey`,
+`rlp.EncodeToBytes`. Drift in any of them at vendor bumps
+breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via byte-equality across both EIP-155 forms,
+direct verification of zero-placeholder encoding, and
+sign-and-recover round-trips. The other five clients are
+source-code-reviewed via the cross-reference table for
+6/9-field selector logic, zero-placeholder encoding, and
+canonical chainID handling.
+
+This **closes the EIP-155 + EIP-2718 sigHash audit
+family** (items #119, #126, #128) covering all 7 sigHash
+variants × 6 clients with **zero divergences**:
+
+| Variant | Item | Field count | Type byte |
+|---|---|---|---|
+| Legacy pre-EIP-155 | #128 | 6 | none |
+| Legacy post-EIP-155 | #128 | 9 | none |
+| Type-1 (EIP-2930) | #126 | 8 | 0x01 |
+| Type-2 (EIP-1559) | #126 | 9 | 0x02 |
+| Type-3 (EIP-4844) | #126 | 11 | 0x03 |
+| Type-4 (EIP-7702) | #119 | 10 | 0x04 |
+| Auth (EIP-7702) | #119 | 3 | 0x05 (MAGIC) |
+
+The sigHash subsystem is the most uniformly-implemented
+part of the Ethereum consensus stack — in stark contrast
+to the header-field-fork-gating audit class (#108/#121/#122,
+where 3 of 4 fields show divergences).

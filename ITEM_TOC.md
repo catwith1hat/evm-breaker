@@ -134,7 +134,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#125](items/125/) | `MAX_BLOBS_PER_BLOCK` enforcement at Prague (EIP-7691) | final |
 | [#126](items/126/) | Type-1 / Type-2 / Type-3 transaction sigHash at Prague | final |
 | [#127](items/127/) | Blob versioned hash version byte (`KZG_COMMITMENT_VERSION`) at Prague | final |
-| [#128](items/128/) | Legacy transaction sigHash with EIP-155 at Prague | source-code-reviewed |
+| [#128](items/128/) | Legacy transaction sigHash with EIP-155 at Prague | final |
 | [#129](items/129/) | EIP-2537 BLS12-381 G1_ADD / G2_ADD precompile point-at-infinity at Prague | source-code-reviewed |
 | [#130](items/130/) | EIP-2537 BLS12-381 PAIRING_CHECK precompile (0x0f) at Prague | source-code-reviewed |
 | [#131](items/131/) | EIP-2537 BLS12-381 MAP_FP_TO_G1 (0x10) / MAP_FP2_TO_G2 (0x11) at Prague | source-code-reviewed |
