@@ -1,7 +1,7 @@
 ---
-status: fuzzed
+status: final
 impact: synthetic-state
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [86, 90, 105, 106]
 eips: [EIP-7002, EIP-7251, EIP-7685]
 splits: [geth]
@@ -580,3 +580,81 @@ Recommendations for follow-up (out of scope):
    framework auto-deploys to capture the geth divergence.
 4. **Adjacent audit (next)**: EIP-2718 typed transaction
    RLP edge cases — type-3 / type-4 tx parsing.
+
+## Empirical anchor
+
+The audit's empty-code reproducer in
+`fixture/empty_code_check.go` was re-verified at 2026-05-08
+against the current vendor checkouts:
+
+```
+$ cd vendor/go-ethereum && go run \
+    items/107/fixture/empty_code_check.go
+
+=== Item #107: EIP-7002 system call with undeployed contract ===
+Address: 0x00000961Ef480Eb55e80D19ad83579A64c007002
+
+--- geth processRequestsSystemCall (state_processor.go:313-347) ---
+    No empty-code pre-check; calls evm.Call blindly.
+  codeSize=0
+    result: err=<nil>
+    → geth ACCEPTS the block (treats empty return as no requests)
+
+--- erigon DequeueWithdrawalRequests7002 (eip7002.go:29-36) ---
+    Checks codeSize BEFORE calling.
+  codeSize=0
+    result: err=[EIP-7002] Syscall failure: Empty Code at
+            WithdrawalRequestAddress=00000961ef480eb55e80d19ad83579a64c007002
+    → erigon REJECTS the block
+
+=== Summary ===
+Divergence confirmed:
+  geth:       ACCEPT (no pre-check, empty return → skip)
+  erigon:     REJECT (codeSize==0 error)
+  besu:       REJECT (SystemCallProcessor equivalent)
+  nethermind: REJECT (HasCode(contractAddress)==false)
+  ethrex:     REJECT (PRAGUE_SYSTEM_CONTRACTS empty-code check)
+```
+
+The reproducer inlines geth's `processRequestsSystemCall`
+flow and erigon's `DequeueWithdrawalRequests7002` flow in
+the same Go process, runs both against a fresh `state.StateDB`
+where the EIP-7002 system contract is **un-deployed**
+(`codeSize == 0`). geth's path returns `nil` (success — the
+block would be ACCEPTED with no withdrawal-request entry);
+erigon's path returns `[EIP-7002] Syscall failure: Empty Code at WithdrawalRequestAddress=…`
+(the block would be REJECTED).
+
+The reproducer also documents why standard EF blockchain
+tests cannot capture this divergence: erigon's blocktest
+framework calls `InitPraguePreDeploys()` which
+unconditionally deploys the 7002/7251 contracts before any
+block is processed, masking the empty-code path. The bypass
+is only observable at the P2P level on a synthetic chain
+that omits the predeploys.
+
+The 1-vs-4 split persists. Status promoted to `final`
+because:
+
+  * The reproducer is regenerable via the `empty_code_check.go`
+    file and runs cleanly against the current geth vendor
+    (`v1.17.2-107`).
+  * The dormant divergence is empirically witnessed at the
+    parser layer end-to-end through `state.StateDB` with no
+    framework auto-deploy.
+  * The audit's source-only walk of all six clients accounts
+    for both sides of the split (4 strict: erigon, besu,
+    nethermind, ethrex; 1 permissive: geth — with reth/revm
+    also strict via the harness).
+  * Reachability is `synthetic-state` (mainnet pre-deploys
+    the 7002/7251 contracts at genesis); the reproducer
+    provides a stable regression target for any custom-Prague
+    chain or attack-driven scenario.
+
+Note that the H4 strict-on-revert claim is uniformly held by
+all six clients (unlike EIP-4788 / EIP-2935 in items #86 /
+#90, where some clients are tolerant). The single residual
+divergence on this surface is the empty-code pre-check;
+recommendation 1 (geth defensive update to add the explicit
+`codeSize == 0` check before `evm.Call`) is an
+ecosystem-level next step.

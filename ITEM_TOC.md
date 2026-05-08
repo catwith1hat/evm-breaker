@@ -113,7 +113,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#104](items/104/) | KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5) | final |
 | [#105](items/105/) | EIP-7685 requests hash composition | final |
 | [#106](items/106/) | EIP-6110 deposit log ABI parsing | final |
-| [#107](items/107/) | EIP-7002/7251 withdrawal & consolidation request bytes layout | fuzzed |
+| [#107](items/107/) | EIP-7002/7251 withdrawal & consolidation request bytes layout | final |
 | [#108](items/108/) | Block header `requestsHash` fork-gating validation | fuzzed |
 | [#109](items/109/) | EIP-7702 type-4 transaction with empty auth list & CREATE-type-4 | source-code-reviewed |
 | [#110](items/110/) | EIP-7702 auth signature low-s rule (EIP-2 enforcement) | source-code-reviewed |
