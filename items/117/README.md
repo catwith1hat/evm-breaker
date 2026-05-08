@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [103, 109, 111, 112, 114, 115, 116]
 eips: [EIP-2718, EIP-2930, EIP-1559, EIP-4844, EIP-7702]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -686,3 +686,113 @@ Recommendations for follow-up (out of scope):
    cap.
 6. **System-call gas accounting at block level** — does
    refund propagate from system calls?
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via
+`probe/check_tx_encoding.go`. The probe drives geth's live
+`Transactions.EncodeIndex`, `tx.MarshalBinary`,
+`SignNewTx`, `PragueSigner`, `SignSetCode`, `DeriveSha`,
+and `trie.NewStackTrie` across all five transaction types:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/117/probe/check_tx_encoding.go
+
+[H1, H5] Transactions.EncodeIndex emits canonical form
+  PASS  type-4 wire: first byte = 0x04 (195 bytes)
+  PASS  EncodeIndex output == tx.MarshalBinary
+  PASS  legacy first byte 0xf8 (>= 0xc0); not any 0x01..0x04
+
+[H2] type-4 emits 13 fields in spec order
+  PASS  290-byte type-4 (2-auth) matches canonical re-impl
+  PASS  RLP body decodes as 13-field list
+
+[H3] auth tuple = 6 fields in spec order
+
+[H4] field canonicalization
+  PASS  chain_id=1 → [0x01]
+  PASS  nonce=0    → [0x80]
+  PASS  y_parity=0 → [0x80]; y_parity=1 → [0x01]
+  PASS  to(0x00…01) → 0x94 + 19 zeros + 0x01 (20-byte string)
+  PASS  uint256(0xff) → [0x81 0xff]; uint256(0) → [0x80]
+
+[T2.4] auth.chain_id == 0 (universal): encoded as [0x80]
+
+[H5] type-1/2/3 envelopes
+  PASS  type-1 first byte=0x01; 11-field list
+  PASS  type-2 first byte=0x02; 12-field list
+  PASS  type-3 first byte=0x03; 14-field list
+
+[T1.1] transactionsRoot for 5-tx mixed-type block
+  PASS  DeriveSha == MarshalBinary stack-trie root
+        = 0xca38877f…
+
+[round-trip] type-4 → EncodeIndex → UnmarshalBinary
+  PASS  decoded type = 0x04; auth list len = 2
+
+Done. Checks: 27  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **EncodeIndex == MarshalBinary**: geth's `Transactions.
+    EncodeIndex` produces the same bytes as `tx.MarshalBinary`
+    for the same transaction. This is the canonical
+    concatenation form, no outer byte-string wrap.
+  * **13-field type-4 byte-equality vs canonical re-impl**:
+    a 290-byte type-4 with 2-auth list encoded via
+    `Transactions.EncodeIndex` matches an independently
+    re-implemented canonical encoding (same field order,
+    same auth-tuple inner encoding). Drift in any of:
+    field order, auth-tuple inner encoding, signature
+    field placement would break byte-equality.
+  * **Field count verification by RLP-decode**: each typed
+    transaction's body decodes as the spec-mandated number
+    of RLP fields (legacy=9 not tested, type-1=11, type-2=12,
+    type-3=14, type-4=13).
+  * **Field canonicalization** verified directly at the RLP
+    layer: `chain_id` integer-stripped (`1` → `0x01`);
+    `nonce=0`, `value=0`, `y_parity=0` all → `0x80`;
+    `y_parity=1` → `0x01`; address always 20-byte string
+    (`0x94` prefix); uint256 leading-zero-stripped (`0xff`
+    → `0x81 0xff`).
+  * **Universal chain_id (T2.4)**: auth.chain_id == 0
+    encodes as `0x80` (RLP empty bytes for integer zero) —
+    cross-cuts item #100. Any client that mis-encodes 0 as
+    `0x00` or as a list would break consensus.
+  * **`to` 20-byte canonicalization**: address `0x00…01` is
+    encoded as `0x94 || 19 zeros || 0x01` (NOT
+    integer-stripped to `0x01`). This locks in the
+    "to-as-bytes-string-of-fixed-20-byte-width" rule —
+    same canonicalization rule as log-entry address (item
+    #116) and log-entry topic (item #116).
+  * **transactionsRoot end-to-end**: `DeriveSha` over a
+    5-tx mixed-type block produces the same root
+    (`0xca38877f…`) as a hand-rolled stack trie populated
+    with `tx.MarshalBinary` outputs. This is the strongest
+    end-to-end H1+H4 anchor.
+  * **Round-trip**: type-4 with 2-auth list encoded via
+    `EncodeIndex` decodes back via `UnmarshalBinary` with
+    correct type and auth-list length preserved.
+
+The probe drives live geth symbols: `types.Transactions`,
+`Transactions.EncodeIndex`, `Transaction.MarshalBinary`,
+`Transaction.UnmarshalBinary`, `SignNewTx`, `PragueSigner`,
+`SignSetCode`, `LegacyTx`, `AccessListTx`, `DynamicFeeTx`,
+`BlobTx`, `SetCodeTx`, `SetCodeAuthorization`,
+`DeriveSha`, `trie.NewStackTrie`, `rlp.AppendUint64`. Drift
+in any of them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side; the other five clients are source-code-reviewed
+via the cross-reference table for trie-leaf form, 13-field
+spec order, 6-field auth tuple, and field canonicalization.
+
+Together with #103 (bloom), #114 (cumGasUsed), #115
+(receipt RLP), and #116 (log RLP), this completes the
+**transactions/receipts trie root subsystem at Prague**.
+End-to-end consensus trie root computation is empirically
+witnessed.
