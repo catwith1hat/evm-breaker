@@ -142,7 +142,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#133](items/133/) | EIP-7702 PER_AUTH_BASE_COST / PER_EMPTY_ACCOUNT_COST gas constants at Prague | final |
 | [#134](items/134/) | EIP-3860 initcode size limit and word gas cost at Prague | final |
 | [#135](items/135/) | EIP-7702 access list pre-warming of authority addresses (EIP-2929) at Prague | final |
-| [#136](items/136/) | EIP-4844 per-tx blob fee charging at Prague | source-code-reviewed |
+| [#136](items/136/) | EIP-4844 per-tx blob fee charging at Prague | final |
 | [#137](items/137/) | EIP-2930 access list intrinsic gas cost at Prague | source-code-reviewed |
 | [#138](items/138/) | EIP-3855 PUSH0 opcode (0x5F) at Prague | source-code-reviewed |
 | [#139](items/139/) | EIP-2929 cold-vs-warm access cost constants at Prague | source-code-reviewed |

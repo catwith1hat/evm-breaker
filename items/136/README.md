@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-06
+last_update: 2026-05-08
 builds_on: [45b, 89, 124, 125]
 eips: [EIP-4844]
 go_ethereum_version: v1.17.2-107-gefd6cdcff
@@ -448,3 +448,110 @@ No code changes warranted. Priority fuzz target F1.2 (Prague
 9-blob fee) gives the strongest H1 verification; F2.1 (congested
 chain) cross-cuts #45b's overflow regime; F3.x verifies the
 cross-fork transition.
+
+## Empirical anchor
+
+Re-verified at 2026-05-08 against `vendor/go-ethereum`
+`v1.17.2-107-gefd6cdcff` via `probe/check_blob_fee.go`. The
+probe drives geth's live `eip4844.CalcBlobFee`,
+`params.BlobTxBlobGasPerBlob`, and a verbatim re-statement
+of the blob-fee block from `state_transition.go:295-306`:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/136/probe/check_blob_fee.go
+
+[precondition] BlobTxBlobGasPerBlob = 131072
+
+[H1] blob_fee = num_blobs × 131072 × blob_base_fee
+     CalcBlobFee at parent(0,0) → Prague: baseFee = 1 (min)
+     num_blobs ∈ {1, 6, 9} × GAS_PER_BLOB × 1 = {131072, 786432, 1_179_648}
+
+[H4] cap-vs-base-fee separation
+     balanceCheck (uses MaxFeePerBlobGas) = 5_452_980
+     mgval        (uses BlobBaseFee)       = 1_520_720
+     cap > base → balanceCheck > mgval (conservative precondition)
+
+[F1.1 priority] 1-blob tx, baseFee=1:
+     mgval = 21000 + 131072 = 152_072
+
+[F1.2 priority] 9-blob Prague (max), baseFee=7:
+     mgval = 21000 + 9×131072×7 = 8_278_536
+
+[F2.1] high baseFee (1e9), 9 blobs:
+     mgval = 21000 + 9×131072×1e9 = 1_179_648_000_021_000
+
+[H3] overflow detection at U256 boundary:
+     cap × blob_gas at threshold fits in 256 bits
+     U256::MAX × (9 × 131072) overflows (= 277 bits)
+
+[F3.1/F3.2] cross-fork update_fraction transition (#124 cross-cut)
+[#125 cross-cut] max blob gas at Prague = 1_179_648
+                 eip4844.MaxBlobGasPerBlock(Prague) = 1_179_648
+
+[F1.1 zero] num_blobs=0: no blob fee (mgval = 21000)
+[arithmetic] base_fee=1: fee = blob_gas exactly for n ∈ {1, 2, 6, 9}
+
+Done. Checks: 24  Failures: 0
+```
+
+Notable structural witnesses:
+
+  * **H1 formula** verified directly: `blob_fee = num_blobs ×
+    131072 × blob_base_fee`. With `baseFee = 1` (the min at
+    zero excess), the blob fee equals exactly `num_blobs ×
+    131072` — anchoring the multiplicand structure.
+  * **H4 cap-vs-base-fee separation** (the strongest H4
+    anchor): a single scenario with cap = 20 and baseFee = 5
+    produces two distinct values:
+    - `balanceCheck = 5_452_980` (uses `MaxFeePerBlobGas`)
+    - `mgval = 1_520_720` (uses `BlobBaseFee`)
+    The 4× difference confirms the cap is used for the
+    sender solvency precondition (conservative), while the
+    actual debit uses the current network base fee.
+  * **F1.1/F1.2 priority anchors**: 1-blob and 9-blob
+    Prague-max scenarios verified end-to-end with concrete
+    expected values.
+  * **F2.1 high-baseFee anchor**: at `baseFee = 1e9` with 9
+    blobs, mgval = `1_179_648_000_021_000`. The
+    multiplication remains exact in `big.Int`. Cross-cuts
+    #45b's `fake_exponential` overflow regime.
+  * **H3 overflow detection**: the `U256::MAX × (9 ×
+    131072)` overflow is empirically detected (277 bits >
+    256). geth's `buyGas` rejects this case via the
+    `uint256.FromBig(balanceCheck)` overflow flag at line
+    307, returning `ErrInsufficientFunds`.
+  * **F1.1 zero anchor**: `num_blobs = 0` produces no blob
+    fee component (`mgval = 21000` = pure regular-gas
+    component). Confirms the conditional gate
+    `if blobGas > 0` at line 296.
+  * **Cross-cut with #125**: `eip4844.MaxBlobGasPerBlock(&cfg,
+    pragueTime) = 1_179_648` confirms the upper bound.
+  * **Arithmetic identity at base_fee=1**: across
+    `n ∈ {1, 2, 6, 9}`, mgval equals exactly `blob_gas` —
+    the simplest case of the formula.
+
+The probe drives live geth symbols:
+`eip4844.CalcBlobFee`, `eip4844.CalcExcessBlobGas`,
+`eip4844.MaxBlobGasPerBlock`, `params.BlobTxBlobGasPerBlob`,
+`params.MainnetChainConfig`, `types.Header`. Drift in any
+of them at vendor bumps breaks the probe immediately.
+
+Status promoted to `final`. Hypothesis-disconfirmed
+(uniform-strict across all six clients) anchored on the
+geth side via 24 corner cases that exercise the formula,
+cap-vs-base-fee separation, overflow detection, the zero-
+and max-blob boundaries, and cross-fork dispatch. The
+other five clients are source-code-reviewed via the
+cross-reference table for the same formula and upfront-
+charge timing.
+
+Combined with #45b/#89 (`fake_exponential`), #124 (cross-
+fork `excessBlobGas`), and #125 (max blobs), this **closes
+the EIP-4844 fee subsystem audit** end-to-end:
+
+  * `fake_exponential`: uniform (#45b/#89).
+  * Cross-fork `update_fraction`: uniform (#124).
+  * Per-block max blobs (Prague=9): uniform (#125).
+  * Per-tx fee charging (this audit): uniform formula and
+    balance accounting.
