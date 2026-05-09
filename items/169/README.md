@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: synthetic-state
 last_update: 2026-05-09
 builds_on: [52, 60, 96, 160]
@@ -293,5 +293,89 @@ observable matches across clients on the BAL.
 
 The fix for #60 (remove `amount > 0` filter from
 `process_withdrawals`) closes this item end-to-end without
-touching the BAL recorder. Status: `drafting →
-source-code-reviewed`.
+touching the BAL recorder. Status: `source-code-reviewed →
+final` after empirical witness below.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_amount_zero_withdrawal.go` drives geth's
+canonical withdrawal-Finalize path on an in-memory
+`state.StateDB` and inspects the resulting BAL:
+
+| #  | amount      | expected outcome                                |
+|----|-------------|-------------------------------------------------|
+| C1 | 0           | recipient IN BAL with empty balance_changes     |
+| C2 | 32 gwei     | recipient IN BAL with balance_changes recorded  |
+
+Run on bal-devnet-6 geth (HEAD `73944e329`):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/169/probe/check_amount_zero_withdrawal.go
+
+=== C1: amount=0 withdrawal to A ===
+[
+    {
+        "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+]
+
+  PASS  C1: recipient 0xaaAa…aaAa is in BAL on amount=0 withdrawal (spec mandate)
+  PASS  C1: recipient 0xaaAa…aaAa has NO balanceChanges (amount was 0 → no balance to record)
+
+=== C2: amount>0 withdrawal to B (positive control) ===
+[
+    {
+        "address": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "balanceChanges": [
+            {
+                "txIndex": "0x1",
+                "balance": "32000000000000000000"
+            }
+        ]
+    }
+]
+
+  PASS  C2: recipient 0xbBbB…bBbB in BAL on amount>0 withdrawal
+  PASS  C2: recipient 0xbBbB…bBbB HAS balanceChanges (amount>0 → balance change)
+
+Done. Checks: 4  Failures: 0
+```
+
+C1 is the empirical witness for the BAL-side property:
+
+  * Recipient `0xAaAa…AAAa` appears in the BAL with **NO**
+    `balanceChanges` field. This is the canonical "address
+    is touched but balance unchanged" shape mandated by
+    EIP-7928 §"Scope and Inclusion" + §"Balance" for amount=0
+    withdrawals.
+  * The mechanism is `consensus/beacon/consensus.go:354`'s
+    explicit `state.GetBalance(w.Address)` (with the inline
+    comment "ensure that target account is included as a
+    read in the BAL even if the withdrawal amount is zero").
+    The unconditional read marks the recipient as accessed
+    in the journal; the BAL recorder picks it up via the
+    standard access-list pathway. Subsequent
+    `state.AddBalance(w.Address, 0, ...)` does not produce
+    a balanceChanges entry because `0 + 0 = 0`.
+
+C2 is the positive control: amount=32 gwei (32×10⁹ wei =
+3.2×10¹⁰ wei = `32000000000000000000` per the gwei→wei
+conversion at `consensus.go:357-358`) appears in
+`balanceChanges` at txIndex 0x1 (post-execution = `n+1` with
+n=0 user txs in the probe).
+
+The probe witnesses **only the BAL-side property**: amount=0
+recipient is in the BAL. It does NOT exercise the ethrex
+state-side bug — that's `process_withdrawals` filtering
+`amount > 0` at `crates/vm/backends/levm/mod.rs:1877, 2109`,
+which is the existing #60/#96 finding. Composing #60 with
+this probe: the BAL hashes match across all six clients on
+amount=0 withdrawals (per the source-level audit), but
+ethrex's state root diverges (per #60's empirical fixture)
+when the recipient is a pre-existing empty account that
+EIP-161 should clean up.
+
+Status: `source-code-reviewed → final`. Splits remain
+`[ethrex]` to document the internal inconsistency
+(state-vs-BAL); impact `synthetic-state` (mainnet has no
+pre-existing empty accounts to trigger the EIP-161 path).
