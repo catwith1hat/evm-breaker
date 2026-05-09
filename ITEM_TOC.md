@@ -165,7 +165,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#156](items/156/) | EIP-7951 P-256 verify precompile edge cases | final |
 | [#157](items/157/) | EIP-8037 state-gas implementation completeness at Amsterdam | final |
 | [#158](items/158/) | EIP-8037 top-level revert state-gas accounting | source-code-reviewed |
-| [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | source-code-reviewed |
+| [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | final |
 | [#160](items/160/) | EIP-7928 Block Access List — root mapping & canonicalization audit | drafting |
 | [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | source-code-reviewed |
 | [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | source-code-reviewed |
