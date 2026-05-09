@@ -354,6 +354,8 @@ post-exec `(uint)block.Transactions.Length + 1`
 | #171 | EIP-7928 reth post-execution index bump | **reth** |
 | #172 | EIP-7928 size-cap enforcement | none — all 6 spec-aligned |
 | #173 | EIP-7928 net-zero filtering (no-op SSTORE) | **nethermind, reth** |
+| #174 | EIP-7928 EIP-7702 delegation target inclusion in BAL | none — all 6 spec-aligned (defer to dispatch) |
+| #175 | EIP-7928 Engine API integration | reth (operational only — JsonRequired vs. omit-on-null variants) |
 
 ## Empirical tests
 
