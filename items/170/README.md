@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [59, 86, 90, 160, 164]
@@ -242,3 +242,97 @@ amended to bless the exemption. Coordination needed at ACDT.
 
 F1–F5 are bal-devnet-6 fixtures runnable against all 6 clients;
 F2 is the minimum reproducer.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_system_contract_reads.go` drives geth's
+`core.ProcessWithdrawalQueue` and `core.ProcessConsolidationQueue`
+directly, with synthetic bytecode at the predeploy addresses
+that exercises the EIP-7928 recording invariants:
+
+  * SSTOREs slots 0, 1, 2, 3 (canonical "queue control" slots —
+    spec mandates `storage_changes` for these).
+  * SLOADs slots 4, 5, 6 (canonical "queue data" slots — spec
+    mandates `storage_reads` for these).
+
+Real EIP-7002 / EIP-7251 contracts do equivalent work; using
+synthetic bytecode keeps the read/write set deterministic and
+the assertions crisp.
+
+Two cases:
+
+| Case | System call                            | Expected geth BAL |
+|---|---|---|
+| C1 | `core.ProcessWithdrawalQueue` (EIP-7002)   | predeploy in BAL; slots 0/1/2/3 in storage_changes; slots 4/5/6 in storage_reads |
+| C2 | `core.ProcessConsolidationQueue` (EIP-7251)| same shape |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/170/probe/check_system_contract_reads.go
+
+=== C1: ProcessWithdrawalQueue (EIP-7002) ===
+[
+    {
+        "address": "0x00000961ef480eb55e80d19ad83579a64c007002",
+        "storageChanges": [
+            { "slot": "0x0", "accesses": [{"txIndex": 1, "valueAfter": "0x1"}] },
+            { "slot": "0x1", "accesses": [{"txIndex": 1, "valueAfter": "0x2"}] },
+            { "slot": "0x2", "accesses": [{"txIndex": 1, "valueAfter": "0x3"}] },
+            { "slot": "0x3", "accesses": [{"txIndex": 1, "valueAfter": "0x4"}] }
+        ],
+        "storageReads": [ "0x4", "0x5", "0x6" ]
+    }
+]
+    PASS  EIP-7002 predeploy in BAL
+    PASS  storageChanges present
+    PASS  storageChanges contains slot 0
+    PASS  storageChanges contains slot 1
+    PASS  storageChanges contains slot 2
+    PASS  storageChanges contains slot 3
+    PASS  storageReads present
+    PASS  storageReads contains slot 4
+    PASS  storageReads contains slot 5
+    PASS  storageReads contains slot 6
+    PASS  storageChanges accesses tagged with txIndex 1
+          (post-exec via AddBlockFinalizeMutations)
+
+=== C2: ProcessConsolidationQueue (EIP-7251) ===
+…same shape, EIP-7251 predeploy address…
+    PASS  EIP-7251 predeploy in BAL
+    PASS  storageChanges contains slot 0
+    PASS  storageReads contains slot 4
+    PASS  storageReads contains slot 5
+    PASS  storageReads contains slot 6
+
+Done. Checks: 16  Failures: 0
+```
+
+16/16 PASS — the system-call path
+(`core.ProcessWithdrawalQueue` / `ProcessConsolidationQueue`)
+flows SSTORE/SLOAD through geth's standard recorder hooks,
+producing spec-aligned BAL output. The probe also witnesses
+the cross-link with item #171: post-exec entries are tagged
+via `AddBlockFinalizeMutations` → `block_access_index = n+1`,
+visible as `txIndex: 1` in the JSON above (with `n = 0`
+preceding txs).
+
+The 4-vs-2 deviations are documented at the source level in
+§Findings:
+
+  * **nethermind** — `IsFreeStorageReadAccount`
+    (`BlockAccessList.cs:624-629`) hardcodes the two
+    predeploy addresses for slot-4+ read suppression.
+    Predicate-based; scope-agnostic (also fires for user-tx
+    reads of these contracts).
+  * **reth/revm** — `update_reads()` at `bal/account.rs:353`
+    is never invoked by `commit()`, so all `storage_reads`
+    entries are missing for every account (item #164's
+    broader bug; system contracts are an instance).
+
+Reproducing the deviations end-to-end requires running each
+client; future-enhancement multi-client cross-check.
+
+Status: `source-code-reviewed → final`. Splits unchanged
+(`[nethermind, reth]`). Impact unchanged (`mainnet-glamsterdam`).
