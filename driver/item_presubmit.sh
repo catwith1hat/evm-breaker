@@ -11,11 +11,16 @@
 #   front-matter (any order, between the two ---):
 #       status:    drafting | hypotheses-formed | source-code-reviewed | fuzzed | final
 #       impact:    unknown | none | contained | synthetic-state | custom-chain
-#                  | mainnet-proposer | mainnet-everyone
+#                  | mainnet-proposer | mainnet-everyone | mainnet-glamsterdam
 #         (`contained` = divergence at EVM level but caught by an upstream
 #          layer — newPayload validation, RLP decode, tx-pool admission;
 #          `custom-chain` also covers mainnet bugs whose trigger threshold
-#          is unreachable given realistic capital — see #45b.)
+#          is unreachable given realistic capital — see #45b.
+#          `mainnet-glamsterdam` = mainnet-reachable on canonical traffic
+#          but only once the Glamsterdam fork activates — used for
+#          forward-looking BAL / EIP-8037 / etc. audit items where the
+#          spec is fixed and the divergence will materialise on day 1
+#          of activation.)
 #       last_update: YYYY-MM-DD
 #       builds_on:   [<item-number>, ...]   (use [] if none)
 #       eips:        [EIP-<n>, ...]          (use [] if none)
@@ -111,7 +116,7 @@ required_meta=(
 
 declare -A enum_values=(
     ["status:"]="drafting hypotheses-formed source-code-reviewed fuzzed final"
-    ["impact:"]="unknown none contained synthetic-state custom-chain mainnet-proposer mainnet-everyone"
+    ["impact:"]="unknown none contained synthetic-state custom-chain mainnet-proposer mainnet-everyone mainnet-glamsterdam"
 )
 
 # Per-field value-format regexes (extended). Empty → no format check beyond
@@ -137,7 +142,7 @@ required_h2_base=(
 # Insertion point of ## Mainnet reachability, when present (between
 # ## Empirical tests and ## Conclusion).
 reachability_heading="## Mainnet reachability"
-mainnet_impacts="mainnet-proposer mainnet-everyone"
+mainnet_impacts="mainnet-proposer mainnet-everyone mainnet-glamsterdam"
 
 required_h3=(
     "### geth"

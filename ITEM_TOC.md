@@ -170,3 +170,13 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | drafting |
 | [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | drafting |
 | [#163](items/163/) | EIP-7702 cross-tx authority "exists pollution" via reverted touch (ethrex) | final |
+| [#164](items/164/) | EIP-7928 BAL recording model — post-hoc state-delta vs per-opcode | drafting |
+| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | drafting |
+| [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | drafting |
+| [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | drafting |
+| [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | drafting |
+| [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | drafting |
+| [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251) inclusion | drafting |
+| [#171](items/171/) | EIP-7928 reth post-execution BAL index bump | drafting |
+| [#172](items/172/) | EIP-7928 BAL size-cap enforcement | drafting |
+| [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | drafting |
