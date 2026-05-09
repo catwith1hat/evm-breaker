@@ -174,7 +174,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | source-code-reviewed |
 | [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | source-code-reviewed |
 | [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | source-code-reviewed |
-| [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | source-code-reviewed |
+| [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | final |
 | [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | source-code-reviewed |
 | [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251) inclusion | source-code-reviewed |
 | [#171](items/171/) | EIP-7928 reth post-execution BAL index bump | source-code-reviewed |
