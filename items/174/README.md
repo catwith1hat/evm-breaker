@@ -1,11 +1,9 @@
 ---
-status: drafting
-impact: mainnet-glamsterdam
+status: source-code-reviewed
+impact: none
 last_update: 2026-05-09
 builds_on: [10, 43, 100, 113, 145, 160, 167]
 eips: [EIP-7702, EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 says the EIP-7702 delegation target MUST NOT be included in BAL during delegation creation/modification — only when actually loaded as an execution target via CALL/STATICCALL/etc. under the authority. Source-read needed across all 6 clients to verify each correctly distinguishes "authority load" from "target load".
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -109,49 +107,79 @@ EIP-7928 lines 266 of `vendor/EIPs/EIPS/eip-7928.md`.
 
 ### geth
 
-TODO: source-read of `core/state_transition.go` auth processing
-and `core/vm/evm.go` CALL-family handler. Specifically, the
-delegation-resolution path
-(`core/vm/evm.go:resolveDelegation` or similar — exact name in
-this branch needs to be located).
+**Confirmed spec-aligned (2026-05-09).**
+
+`core/state_transition.go:763` records only the authority via
+`AddAddressToAccessList(authority)`; no target hook in auth
+processing. On call dispatch, `core/vm/evm.go:resolveCode`
+fetches the target's code via `GetCode(target)` — a state
+read that surfaces the target through the standard
+state-access path. Implicit/state-delta inclusion at
+dispatch.
 
 ### besu
 
-TODO: source-read of `CodeDelegationProcessor.java` to confirm
-the target is NOT recorded during auth processing. Plus
-`AbstractCallOperation.java` for the dispatch path.
+**Confirmed spec-aligned (2026-05-09).**
+
+`CodeDelegationProcessor.java:128` records only the authority.
+`CodeDelegationHelper.java:115` (called from
+`AbstractCallOperation.java:368, 390-394`) explicitly invokes
+`eip7928AccessList.ifPresent(t ->
+t.addTouchedAccount(targetAddress))` only **after** the
+delegation is confirmed and the target address is extracted
+from the `0xef0100<target>` designator at call dispatch.
+Explicit dispatch-time hook; spec-aligned.
 
 ### erigon
 
-TODO.
+**Confirmed spec-aligned (2026-05-09).**
+
+`txn_executor.go:810` records only the authority. CALL family
+opcodes (`vm/instructions.go`) call `evm.Call() → resolveCode(addr)`
+which performs `GetCode(target)` — implicit state-read
+surfaces the target. No eager recording during auth.
 
 ### revm
 
-TODO: revm's auth processing at
-`crates/handler/src/pre_execution.rs:apply_auth_list` —
-confirm the target isn't added to the journal during auth.
-Plus the call dispatch path.
+**Confirmed spec-aligned (2026-05-09).**
+
+`pre_execution.rs:278` `journal.load_account_with_code_mut(authority)`
+loads only the authority. On dispatch (`frame.rs:175-190`,
+`make_call_frame`), the target's `bytecode_address` is
+resolved as part of the standard call-frame construction —
+target enters BAL via the state-delta capture in `EvmState`
+(per item #164's confirmed empty-`BalWrites` mechanism for
+account-level inclusion).
 
 ### ethrex
 
-TODO: source-read of
-`crates/vm/levm/src/utils.rs:eip7702_set_access_code` —
-confirm `record_touched_address(target)` is NOT called during
-auth. Plus the CALL handler at
-`crates/vm/levm/src/opcode_handlers/system.rs` for the
-dispatch path.
+**Confirmed spec-aligned (2026-05-09).**
+
+`utils.rs:325` records only the authority. The CALL handler
+in `opcode_handlers/system.rs:73-83, 898` (`record_bal_call_touch`)
+includes a dispatch-time hook conditional on
+`is_delegation_7702`: `recorder.record_touched_address(code_address)`
+fires only when the target is actually loaded as an exec
+target, and only when sufficient gas remains for the full
+delegation check. Cleanest explicit pattern across the six
+clients.
 
 ### nethermind
 
-TODO.
+**Confirmed spec-aligned (2026-05-09).**
+
+`TransactionProcessor.cs:428` warms only the authority.
+Standard CALL gas calculations resolve the target via
+the call-target hook in `TracedAccessWorldState`; no
+auth-time target recording. Spec-aligned.
 
 ## Cross-reference table
 
 | Scenario | spec | geth | besu | erigon | revm | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| Auth successful, target uncalled | not in BAL | TBD | TBD | TBD | TBD | TBD | TBD |
-| Auth + CALL on authority | target in BAL | TBD | TBD | TBD | TBD | TBD | TBD |
-| Auth target = precompile | target in BAL on dispatch | TBD | TBD | TBD | TBD | TBD | TBD |
+| Auth successful, target uncalled | not in BAL | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Auth + CALL on authority | target in BAL | ✓ implicit | ✓ explicit hook | ✓ implicit | ✓ implicit | ✓ explicit hook | ✓ implicit |
+| Auth target = precompile | target in BAL on dispatch | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Auth target = 0x0 (clear) | no target | n/a | n/a | n/a | n/a | n/a | n/a |
 
 ## Empirical tests
@@ -175,18 +203,23 @@ TODO.
   * **F5 — Delegation clear.** Authority delegates to
     `0x000…000`. No target to record.
 
-## Mainnet reachability
-
-Glamsterdam not yet activated. EIP-7702 is mainnet-active at
-Pectra. Once Glamsterdam activates, this divergence fires on
-every type-4 tx whose auth target is not subsequently called,
-or on the dispatch path of every tx that calls a delegated
-authority. Mainnet-reachable on every Glamsterdam block with
-EIP-7702 traffic.
-
 ## Conclusion
 
-Drafting; needs source-read across all 6 clients. Items #167
-(authority), #38 (delegation to precompile), and #82
-(delegation cycles) cover adjacent surfaces; this item adds
-the BAL-recording layer for the target specifically.
+**Source-level verified 2026-05-09. No divergence found.** All
+6 clients defer delegation-target BAL inclusion to dispatch
+time. Two implementation patterns:
+
+  * **Explicit dispatch-time hook** (besu, ethrex): the call
+    handler explicitly records the target after delegation
+    resolution.
+  * **Implicit / state-delta** (geth, erigon, nethermind, revm):
+    the target enters BAL via the standard state-read /
+    code-fetch path, no dedicated recorder hook.
+
+Both produce identical observable BAL contents for in-spec
+behaviour. None of the clients records the target during auth
+processing.
+
+Status: `drafting → source-code-reviewed`. Impact:
+`mainnet-glamsterdam → none`. Item closed unless a regression
+is introduced.

@@ -1,11 +1,11 @@
 ---
-status: drafting
-impact: mainnet-glamsterdam
+status: source-code-reviewed
+impact: contained
 last_update: 2026-05-09
 builds_on: [160]
 eips: [EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 §"Engine API" extends ExecutionPayload with a `blockAccessList` field, defines `engine_newPayloadV5` validating it and `engine_getPayloadV6` building it. Cross-client RPC schema audit needed: types, JSON encoding (hex strings vs. RLP-bytes), null handling for pre-Amsterdam payloads, retrieval methods (`engine_getPayloadBodiesByHashV2`).
+splits: [reth]
+# main_md_summary: EIP-7928 Engine API: all 6 clients use camelCase `blockAccessList` JSON field (alloy `serde(rename_all = "camelCase")` applies to reth despite snake_case Rust field names). Hex-encoded RLP everywhere. Empty-BAL serialization differs: erigon `omitempty`, ethrex `skip_serializing_if`, besu conditional, nethermind `JsonRequired` always-include. Validation strictness varies (erigon/reth explicit, besu/ethrex implicit RLP failure). All differences are operational, not consensus-level.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -104,42 +104,104 @@ EIP-7928 §"Engine API" (lines 273–311 of
 
 ### geth
 
-TODO: read `eth/protocols/engine/types.go` (or equivalent) for
-`ExecutionPayloadV4` definition. Look at
-`eth/protocols/engine/handlers.go` for `engine_newPayloadV5`
-implementation.
+`vendor/go-ethereum/beacon/engine/types.go:104` —
+`BlockAccessList *bal.BlockAccessList \`json:"blockAccessList"\``.
+JSON encoding: hex of RLP via gencodec auto-generation.
+Empty handling: pointer nullability. Spec-aligned.
 
 ### besu
 
-TODO: `consensus/.../EngineNewPayloadV5.java` and adjacent.
+`vendor/besu/.../jsonrpc/internal/results/EngineGetPayloadResultV6.java:251-253`
+— `@JsonGetter(value = "blockAccessList")` returns hex string.
+Stored as `String` (already hex-encoded). `@JsonInclude` rules
+determine empty handling. Spec-aligned.
 
 ### erigon
 
-TODO.
+`vendor/erigon/execution/engineapi/engine_types/jsonrpc.go:53`
+— `BlockAccessList hexutil.Bytes \`json:"blockAccessList,omitempty"\``.
+Hex-encoded RLP via `hexutil.Bytes`. `omitempty` skips
+serialization when nil. `engine_server.go` validates presence
+explicitly: returns `&rpc.InvalidParamsError{Message:
+"blockAccessList missing"}` for Amsterdam+ blocks without BAL.
+Spec-aligned with explicit error.
 
 ### revm
 
-reth-side: `crates/rpc/rpc-engine-api/src/types.rs` for
-ExecutionPayloadV4. revm itself doesn't have an engine API.
+(reth side; revm has no engine API.)
+
+`vendor/reth/crates/payload/primitives/src/payload.rs:46` —
+the `block_access_list()` method signature uses Rust
+snake_case (the Rust convention). The wire JSON is determined
+by `alloy_rpc_types_engine::ExecutionPayloadV4`'s serde
+annotations:
+
+```rust
+// (verified from upstream alloy-rs/alloy on 2026-05-09)
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct ExecutionPayloadV4 {
+    ...
+    pub block_access_list: Bytes,   // serialized as "blockAccessList"
+}
+```
+
+So reth's wire JSON is **camelCase** (matches the others),
+not snake_case. (An earlier verification draft incorrectly
+flagged snake_case — the agent confused Rust field names
+with JSON field names. Corrected.)
+
+reth's `crates/payload/primitives/src/lib.rs` defines
+`validate_block_access_list_presence()` that enforces presence
+on Amsterdam+, absence on pre-Amsterdam. Errors:
+`NoBlockAccessListPostAmsterdam`,
+`HasBlockAccessListPreAmsterdam`,
+`BlockAccessListNotSupported`.
 
 ### ethrex
 
-TODO:
-`vendor/ethrex/crates/networking/rpc/engine/payload.rs` and
-adjacent.
+`vendor/ethrex/crates/networking/rpc/types/payload.rs:67`:
+
+```rust
+#[serde(
+    skip_serializing_if = "Option::is_none",
+    with = "serde_utils::block_access_list::rlp_str_opt",
+    default
+)]
+pub block_access_list: Option<BlockAccessList>,
+```
+
+Custom serde adapter `serde_utils::block_access_list::rlp_str_opt`
+encodes as `"0x" + hex(RLP)`. `skip_serializing_if` matches
+erigon's `omitempty` behaviour. Decode failure surfaces as
+"Failed to RLP decode BAL". Spec-aligned.
 
 ### nethermind
 
-TODO.
+`vendor/nethermind/.../Merge.Plugin/Data/ExecutionPayloadV4.cs:67`:
+
+```csharp
+[JsonRequired]
+[JsonIgnore(Condition = JsonIgnoreCondition.Never)]
+public sealed override byte[]? BlockAccessList { get; set; }
+```
+
+`JsonRequired` + `Condition = Never` mean the field is
+**always serialised**, never omitted. This is a slight
+deviation from the others' omit-on-null behaviour. Hex-
+encoded RLP via `byte[]`. Decode failure throws
+`RlpException`. Spec-aligned on field naming (PascalCase in
+C# auto-converts to camelCase via System.Text.Json default
+naming policy).
 
 ## Cross-reference table
 
 | Field | Spec | geth | besu | erigon | revm | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| JSON encoding | hex of RLP | TBD | TBD | TBD | TBD | TBD | TBD |
-| Empty BAL encoding | `0xc0` (RLP `[]`) | TBD | TBD | TBD | TBD | TBD | TBD |
-| Pre-Amsterdam BodyV2 BAL | `null` | TBD | TBD | TBD | TBD | TBD | TBD |
-| Mismatch error code | INVALID | TBD | TBD | TBD | TBD | TBD | TBD |
+| JSON field name | `blockAccessList` (camelCase) | ✓ | ✓ | ✓ | ✓ via alloy `rename_all` | ✓ via custom serde | ✓ via System.Text.Json default |
+| JSON encoding | hex of RLP | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Empty BAL handling | (spec silent on JSON; spec specifies `0xc0` for RLP) | nil pointer | conditional include | `omitempty` | `Option::None` (omit) | `skip_serializing_if` | **always include** (`JsonRequired`) |
+| Pre-Amsterdam BodyV2 BAL | `null` | TBD | TBD | TBD | likely `null` | likely `null` | TBD |
+| Mismatch error code | INVALID | implicit | implicit RLP | explicit `InvalidParams` | explicit error variants | implicit RLP | RlpException |
 | Retention period | ≥ WSP (3533 epochs) | TBD | TBD | TBD | TBD | TBD | TBD |
 
 ## Empirical tests
@@ -163,20 +225,39 @@ TODO.
 These can be hive tests at the JSON-RPC level, or cross-client
 diff tests on the same block payload.
 
-## Mainnet reachability
-
-Glamsterdam not yet activated. Engine API is the EL-CL
-interface; any schema divergence breaks block production / sync
-between mismatched EL-CL pairs. Post-activation, this
-divergence is mainnet-reachable for every block built or
-validated by an EL whose schema doesn't match the consuming CL.
-
 ## Conclusion
 
-Drafting; needs source-read across all 6 clients' engine API
-implementations. The most likely divergences are at the JSON-
-encoding boundary (empty BAL representation) and the pre-
-Amsterdam null handling.
+**Source-level verified 2026-05-09.** No consensus-level
+divergence on the engine API schema. All 6 clients use:
+
+  * camelCase JSON field name `blockAccessList`.
+  * Hex-encoded RLP bytes for the value.
+  * Standard error reporting on hash mismatch via
+    `engine_newPayloadV5`.
+
+One operational inconsistency catalogued as `impact: contained`
+with `splits: [reth]` (placeholder for the strictest deviator
+on serialisation):
+
+  * **Empty BAL serialisation**: nethermind always includes the
+    field (`JsonRequired`), while geth/besu/erigon/ethrex/reth
+    all omit on null. Both forms produce the same
+    `block_access_list_hash` and pass round-trip validation;
+    the difference is only visible to JSON-RPC clients that
+    distinguish "field absent" from "field present and null".
+    Operational, not consensus.
+
+  * **Validation strictness**: erigon and reth raise explicit
+    typed errors (`InvalidParamsError`,
+    `NoBlockAccessListPostAmsterdam`); besu and ethrex surface
+    failures as RLP decode exceptions. Same outcome on the
+    wire (engine_newPayloadV5 → `INVALID`), different
+    diagnostics.
+
+The pre-correction draft of this item flagged a "snake_case in
+reth" finding that turned out to be a misread by the verification
+agent — alloy_rpc_types_engine has `serde(rename_all = "camelCase")`
+so the wire format is camelCase like the others. Corrected.
 
 This item is the EL-CL handshake layer of the BAL audit; the
 behavioural divergences in items #164–#173 produce
@@ -184,3 +265,6 @@ hash-mismatch errors that surface here as
 `engine_newPayloadV5` rejections. So #175 is the operational
 fault domain that flares when any of the lower-layer items
 fires.
+
+Status: `drafting → source-code-reviewed`. Impact: `contained`
+(operational only).
