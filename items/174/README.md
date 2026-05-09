@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-09
 builds_on: [10, 43, 100, 113, 145, 160, 167]
@@ -220,6 +220,87 @@ Both produce identical observable BAL contents for in-spec
 behaviour. None of the clients records the target during auth
 processing.
 
-Status: `drafting → source-code-reviewed`. Impact:
-`mainnet-glamsterdam → none`. Item closed unless a regression
-is introduced.
+Status: `source-code-reviewed → final` after empirical
+witness below. Impact: `none`. Item closed unless a
+regression is introduced.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_target_not_in_bal.go` drives geth's canonical
+auth-processing path in isolation and inspects the resulting
+BAL.
+
+Strategy: build a real `state.StateDB`, sign a SetCode auth
+tuple `(authority A → target T)`, run the auth via the
+inline mirror of `state_transition.go::applyAuthorization`
+(lines 763-811 — same pattern items/145 uses), call
+`sdb.Finalise(true)` to extract `(accesses, mutations)`,
+then build the BAL via geth's `bal.ConstructionBlockAccessList`
+public API. We deliberately do NOT subsequently call A —
+this isolates the auth-processing path.
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/174/probe/check_target_not_in_bal.go
+
+Setup:
+  authority = 0x65D08a056c17Ae13370565B04cF77D2AfA1cB9FA
+  target    = 0x000000000000000000000000000000000000bEEF
+
+  PASS  pre: authority exists
+  PASS  pre: authority nonce == 0
+  PASS  pre: authority code empty
+  PASS  auth applied: returned authority matches
+  PASS  post: authority nonce bumped to 1
+  PASS  post: authority code == 0xef0100<target>
+
+=== BAL after auth-only (no subsequent call) ===
+[
+    {
+        "address": "0x65d08a056c17ae13370565b04cf77d2afa1cb9fa",
+        "nonceChanges": [
+            { "txIndex": "0x1", "nonce": "0x1" }
+        ],
+        "code": [
+            { "TxIndex": 1, "Code": "7wEAAA…vu8=" }
+        ]
+    }
+]
+
+  PASS  BAL: authority A present
+  PASS  BAL: target T NOT present (spec-aligned non-inclusion)
+  PASS  BAL: authority A has nonceChanges (auth bumped nonce)
+  PASS  BAL: authority A has codeChanges (auth set delegation code)
+
+Done. Checks: 10  Failures: 0
+```
+
+10/10 PASS. The BAL contains exactly one account — the
+authority — with `nonceChanges` (bumped 0→1) and a
+`code` entry (the `0xef0100<target>` delegation
+designator, base64-encoded above). The target address
+`0xbeef` does NOT appear anywhere in the BAL.
+
+Probe-design note: an earlier draft of this probe
+spuriously surfaced the target by running
+`sdb.Exist(target)` as a "clean slate" pre-condition
+check. `Exist` invokes `getStateObject` which calls
+`stateReadList.AddAccount(addr)` on the BAL state-read
+list — the very mechanism we were trying to observe.
+Removing the precheck eliminated the contamination.
+This is itself a useful empirical finding: geth's BAL
+state-read list captures cold reads regardless of
+whether the account exists or has any state. (Recorded
+here as a probe-author trap; not a divergence.)
+
+Combined with the source-level matrix in §Findings,
+this probe witnesses geth's spec-aligned non-inclusion
+of the delegation target during auth processing. The
+positive control (target IS in BAL on subsequent CALL
+to authority) is the dispatch-time path documented at
+the source level for all six clients; reproducing it
+across the full six-client matrix would require running
+each client end-to-end, which is the future-enhancement
+multi-client extension.
