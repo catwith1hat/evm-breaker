@@ -1,13 +1,13 @@
 ---
 status: final
 impact: synthetic-state
-last_update: 2026-05-08
+last_update: 2026-05-09
 builds_on: [54]
 eips: [EIP-161]
 splits: [besu, erigon, reth]
 # main_md_summary: `codeHash=0` in EIP-161 predicate: 3-vs-3 split
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v12.0.0-rc.2-0-gd71b53d68
 besu_version: 26.5.0-20-gf41869ed79
 reth_version: v2.2.0-26-ga60c3ee340
 revm_version: bd898624

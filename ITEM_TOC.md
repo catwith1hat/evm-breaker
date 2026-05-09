@@ -169,3 +169,4 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#160](items/160/) | EIP-7928 Block Access List canonicalization and limits | drafting |
 | [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | drafting |
 | [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | drafting |
+| [#163](items/163/) | EIP-7702 cross-tx authority "exists pollution" via reverted touch (ethrex) | final |

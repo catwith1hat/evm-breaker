@@ -45,6 +45,7 @@ Every item in the audit (whether or not it produced a divergence): [ITEM_TOC.md]
 |---|---|---|---|
 | [#15](items/015/) | ethrex BLS12-381 `from_uncompressed` misinterpreted byte[0]=0x40 as the infinity flag, returning the identity point instead of rejecting coords ≥ p (5-vs-1; fixed upstream in ethrex 28f3e58677) | ethrex (1-vs-5) | Active — anyone |
 | [#127](items/127/) | ethrex accepted blob versioned hash with 0x02 prefix (5-vs-1; fixed upstream in ethrex 0458d5e67) | ethrex (1-vs-5) | Active — proposer |
+| [#163](items/163/) | ethrex `restore_cache_state` did not restore `exists`; reverted-tx touch leaked into the per-tx cache, causing same-block EIP-7702 SetCode to apply spurious 12500 refund (5-vs-1; fixed upstream in ethrex d71b53d68 / v12.0.0-rc.2) | ethrex (1-vs-5) | Active — anyone |
 
 ## Cross-cutting observations
 

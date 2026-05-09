@@ -1,13 +1,13 @@
 ---
 status: final
 impact: custom-chain
-last_update: 2026-05-07
+last_update: 2026-05-09
 builds_on: [52, 59]
 eips: [EIP-4895, EIP-161, EIP-7002, EIP-7251]
 splits: [ethrex]
 # main_md_summary: ethrex `amount > 0` filter in process_withdrawals composes with #52 EIP-161 bug; forks on zero-amount withdrawal to pre-existing empty account
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v11.0.0-4-g3aaeae948
+ethrex_version: v12.0.0-rc.2-0-gd71b53d68
 besu_version: 26.5.0-20-gf41869ed79
 reth_version: v2.2.0-26-ga60c3ee34
 erigon_version: v3.4.0-646-g2d73b3dcd5
@@ -405,3 +405,28 @@ use; F1 and F2 are documented in the splits/impact and tracked as
 custom-chain-only divergences. The ethrex `amount > 0` filter
 combined with the item #52 bug should be fixed upstream as part of
 the same patch. Status promoted to `final`.
+
+## Recheck at ethrex v12.0.0-rc.2 (2026-05-09)
+
+Re-verified against `vendor/ethrex` HEAD = `d71b53d68`
+(tag `v12.0.0-rc.2`). Both `filter(|withdrawal| withdrawal.amount > 0)`
+sites are unchanged:
+
+- `crates/vm/backends/levm/mod.rs:1877` (pre-warm path).
+- `crates/vm/backends/levm/mod.rs:2109` (`process_withdrawals`).
+
+A new comment at `crates/vm/levm/src/db/gen_db.rs:379` documents
+the same filter assumption (`process_withdrawals only calls
+get_account_mut for amount > 0`), which reinforces — rather than
+removes — the divergence with the canonical five clients. The
+companion v12.0.0 commit `36da5e14e` ("do not mark the account
+as modified when the increase/decrease is of zero value") layers
+a second skip path on top: even if a future patch removes the
+`amount > 0` filter, `increase_account_balance(addr, 0)` would
+still early-return without touching the account. Any upstream
+fix must therefore address both layers (or, more cleanly, make
+the withdrawal apply path do an explicit touch independent of
+the balance increase).
+
+Bug still reproduces; no change to status / impact / splits.
+Frontmatter `ethrex_version` bumped to `v12.0.0-rc.2-0-gd71b53d68`.

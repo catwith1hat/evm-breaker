@@ -1,13 +1,13 @@
 ---
 status: final
 impact: custom-chain
-last_update: 2026-05-05
+last_update: 2026-05-09
 builds_on: []
 eips: [EIP-161]
 splits: [ethrex]
 # main_md_summary: ethrex `!was_empty` guard: pre-existing empty accounts not deleted by EIP-161
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v12.0.0-rc.2-0-gd71b53d68
 besu_version: 26.5.0-20-gf41869ed79
 reth_version: v2.2.0-26-ga60c3ee340
 erigon_version: v3.4.0-646-g2d73b3dcd5
@@ -322,3 +322,34 @@ Two reproducer state-tests (`empty_account_touch.json`,
 inner-CALL paths exhibit the same divergence. Logged as divergence D7;
 preserved in the differential seed set; no mainnet action; **fix
 required upstream in ethrex** (all three sites).
+
+## Recheck at ethrex v12.0.0-rc.2 (2026-05-09)
+
+Re-verified against `vendor/ethrex` HEAD = `d71b53d68`
+(tag `v12.0.0-rc.2`). The three offending predicates are
+unchanged:
+
+- `crates/vm/levm/src/db/gen_db.rs:386–387`
+  `let was_empty = initial_state_account.is_empty(); let removed =
+  new_state_account.is_empty() && !was_empty;`
+- `crates/vm/levm/src/db/gen_db.rs:488–489` — same shape.
+- `crates/vm/backends/levm/mod.rs:690`
+  `let removed = post_empty && !pre_empty;` (BAL-replay path).
+
+Two adjacent v12.0.0 commits do not alter the divergence:
+
+- `36da5e14e` "do not mark the account as modified when the
+  increase/decrease is of zero value" adds an early-return at the
+  top of `increase_account_balance` / `decrease_account_balance` in
+  `gen_db.rs:552–554, 582–584`. `transfer` already short-circuited
+  on `value == 0`, so for the canonical zero-value-CALL path
+  exercised by `empty_account_touch*.json` this is a no-op. The
+  `was_empty` predicate above remains the load-bearing reason the
+  empty account survives.
+- `d71b53d68` "fix(levm): restore exists flag on transaction
+  revert" addresses an unrelated cross-tx EIP-7702 / EIP-8037
+  refund-pollution bug (see "New observations" below); it does
+  not touch any of the EIP-161 state-clearing sites.
+
+Bug still reproduces; no change to status / impact / splits.
+Frontmatter `ethrex_version` bumped to `v12.0.0-rc.2-0-gd71b53d68`.

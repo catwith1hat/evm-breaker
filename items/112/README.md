@@ -1,13 +1,13 @@
 ---
 status: final
 impact: custom-chain
-last_update: 2026-05-08
+last_update: 2026-05-09
 builds_on: []
 eips: [EIP-2718, EIP-7702]
 splits: [erigon, ethrex]
 # main_md_summary: erigon parses tx type 0x05 (gated by `--aa`, off on mainnet); ethrex parses 0x7d/0x7e for L2 — by-design custom-chain extensions
 go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
+ethrex_version: v12.0.0-rc.2-0-gd71b53d68
 besu_version: 26.5.0-20-gf41869ed79
 reth_version: v2.2.0-26-ga60c3ee340
 revm_version: bd898624
