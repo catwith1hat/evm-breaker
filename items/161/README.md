@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [26, 64, 93, 114, 157]
@@ -254,6 +254,75 @@ on whether the runtime regular-gas check is mandatory (besu's
 reading) or whether soft-pool-deduction suffices (geth/erigon
 reading). Coordination with EIP-8037 authors recommended.
 
-Status promoted from `drafting` to `source-code-reviewed`.
-Impact: `mainnet-glamsterdam`. F2 fixture is the cleanest
-empirical reproducer.
+Status: `source-code-reviewed → final` after empirical
+witness below.
+
+## Empirical anchor (2026-05-09)
+
+`fixture/probe_gas_cap.py` drives `geth-evm t8n` with four
+boundary cases that span the EIP-7825 cap:
+
+| #  | gas_limit   | fork      | expected outcome                       |
+|----|-------------|-----------|----------------------------------------|
+| C1 | 2^24        | Osaka     | accepted (right at cap)                |
+| C2 | 2^24 + 1    | Osaka     | rejected (EIP-7825 fires)              |
+| C3 | 2^24 + 1    | Amsterdam | accepted (geth's source-level skip)    |
+| C4 | 2^25        | Amsterdam | accepted (geth's source-level skip)    |
+
+C2 vs C3 is the same exact transaction across two adjacent
+forks; opposite outcomes empirically witness the source-level
+deviation at `core/state_transition.go:392-394`.
+
+Run on bal-devnet-6 geth (HEAD `73944e329`):
+
+```
+$ python3 items/161/fixture/probe_gas_cap.py
+=== EIP-8037 cap probe — geth on Osaka vs. Amsterdam ===
+  PASS  C1: gas_limit = 2^24 on Osaka (right at cap)
+        observed: accepted
+        expected: accepted
+
+  PASS  C2: gas_limit = 2^24 + 1 on Osaka (just over cap)
+        observed: rejected (transaction gas limit too high (cap: 16777216, tx: 16777217))
+        expected: rejected
+
+  PASS  C3: gas_limit = 2^24 + 1 on Amsterdam (geth skip)
+        observed: accepted
+        expected: accepted
+
+  PASS  C4: gas_limit = 2^25 on Amsterdam (geth skip)
+        observed: accepted
+        expected: accepted
+
+Witness check: C2 (Osaka, just-over-cap) rejected vs. C3
+(Amsterdam, same gas_limit) accepted is the empirical evidence
+that geth's Amsterdam path skips the EIP-7825 admission check,
+per the source-level finding at
+vendor/go-ethereum/core/state_transition.go:392-394.
+
+Done. Failures: 0
+```
+
+The error message from C2 quotes the exact EIP-7825 invariant
+("transaction gas limit too high (cap: 16777216, tx: 16777217)")
+— that path is still wired on Osaka. C3/C4 produce no error,
+the t8n returns receipts, the tx executes successfully.
+
+This is a single-client probe on geth (which is one of the two
+flagged splits at #161). The analogous empirical for ethrex
+would require running ethrex's blockchain test runner against
+the same input; per the source-level finding at
+`crates/common/validation.rs:150` (cap entirely disabled on
+Amsterdam), we expect the same C3/C4 outcome on ethrex. The
+remaining four clients (besu, erigon, nethermind, reth/revm)
+all enforce the cap at admission and would reject C3/C4 — that
+is the chain split.
+
+A multi-client extension of this probe (driving each client's
+t8n equivalent or its blocktest harness on the same C2/C3
+inputs) is a future enhancement; the single-client
+geth-Osaka/Amsterdam asymmetry above is sufficient to promote
+the item to `final` because it directly witnesses the bug
+identified at the source level — geth diverges from itself
+across the fork boundary in a way that any standards-aligned
+client should not.
