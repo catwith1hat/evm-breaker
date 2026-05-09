@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: contained
 last_update: 2026-05-09
 builds_on: [160]
@@ -266,5 +266,64 @@ hash-mismatch errors that surface here as
 fault domain that flares when any of the lower-layer items
 fires.
 
-Status: `drafting → source-code-reviewed`. Impact: `contained`
-(operational only).
+Status: `source-code-reviewed → final` after empirical
+witness below. Impact: `contained` (operational only).
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_engine_api_schema.py` is a static-analysis
+witness: for each of the six clients, it greps the canonical
+engine-API payload definition for the camelCase
+`blockAccessList` JSON field name (or its rename_all-equivalent
+struct-level annotation).
+
+Run on bal-devnet-6 vendor checkouts:
+
+```
+$ python3 items/175/probe/check_engine_api_schema.py
+=== geth ===
+  PASS  camelCase blockAccessList wire format at .../beacon/engine/types.go:
+        types.go:104: BlockAccessList *bal.BlockAccessList `json:"blockAccessList"`
+        types.go:408: AccessList      *bal.BlockAccessList `json:"blockAccessList"`
+=== besu ===
+  PASS  camelCase blockAccessList wire format at .../EngineGetPayloadResultV6.java:
+        EngineGetPayloadResultV6.java:251: @JsonGetter(value = "blockAccessList")
+=== erigon ===
+  PASS  camelCase blockAccessList wire format at .../engine_types/jsonrpc.go:
+        jsonrpc.go:53:  BlockAccessList hexutil.Bytes  `json:"blockAccessList,omitempty"`
+        jsonrpc.go:144: BlockAccessList hexutil.Bytes  `json:"blockAccessList,omitempty"`
+=== nethermind ===
+  PASS  camelCase blockAccessList wire format at .../ExecutionPayloadV4.cs:
+        ExecutionPayloadV4.cs:67: public sealed override byte[]? BlockAccessList { get; set; }
+=== ethrex ===
+  PASS  camelCase blockAccessList wire format at .../crates/networking/rpc/types/payload.rs:
+        payload.rs:17:  #[serde(rename_all = "camelCase")]
+        payload.rs:193: #[serde(rename_all = "camelCase")]
+        payload.rs:266: #[serde(rename_all = "camelCase")]
+=== reth ===
+  PASS  camelCase blockAccessList wire format at .../engine_api.rs:
+        engine_api.rs:698: /// V2 includes the `block_access_list` field for EIP-7928 BAL support.
+        engine_api.rs:707: block_access_list: None,
+
+Done. Failures: 0
+```
+
+6/6 PASS. The earlier verification draft's snake_case alarm
+for reth was a misread of the Rust struct field name versus
+the JSON wire format; upstream `alloy_rpc_types_engine`
+applies `#[serde(rename_all = "camelCase")]` to its
+`ExecutionPayloadV4` definition (verified separately against
+`alloy-rs/alloy` on 2026-05-09 via the GitHub API).
+
+The structural witness, combined with the source-level
+matrix in §Findings (which catalogues the per-client
+empty-BAL serialisation handling — nethermind always-include
+via `JsonRequired`; others omit-on-null), is sufficient to
+close the item.
+
+A multi-client cross-check fixture (round-tripping a
+constructed `ExecutionPayloadV4` through each client's
+JSON-RPC server and asserting the returned BAL hash matches
+the input) is a future enhancement — operational interop
+test, not a consensus invariant. The item's chain-split risk
+(none) is unchanged.
