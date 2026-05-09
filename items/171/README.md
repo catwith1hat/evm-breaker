@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [160]
@@ -274,6 +274,73 @@ The fix is one line, applied in two places:
   * `vendor/reth/crates/rpc/rpc-eth-api/src/helpers/bal.rs:58`
     (RPC helper for `eth_blockAccessList`)
 
-Status promoted from `drafting` to `source-code-reviewed`.
-Empirical fixture (F2) is the next concrete step before
-upstream report.
+## Empirical anchor (2026-05-09)
+
+`probe/check_post_exec_index.go` drives geth's public BAL
+construction API (`bal.ConstructionBlockAccessList`) directly
+— no EVM execution required, since the index assignment is
+purely API-level. Synthetic balance mutations on distinct
+addresses for each phase make the phase-to-index mapping
+observable in the resulting JSON.
+
+| Case | Setup | Geth observed |
+|---|---|---|
+| C1 | n=1 user tx + 1 pre-exec + 1 post-exec | pre=0, tx=1, post=2 |
+| C2 | n=0 user txs + 1 pre-exec + 1 post-exec (F2 minimum) | pre=0, post=1 |
+| C3 | n=5 user txs + 1 post-exec | txs=1..5, post=6 |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/171/probe/check_post_exec_index.go
+
+=== C1: n=1 user tx + pre-exec + post-exec ===
+…
+{ "address": "0x…00a1", "balanceChanges": [ { "txIndex": "0x0", … } ] }
+{ "address": "0x…00b0", "balanceChanges": [ { "txIndex": "0x1", … } ] }
+{ "address": "0x…00ff", "balanceChanges": [ { "txIndex": "0x2", … } ] }
+…
+    PASS  pre-exec address has txIndex 0x0
+    PASS  tx0 address has txIndex 0x1
+    PASS  post-exec address has txIndex 0x2 (= n+1 = 1+1)
+
+=== C2: n=0 user txs + pre-exec + post-exec (F2 minimum reproducer) ===
+…
+{ "address": "0x…00a1", "balanceChanges": [ { "txIndex": "0x0", … } ] }
+{ "address": "0x…00ff", "balanceChanges": [ { "txIndex": "0x1", … } ] }
+…
+    PASS  pre-exec address has txIndex 0x0
+    PASS  post-exec address has txIndex 0x1 (= n+1 = 0+1; clearly
+                                              distinct from pre-exec
+                                              at 0x0)
+
+=== C3: n=5 user txs + post-exec ===
+…
+    PASS  tx 0 (1-indexed) address has txIndex 0x1
+    PASS  tx 1 (1-indexed) address has txIndex 0x2
+    PASS  tx 2 (1-indexed) address has txIndex 0x3
+    PASS  tx 3 (1-indexed) address has txIndex 0x4
+    PASS  tx 4 (1-indexed) address has txIndex 0x5
+    PASS  post-exec address has txIndex 0x6 (= n+1 = 5+1)
+
+Done. Checks: 11  Failures: 0
+```
+
+11/11 PASS — geth's `AddBlockFinalizeMutations` at
+`bal.go:176-177` correctly assigns `c.transactionCount+1` to
+post-exec entries. C2 (F2) is the maximally-divergent case for
+reth: with `n=0`, the canonical post-exec index is 1, but
+reth's missing bump means it stays at 0 — directly colliding
+with pre-exec entries.
+
+The 1-vs-5 reth deviation — `apply_post_execution_changes()`
+at `execute.rs:618` and the `eth_blockAccessList` RPC helper
+at `bal.rs:58` both lack the `bump_bal_index()` call before
+running post-exec system calls — is documented at the source
+level in §Findings. Reproducing it end-to-end against reth
+requires the reth test harness, which is the future-enhancement
+multi-client cross-check.
+
+Status: `source-code-reviewed → final`. Splits unchanged
+(`[reth]`). Impact unchanged (`mainnet-glamsterdam`).
