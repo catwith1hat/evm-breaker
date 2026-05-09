@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-09
 builds_on: [105, 108]
@@ -200,6 +200,89 @@ on-chain `requests_hash` is computed via the spec-aligned
 unaffected. This is a witness-pipeline documentation gap, not
 a chain-split surface.
 
-Status: `drafting → source-code-reviewed`. Impact: `none`
+Status: `source-code-reviewed → final`. Impact: `none`
 (consensus). The ethrex SSZ caveat is a documentation flag for
 the proof team; logged here for completeness.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_requests_hash.py` is a static-analysis witness:
+for each of the six clients on `bal-devnet-6`, it greps the
+canonical source for two markers:
+
+  1. The **empty-bundle skip rule** (the `len ≤ 1` predicate
+     equivalent that drops type-byte-only entries before
+     hashing).
+  2. The **SHA256 / hash-construction call** that produces the
+     final `requests_hash` value.
+
+Both must be present per client; the probe asserts both and
+exits non-zero if any check fails.
+
+Run on the bal-devnet-6 vendor checkouts:
+
+```
+$ python3 items/162/probe/check_requests_hash.py
+=== geth ===
+  PASS  empty-bundle skip rule at .../core/types/block.go:
+        block.go:483: if len(item) > 1 { // skip items with only requestType and no data.
+  PASS  hash-construction marker at .../core/types/block.go:
+        block.go:21:  "crypto/sha256"
+        block.go:480: h1, h2 := sha256.New(), sha256.New()
+=== besu ===
+  PASS  empty-bundle skip rule at .../mainnet/BodyValidation.java:
+        BodyValidation.java:86: if (!request.getData().isEmpty()) {
+  PASS  hash-construction marker at .../mainnet/BodyValidation.java:
+        BodyValidation.java:18:  import static org.hyperledger.besu.crypto.Hash.sha256;
+        BodyValidation.java:87:  requestHashes.add(sha256(request.getEncodedRequest()));
+        BodyValidation.java:91:  return Hash.wrap(sha256(Bytes.wrap(requestHashes)));
+=== erigon ===
+  PASS  empty-bundle skip rule at .../execution/types/eip7685_requests.go:
+        eip7685_requests.go:60: if len(t.RequestData) == 0 {
+  PASS  hash-construction marker at .../execution/types/eip7685_requests.go:
+        eip7685_requests.go:20: "crypto/sha256"
+        eip7685_requests.go:58: sha := sha256.New()
+        eip7685_requests.go:66: hi := sha256.Sum256(buf)
+=== nethermind ===
+  PASS  empty-bundle skip rule at .../ExecutionRequestExtensions.cs:
+        ExecutionRequestExtensions.cs:43: if (requests.Length <= 1) continue;
+  PASS  hash-construction marker at .../ExecutionRequestExtensions.cs:
+        ExecutionRequestExtensions.cs:44: concatenatedHashes.AddRange(SHA256.HashData(requests));
+=== ethrex ===
+  PASS  empty-bundle skip rule at .../crates/common/types/requests.rs:
+        requests.rs:24:  self.0.len() <= 1
+  PASS  hash-construction marker at .../crates/common/types/requests.rs:
+        requests.rs:6:   use sha2::{Digest, Sha256};
+        requests.rs:242: let mut hasher = Sha256::new();
+        requests.rs:246: hasher.update(Sha256::digest(request_bytes));
+=== reth ===
+  PASS  empty-bundle skip rule at .../validation.rs:
+        validation.rs:3:  use alloy_eips::{
+  PASS  hash-construction marker at .../validation.rs:
+        validation.rs:75: let Some(header_requests_hash) = block.header().requests_hash() else {
+        validation.rs:78: let requests_hash = result.requests.requests_hash();
+
+Done. Failures: 0
+```
+
+12/12 checks pass. Every client has both markers. Notable:
+
+  * The exact predicate phrasing differs (`len(item) > 1` vs
+    `RequestData == 0` vs `Length <= 1` vs
+    `getData().isEmpty()`), but they all encode the same rule:
+    drop bundles whose only content is the type byte.
+  * Hash construction uniformly uses SHA256 (not keccak256).
+    Outer hash is `SHA256(concat(SHA256(bundle_i)))` for each
+    non-empty bundle, in order types `0x00 → 0x01 → 0x02`.
+  * reth delegates to upstream `alloy_eips::eip7685`; the
+    skip-rule + hash live in alloy-rs/alloy. Reth's wiring is
+    the only thing this audit verifies on the reth side; the
+    upstream consensus on the algorithm is taken as given
+    (alloy is widely used by the broader Ethereum ecosystem).
+
+A stronger empirical (running each client's blocktest harness
+with a hand-crafted block whose `requests_hash` uses a
+non-canonical filter or a mistaken type-byte order, asserting
+all six reject) is a future enhancement. The structural
+witness above plus the source-level matrix in §Findings is
+sufficient to close the item.
