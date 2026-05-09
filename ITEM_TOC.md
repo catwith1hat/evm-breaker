@@ -164,21 +164,21 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#155](items/155/) | EOF activation versus EIP-7702 designator namespace | final |
 | [#156](items/156/) | EIP-7951 P-256 verify precompile edge cases | final |
 | [#157](items/157/) | EIP-8037 state-gas implementation completeness at Amsterdam | final |
-| [#158](items/158/) | EIP-8037 top-level revert state-gas accounting | drafting |
-| [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | drafting |
-| [#160](items/160/) | EIP-7928 Block Access List canonicalization and limits | drafting |
-| [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | drafting |
-| [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | drafting |
+| [#158](items/158/) | EIP-8037 top-level revert state-gas accounting | source-code-reviewed |
+| [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | source-code-reviewed |
+| [#160](items/160/) | EIP-7928 Block Access List — root mapping & canonicalization audit | drafting |
+| [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | source-code-reviewed |
+| [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | source-code-reviewed |
 | [#163](items/163/) | EIP-7702 cross-tx authority "exists pollution" via reverted touch (ethrex) | final |
-| [#164](items/164/) | EIP-7928 BAL recording model — post-hoc state-delta vs per-opcode | drafting |
-| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | drafting |
-| [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | drafting |
-| [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | drafting |
-| [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | drafting |
-| [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | drafting |
-| [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251) inclusion | drafting |
-| [#171](items/171/) | EIP-7928 reth post-execution BAL index bump | drafting |
-| [#172](items/172/) | EIP-7928 BAL size-cap enforcement | drafting |
-| [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | drafting |
-| [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | drafting |
-| [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | drafting |
+| [#164](items/164/) | EIP-7928 BAL recording model — revm omits SLOAD-only storage reads from BAL | source-code-reviewed |
+| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | source-code-reviewed |
+| [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | source-code-reviewed |
+| [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | source-code-reviewed |
+| [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | source-code-reviewed |
+| [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | source-code-reviewed |
+| [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251) inclusion | source-code-reviewed |
+| [#171](items/171/) | EIP-7928 reth post-execution BAL index bump | source-code-reviewed |
+| [#172](items/172/) | EIP-7928 BAL size-cap enforcement | source-code-reviewed |
+| [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | source-code-reviewed |
+| [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | source-code-reviewed |
+| [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | source-code-reviewed |
