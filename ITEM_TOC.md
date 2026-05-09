@@ -168,7 +168,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | final |
 | [#160](items/160/) | EIP-7928 Block Access List — root mapping & canonicalization audit | drafting |
 | [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | source-code-reviewed |
-| [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | source-code-reviewed |
+| [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | final |
 | [#163](items/163/) | EIP-7702 cross-tx authority "exists pollution" via reverted touch (ethrex) | final |
 | [#164](items/164/) | EIP-7928 BAL recording model — revm omits SLOAD-only storage reads from BAL | source-code-reviewed |
 | [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | source-code-reviewed |
