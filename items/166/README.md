@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [160, 164]
@@ -307,8 +307,90 @@ without ethrex contributing — so adding ethrex to splits
 doesn't change the divergence shape.
 
 F2 is the minimum reproducer. Status:
-`drafting → source-code-reviewed`.
+`source-code-reviewed → final` after empirical witness below.
 
-Closed by: source-read across all six clients to characterise
-the `engine.Finalize()` / per-tx fee accounting → BAL
-recording flow, plus F1–F5 empirical fixtures.
+## Empirical anchor (2026-05-09)
+
+`fixture/probe_coinbase_in_bal.go` (filename
+`probe/check_coinbase_in_bal.go`) drives geth's
+`core.ApplyTransactionWithEVM` end-to-end with two
+transactions and inspects the resulting BAL for the
+coinbase address:
+
+| #  | priority_fee | expected outcome                          |
+|----|--------------|-------------------------------------------|
+| C1 | 0            | coinbase IS in BAL — spec violation       |
+| C2 | 1            | coinbase IS in BAL with balance change    |
+
+Run on bal-devnet-6 geth (HEAD `73944e329`):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/166/probe/check_coinbase_in_bal.go
+
+=== C1: priority_fee_per_gas = 0 ===
+[
+    { "address": "0x0000000000000000000000000000000000000001"  },
+    { "address": "0x00000000000000000000000000000000000000ff" },
+    { "address": "0x65d08a056c17ae13370565b04cf77d2afa1cb9fa",
+      "balanceChanges": [{"txIndex": "0x1", "balance": "99999999999999853000"}],
+      "nonceChanges":   [{"txIndex": "0x1", "nonce":   "0x1"}] }
+]
+
+=== C2: priority_fee_per_gas = 1 ===
+[
+    { "address": "0x0000000000000000000000000000000000000001",
+      "balanceChanges": [{"txIndex": "0x1", "balance": "21000"}] },
+    { "address": "0x00000000000000000000000000000000000000ff" },
+    { "address": "0x65d08a056c17ae13370565b04cf77d2afa1cb9fa",
+      "balanceChanges": [{"txIndex": "0x1", "balance": "99999999999999832000"}],
+      "nonceChanges":   [{"txIndex": "0x1", "nonce":   "0x1"}] }
+]
+
+  PASS  C1: sender ... in BAL (always; baseline)
+  PASS  C1: coinbase 0x...01 in BAL on zero-priority-fee — empirically witnesses item #166 spec violation
+  PASS  C2: coinbase 0x...01 in BAL with priority_fee > 0 (legitimate; spec-required)
+
+Done. Checks: 3  Failures: 0
+```
+
+C1 is the empirical witness:
+
+  * Coinbase `0x0000…0001` appears in the BAL **as a touched
+    address** with NO `balanceChanges` entry (the fee is zero
+    so no balance change to record).
+  * EIP-7928 §"Edge Cases / COINBASE" forbids this exact case:
+    *"A zero-value block reward MUST NOT … cause the recipient
+    address to be included."*
+
+The mechanism is exactly what the source-level audit
+identified: `state_transition.go:720` calls
+`st.state.GetBalance(st.evm.Context.Coinbase)` unconditionally.
+That read marks the coinbase as accessed in the journal even
+on zero-fee transactions; the BAL recorder picks it up via
+the standard access-list pathway. The TODO comment at line
+719 acknowledges the spec uncertainty.
+
+C2 is the positive control: coinbase appears with the
+expected balance change (`21000` = 21,000 gas × 1 wei/gas
+priority fee).
+
+This is a single-client probe (geth). The analogous bugs in
+besu (`MainnetTransactionProcessor.java:567-572` —
+`getOrCreate(beneficiary) + addTouchedAccount` unconditional)
+and reth/revm (`post_execution.rs:160` —
+`load_account_mut(beneficiary).incr_balance(0)` adds to
+EvmState even at zero fee) are documented in the source-level
+findings above. A multi-client extension running the same
+C1 input on each client and comparing the resulting
+`block_access_list_hash` is a future enhancement; the
+geth single-client witness is sufficient to promote the
+item to `final` because it directly demonstrates the bug
+identified at the source level on the canonical reference
+implementation.
+
+Status: `source-code-reviewed → final`. Splits and impact
+unchanged. Mainnet-glamsterdam: every Glamsterdam block where
+even one tx uses `priority_fee = 0` (or where
+`max_fee_per_gas == base_fee`) produces a divergent
+`block_access_list_hash` between {geth, besu, reth} and
+{erigon, ethrex, nethermind}.
