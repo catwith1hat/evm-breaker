@@ -16,7 +16,35 @@ Every item in the audit (whether or not it produced a divergence): [ITEM_TOC.md]
 
 ---
 
-## Active findings (as of 2026-05-07)
+## Active findings (as of 2026-05-09)
+
+### Glamsterdam BAL audit (EIP-7928, status: source-code-reviewed; empirical fixtures pending)
+
+Forward-looking divergences that materialise on day 1 of
+Glamsterdam activation. See [forks/glamsterdam.md](forks/glamsterdam.md)
+for the fork pipeline and devnet branches; [items/160/](items/160/)
+is the BAL audit's root mapping.
+
+| # | Finding | Split | Mainnet reach |
+|---|---|---|---|
+| [#164](items/164/) | revm omits SLOAD-only `storage_reads` from BAL — `update_reads()` exists at `bal/account.rs:353` but is never called by `commit()` | reth (1-vs-5) | Glamsterdam day-1 — every block with any pure SLOAD |
+| [#165](items/165/) | SELFDESTRUCT-in-tx records nonce/code changes for the destroyed account: nethermind via `DeleteAccount` LIFO; reth via `AccountInfoBal::update` against `empty_info` | nethermind, reth (2-vs-4) | Glamsterdam day-1 — every SELFDESTRUCT execution |
+| [#166](items/166/) | Coinbase forced into BAL on zero-priority-fee blocks: geth's `state.GetBalance(coinbase)` (TODO-flagged), besu's `getOrCreate+addTouchedAccount`, reth's `load_account_mut+incr_balance(0)` | geth, besu, reth (3-vs-3) | Glamsterdam day-1 — synthetic blocks; mainnet rare |
+| [#167](items/167/) | EIP-7702 authority recorded in BAL preemptively before ecrecover validation completes: besu `CodeDelegationProcessor.java:128` | besu (1-vs-5) | Glamsterdam day-1 — every type-4 tx with chain_id-mismatched / failed-ecrecover auth |
+| [#168](items/168/) | SYSTEM_ADDRESS unfiltered in BAL: geth's recorder records the system caller during EIP-2935/EIP-4788 system calls | geth (1-vs-5) | Glamsterdam day-1 — **every block** runs system calls |
+| [#170](items/170/) | EIP-7002 / EIP-7251 dequeue's slot-4+ reads missing from `storage_reads`: nethermind explicit predicate exemption (`BlockAccessList.cs:626`); reth via #164 | nethermind, reth (2-vs-4) | Glamsterdam day-1 — every block with active validator queues |
+| [#171](items/171/) | reth's `apply_post_execution_changes()` runs without bumping BAL index from `n` to `n+1` — post-exec entries get tagged with the wrong index. Same bug in the `eth_blockAccessList` RPC helper | reth (1-vs-5) | Glamsterdam day-1 — every block with non-empty post-exec queues |
+| [#173](items/173/) | No-op SSTORE (`SSTORE x` with pre=`x`): nethermind keeps in `storage_changes` (per-index dedup ignores pre-tx baseline); reth omits the slot entirely (no `EvmState` entry) | nethermind, reth (2-vs-4) | Glamsterdam day-1 — common contract patterns |
+| [#169](items/169/) | ethrex withdrawal recipient amount=0 internal inconsistency: BAL records via `extend_touched_addresses` but state-transition `process_withdrawals` filters `amount > 0` (composes with #60). State root diverges, BAL hash matches | ethrex (1-vs-5; state-side) | D — synthetic state |
+
+**Summary**: 14 confirmed BAL-related divergences across 5 of 6
+clients. erigon clean; ethrex clean on BAL hash. reth/revm
+carries 6 surfaces (5 sharing the same architectural choice —
+state-delta-only recording). nethermind 3, besu 2, geth 2.
+4 surfaces (#164, #168, #170, #171) fire on every Glamsterdam
+block.
+
+### Pre-Glamsterdam findings (Fusaka-era; status: final)
 
 | # | Finding | Split | Mainnet reach |
 |---|---|---|---|
