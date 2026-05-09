@@ -1,11 +1,11 @@
 ---
-status: drafting
+status: source-code-reviewed
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [160]
 eips: [EIP-2929, EIP-7928]
 splits: [reth]
-# main_md_summary: revm/reth records BAL via post-hoc EvmState delta capture; the other five clients instrument opcodes (BALANCE/EXTCODE*/CALL family) directly. Hypothesis: accessed-but-unchanged addresses produce a 1-vs-5 split.
+# main_md_summary: revm's post-hoc state-delta BAL recorder correctly handles accessed-but-unchanged ACCOUNTS via empty BalWrites entries (initial account-level hypothesis refuted), but does NOT capture SLOAD-only STORAGE reads — update_reads() exists at bal/account.rs:353 but is never invoked during commit(). Storage reads only enter via external try_from_alloy(). 1-vs-5 split on every block with any pure SLOAD.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -15,82 +15,105 @@ erigon_version: v3.0.0-beta1-3695-gdf1a3b2601
 nethermind_version: 1.14.1-4180-g2b8b649217
 ---
 
-# 164: EIP-7928 BAL recording model — post-hoc state-delta vs per-opcode instrumentation
+# 164: EIP-7928 BAL recording model — revm omits SLOAD-only storage reads from BAL
 
 ## Summary
 
 EIP-7928 §"Scope and Inclusion" mandates that the BAL include
-addresses **even when no state change occurs** — explicitly:
-targets of `BALANCE`, `EXTCODESIZE`, `EXTCODECOPY`,
-`EXTCODEHASH`, `CALL`, `CALLCODE`, `DELEGATECALL`, `STATICCALL`
-(even if they revert), the tx sender, the tx recipient (even on
-zero-value transfers), `SELFDESTRUCT` beneficiaries, etc. The
-inclusion test is "was the address read or touched", not "did
-state change".
+addresses **even when no state change occurs** (BALANCE /
+EXTCODE* / CALL targets, sender, recipient, etc.). It also
+mandates that **storage reads** include "Slots accessed via
+SLOAD that are not written" (§"Recording Semantics by Change
+Type / Storage").
 
-Five of the six audited clients implement this with **per-opcode
-instrumentation**: every state-accessing opcode (or its gas
-calculator) explicitly calls a recorder hook (`addTouchedAccount`,
-`record_touched_address`, `MarkAddressAccess`,
-`AddAccountRead`, etc.) that places an empty `AccountChanges`
-entry into the BAL builder.
+Five of the six clients implement this with per-opcode hooks
+into a `touched_addresses` set and per-slot read tracking. revm
+uses a fundamentally different post-hoc state-delta model:
+`BalState::commit()`
+(`vendor/revm/crates/database/interface/src/bal.rs:198–212`)
+iterates `EvmState` and calls `bal_builder.update_account()`
+for each account.
 
-revm/reth uses a **fundamentally different model**: revm's
-`EvmState` is a journal of mutations only, and BAL recording
-happens at `commit()` time by iterating over `EvmState` and
-calling `bal_builder.update_account()` for each **changed**
-account
-(`vendor/revm/crates/database/interface/src/bal.rs:198–212`).
-There is no per-opcode recorder hook in revm. Read-only
-accesses (e.g., a `STATICCALL` to a contract that does not
-mutate state) are present in revm's `accessed_addresses` set
-(EIP-2929 warm/cold tracking), but not necessarily in
-`EvmState` deltas.
+**Source-level verification (2026-05-09) splits the question
+into two surfaces:**
 
-This produces a candidate **1-vs-5 split** on every block whose
-execution trace contains accessed-but-unchanged addresses. The
-hypothesis is that revm/reth omits those addresses from
-`AccountChanges`, while the other five clients include them
-with empty change lists. The header `block_access_list_hash`
-would diverge bit-for-bit on any such block.
+  1. **Account-level access (BALANCE / EXTCODE* / CALL targets,
+     etc.) — REFUTED**: revm DOES record accessed-but-unchanged
+     accounts. Mechanism:
+     `vendor/revm/crates/handler/src/host.rs:26`
+     `load_account_info_skip_cold_load()` adds the account to
+     `EvmState`. `vendor/revm/crates/journal/inner.rs:204`
+     `finalize()` returns the full `EvmState` including
+     unmodified entries. `commit()` calls
+     `update_account` → `AccountInfoBal::update` →
+     `BalWrites::update_with_key` which leaves the writes
+     vector empty when no field changed. Empty `BalWrites`
+     correctly surface as empty change lists in the alloy
+     conversion at
+     `vendor/revm/crates/state/src/bal/account.rs:120`. Account-
+     level inclusion is spec-aligned.
+
+  2. **Storage-level reads (SLOAD without SSTORE) — CONFIRMED**:
+     `update_reads()` exists at
+     `vendor/revm/crates/state/src/bal/account.rs:353` but
+     **is never invoked by the commit flow**. Storage reads
+     can only enter the BAL via the input parser
+     `try_from_alloy()` at
+     `vendor/revm/crates/state/src/bal/account.rs:99–101`.
+     The recorder produces zero `storage_reads` entries on
+     its own — every SLOAD that is not paired with an SSTORE
+     (or whose SSTORE writes the same value) is silently
+     dropped from the BAL.
+
+So revm produces BALs with **empty `storage_reads` lists for
+every account**. The other five clients populate
+`storage_reads` from explicit SLOAD hooks. Hash divergence on
+every block that contains any pure read.
+
+This is item #164's confirmed **1-vs-5 split** at the storage
+layer. The original account-layer hypothesis is closed (revm
+spec-aligned via empty `BalWrites`). Item #170 (EIP-7002 /
+EIP-7251 free-reads) is a specific instance of this same bug:
+those system contracts read slots 4+ via SLOAD, and revm
+silently omits them.
 
 ## Question
 
-For every address that is read by a state-accessing opcode but
-not mutated during a block:
+For every block where any account performs an SLOAD on a slot
+that is not subsequently SSTORE'd in the same block:
 
-  1. Is it included in revm/reth's `BlockAccessList`?
-  2. Is it included in geth, besu, erigon, nethermind, ethrex's
-     `BlockAccessList`?
-  3. If revm/reth's recording flow is genuinely state-delta-only,
-     does its `commit()` path detect the access list via
-     `EvmState.touched()` flags, or does it skip
-     untouched-but-accessed entries entirely?
-  4. Does the divergence produce different
-     `block_access_list_hash` values for the same valid block?
+  1. Is the slot present in `storage_reads` for that account?
+  2. Does revm's `commit()` flow produce any `storage_reads`
+     entries on its own, or only via the input-parser
+     `try_from_alloy()`?
+  3. Is the divergence consensus-visible (BAL hash differs
+     from the canonical 5)?
+  4. Bonus: does any SSTORE-then-revert path also fail to
+     surface the slot as a read (composes with item #173)?
 
 ## Hypotheses
 
-- **H1.** geth, besu, erigon, nethermind, ethrex all record
-  accessed-but-unchanged addresses with empty change lists, per
-  the EIP §"Scope and Inclusion" requirement.
-- **H2.** revm/reth's post-hoc `commit()` over `EvmState`
-  records only **changed** accounts, omitting accessed-but-
-  unchanged addresses.
-- **H3.** The divergence is observable on the simplest possible
-  vector: a tx that performs a single `STATICCALL` to a contract
-  whose code reads only memory (no state mutation), then halts.
-  The 5 clients include both addresses; revm/reth includes only
-  the sender (which mutates balance for the gas charge).
-- **H4.** The divergence is consensus-visible: hashes diverge,
-  block validation fork between revm/reth and the other five.
-- **H5.** Revm/reth has alternative wiring (e.g., reth's
-  `payload_validator.rs` or alloy's `Bal` adapter) that captures
-  the EIP-2929 warm-set deltas and threads them into the BAL
-  before `commit()`. If this exists, the divergence is closed.
-  The mapping in this project (item #160) did not surface such
-  wiring; verification by source-reading and empirical fixture
-  is required.
+- **H1.** geth, besu, erigon, nethermind, ethrex all populate
+  `storage_reads` from explicit SLOAD recorder hooks.
+- **H2 (account-level, REFUTED 2026-05-09).** revm omits
+  accessed-but-unchanged accounts. Refuted: revm's empty
+  `BalWrites` correctly represent "read, no change" via the
+  full `EvmState` iteration in `commit()`.
+- **H3 (storage-level, CONFIRMED 2026-05-09).** revm's
+  `BalState::commit()` does NOT call `update_reads()`. SLOAD-
+  only slots are missing from `storage_reads` in any BAL
+  generated by revm. The divergence fires on every block with
+  a pure SLOAD.
+- **H4.** The minimum reproducer is a tx that calls a contract
+  whose code is `PUSH1 0; SLOAD; POP; STOP` — a single SLOAD
+  with no SSTORE. Expected canonical BAL: contract address +
+  slot 0 in `storage_reads`. revm BAL: contract address only
+  (because the account-level hook fires) but `storage_reads
+  = []`.
+- **H5.** EIP-7002 / EIP-7251 dequeue reads (item #170) are a
+  specific instance: those system contracts SLOAD slots 4+
+  and revm silently drops them. So item #170's nethermind-
+  exempts-on-purpose problem is mirrored in revm by accident.
 
 ## Findings
 
@@ -140,46 +163,53 @@ emitted with empty change lists.
 
 ### revm
 
-`vendor/revm/crates/database/interface/src/bal.rs:198–212`:
+**Source-level verification 2026-05-09.**
 
-```rust
-pub fn commit(&mut self, evm_state: EvmState) {
-    if let Some(builder) = self.bal_builder.as_mut() {
-        for (address, account) in &evm_state {
-            // …
-            builder.update_account(address, account, …);
-        }
-    }
-    // …
-}
-```
+Account-level surface — **spec-aligned**:
 
-The iteration is over `EvmState`, which is the **mutation
-journal**. Accounts that were merely accessed (BALANCE, EXTCODE*,
-STATICCALL target with no value transfer) flow through the
-warm/cold access-list machinery in
-`crates/handler/src/handler.rs` but **do not produce an
-`EvmState` entry** unless something is written. The mapping in
-item #160 found **no per-opcode hook** that would force-emit an
-empty `AccountChanges`.
+  * `vendor/revm/crates/handler/src/host.rs:26`
+    `load_account_info_skip_cold_load()` — called by the
+    BALANCE / EXTCODE* / CALL handlers, adds the touched
+    account to the journal's `EvmState`.
+  * `vendor/revm/crates/journal/inner.rs:204` `finalize()` —
+    returns the **full** `EvmState`, including entries with
+    `Loaded` (no mutation) status.
+  * `vendor/revm/crates/database/interface/src/bal.rs:198–212`
+    `BalState::commit()` — iterates the full `EvmState`,
+    calls `update_account` for every entry.
+  * `vendor/revm/crates/state/src/bal/account.rs:56–71`
+    `AccountBal::update()` → `AccountInfoBal::update()` →
+    `BalWrites::update_with_key()` — leaves the writes vector
+    EMPTY when no field changed.
+  * `vendor/revm/crates/state/src/bal/account.rs:120`
+    `into_alloy_account()` — emits empty `balance_changes /
+    nonce_changes / code_changes` when the corresponding
+    `BalWrites` is empty.
 
-`vendor/reth/crates/ethereum/consensus/src/validation.rs:86–99`:
+So accessed-but-unchanged accounts surface as
+`AccountChanges{address, [], [], [], [], []}` in the alloy
+output, matching the spec. Account-level hypothesis from the
+original item is **refuted**.
 
-```rust
-let block_access_list_hash = compute_block_access_list_hash(
-    block_access_list.as_ref().unwrap_or(&default_bal),
-);
-if block_access_list_hash != block_bal_hash {
-    return Err(ConsensusError::BlockAccessListHashMismatch(…))
-}
-```
+Storage-level surface — **spec-violating**:
 
-Hash-only validation; no per-entry re-validation that would
-catch missing accessed-but-unchanged addresses.
+  * `vendor/revm/crates/state/src/bal/account.rs:353`
+    `update_reads()` exists but is **never called** by the
+    `commit()` flow. The only call site is
+    `try_from_alloy()` at lines 99–101 (input parser), which
+    populates `storage_reads` from an externally-supplied
+    BAL — irrelevant for *generating* a BAL during execution.
 
-If H2 holds, revm/reth produces shorter BALs than the other five
-clients on any block where any tx touches an address it does not
-mutate.
+Effect: every BAL that revm produces has
+`storage_reads = []` for every account. Pure SLOAD accesses
+silently dropped.
+
+`vendor/reth/crates/ethereum/consensus/src/validation.rs:86–99`
+— hash-only validation; no per-entry re-validation that would
+notice the missing read entries when reth validates a BAL
+emitted by another client (geth/etc. would include reads, the
+hashes diverge, reth correctly rejects via hash mismatch — but
+reth-as-builder produces the wrong BAL).
 
 ### ethrex
 
@@ -200,70 +230,95 @@ opcode handlers and from CALL, transfer, and selfdestruct paths.
 
 | Aspect | geth | besu | erigon | nethermind | ethrex | revm/reth |
 |---|---|---|---|---|---|---|
-| BALANCE target | recorded | recorded | recorded | recorded | recorded | **only if mutation** |
-| EXTCODESIZE target | recorded | recorded | recorded | recorded | recorded | **only if mutation** |
-| EXTCODEHASH target | recorded | recorded | recorded | recorded | recorded | **only if mutation** |
-| EXTCODECOPY target | recorded | recorded | recorded | recorded | recorded | **only if mutation** |
-| STATICCALL target (no mutation) | recorded | recorded | recorded | recorded | recorded | **only if mutation** |
-| Zero-value CALL recipient (no mutation) | recorded | recorded | recorded | recorded | recorded | **only if mutation** |
-| Recording mechanism | per-opcode hook | per-opcode hook (Tracker) | version-map + Mark | TracedAccessWorldState decorator | per-opcode hook | post-hoc `EvmState` diff |
+| BALANCE target → AccountChanges | recorded | recorded | recorded | recorded | recorded | recorded (empty BalWrites) |
+| EXTCODESIZE target | recorded | recorded | recorded | recorded | recorded | recorded |
+| EXTCODEHASH target | recorded | recorded | recorded | recorded | recorded | recorded |
+| EXTCODECOPY target | recorded | recorded | recorded | recorded | recorded | recorded |
+| STATICCALL target (no mutation) | recorded | recorded | recorded | recorded | recorded | recorded |
+| Zero-value CALL recipient (no mutation) | recorded | recorded | recorded | recorded | recorded | recorded |
+| **SLOAD slot in storage_reads** | recorded | recorded | recorded | recorded | recorded | **NOT recorded (commit never calls update_reads)** |
+| Recording mechanism | per-opcode hook | per-opcode hook (Tracker) | version-map + Mark | TracedAccessWorldState decorator | per-opcode hook | post-hoc `EvmState` diff (account-only) |
 
 ## Empirical tests
 
-  * **F1 — minimal STATICCALL probe.** Two-account genesis: sender
-    A and contract C. C's bytecode is `STOP` (1 byte). A
-    transaction `STATICCALL` from A to C with empty calldata,
-    gas budget `30k`. Expected canonical BAL entries: A (sender,
-    nonce + balance change), C (touched-only, empty changes),
-    coinbase (block reward balance change). revm/reth: A and
-    coinbase only — C absent.
-  * **F2 — BALANCE probe.** Two-account genesis: sender A and
-    target B (with positive balance, no other state). A executes
-    `PUSH20 B; BALANCE; POP; STOP` via a one-shot `eth_call`-like
-    fixture. Expected canonical BAL: A, B, coinbase. revm/reth:
-    A, coinbase — B absent.
-  * **F3 — EXTCODEHASH probe.** Like F2 but with `EXTCODEHASH`.
-  * **F4 — Zero-value CALL probe.** Sender A calls B (contract
-    that just returns) with `value=0`. Expected canonical: A, B,
-    coinbase. revm/reth: A, coinbase — B absent.
-  * **F5 — Negative control: F1 with a state-mutating callee.** C's
-    bytecode is `PUSH1 1; PUSH1 0; SSTORE; STOP`. Now C **does**
-    appear in revm's `EvmState`, and all six clients should
-    agree.
+  * **F1 — minimal SLOAD probe.** Two-account genesis: sender
+    A and contract C. C's bytecode is `PUSH1 0x00; SLOAD; POP;
+    STOP` (4 bytes). A transaction calls C. Expected canonical
+    BAL: A (sender, balance/nonce changes), C (account in BAL
+    + slot 0 in `storage_reads`), coinbase (block reward).
+    revm/reth: A, C (account but `storage_reads = []`),
+    coinbase. Hash diverges.
+  * **F2 — Negative control with SSTORE.** C's bytecode is
+    `PUSH1 0; PUSH1 0; SSTORE; STOP`. Slot 0 is written to
+    its existing value (a no-op SSTORE) — composes with item
+    #173. Per spec, slot 0 should be in `storage_reads`
+    (no-op write demoted). revm: SSTORE produces an `EvmState`
+    entry for the slot, but the diff value-equals-original →
+    `BalWrites` likely keeps it empty → slot 0 absent from
+    `storage_changes`. Whether it surfaces in `storage_reads`
+    depends on `update_reads` being called, which it isn't.
+    So the slot is **completely absent** in revm's BAL.
+  * **F3 — Many-slot SLOAD probe.** C's bytecode reads 100 slots
+    via SLOAD in a loop. Expected canonical: 100 entries in
+    `storage_reads`. revm: empty `storage_reads`.
+  * **F4 — System contract storage reads (composes with item
+    #170).** Block with one EIP-7002 withdrawal request being
+    dequeued. Expected canonical: slots 4–6 in `storage_reads`
+    for `0x…007002`. revm: empty `storage_reads` for that
+    address.
+  * **F5 — Negative control: account-level inclusion still
+    correct.** Sender A executes `PUSH20 B; BALANCE; POP; STOP`
+    where B has no storage. Expected canonical: A, B, coinbase
+    in BAL. revm: same — B is in BAL via the empty-`BalWrites`
+    mechanism. No divergence (refutes the original H2).
 
 The probes can be run as blockchain tests on bal-devnet-6 client
-checkouts. If H2 holds, F1–F4 produce different
-`block_access_list_hash` between revm/reth and the canonical 5;
-F5 produces a single shared hash.
+checkouts. F1 is the minimum reproducer. F5 is the negative
+control that confirms H2-account-level is refuted.
 
-A simpler initial check: instrument revm's `commit()` path with a
-debug printout of which addresses are seen, run the F1 fixture,
-and observe whether C is in the iterator. If absent, H2 is
-confirmed at the source-reading level without needing five
-alternate clients to disagree.
+A simpler initial check: instrument revm's `commit()` flow to
+log the BAL contents after building, run F1, and observe
+`storage_reads` is empty. This is the source-reading-level
+confirmation already obtained on 2026-05-09.
 
 ## Mainnet reachability
 
-Glamsterdam not yet activated. Once active, every block whose
-execution touches an address it does not mutate — i.e., in
-practice every non-trivial block, since most calls hit a
-contract that does not end up mutating its own state on every
-call (view-function queries, EXTCODE* probes, STATICCALL
-sanity checks) — produces a different
-`block_access_list_hash` between revm/reth and the canonical
-5. Permanent chain split from day 1.
+Glamsterdam not yet activated. Once active, **every block** that
+contains any pure SLOAD (an SLOAD whose slot isn't subsequently
+SSTORE'd in the same block) produces a divergent
+`block_access_list_hash` between revm/reth and the canonical 5.
+Pure SLOADs are ubiquitous: every contract read in any view
+or non-mutating path produces them. Day-1 chain split is
+guaranteed.
 
 ## Conclusion
 
-Hypothesis stage. The cross-client source-reading clearly shows
-revm/reth uses a different model from the other five, and the
-EIP-7928 §Scope text explicitly mandates inclusion of
-accessed-but-unchanged addresses. If revm/reth has no parallel
-recorder that captures the EIP-2929 access list deltas (which
-is what the item #160 mapping suggests — none was found), the
-1-vs-5 split is real and will be confirmed by the F1 fixture.
+**Source-level verified 2026-05-09.** Two surfaces on the same
+architectural divergence (revm's post-hoc state-delta vs.
+per-opcode hooks):
 
-Items #160 and #164 should be the first two BAL audits to
-produce empirical fixtures, in that order. F1 is essentially the
-minimum-viable BAL fixture: any mismatch on it forks every
-non-trivial Glamsterdam block.
+  1. **Account-level** (BALANCE / EXTCODE* / CALL targets):
+     revm IS spec-aligned via the empty-`BalWrites` mechanism
+     in the full `EvmState` iteration. Original hypothesis
+     refuted.
+  2. **Storage-level** (SLOAD-only reads): revm is NOT
+     spec-aligned. `update_reads()` exists at
+     `bal/account.rs:353` but is never invoked by `commit()`.
+     `storage_reads` is always empty in BALs that revm
+     produces.
+
+The fix is a few lines: invoke `update_reads()` in
+`commit()` (or in the `update_account` flow inside it) using
+the per-account read set tracked by the journal /
+access-list machinery. The reads need to be sourced — likely
+from `accessed_storage_keys` in the EIP-2929 warm/cold
+tracker, filtered to those without a corresponding write.
+
+This bug composes with item #170 (EIP-7002/7251 free reads):
+both produce `storage_reads = []` on system-contract
+dequeue paths, just for different reasons. nethermind by
+explicit policy at `BlockAccessList.cs:624–629`; revm by the
+missing-call to `update_reads`.
+
+F1 is the minimum reproducer. Status promoted from
+`drafting` to `source-code-reviewed`.

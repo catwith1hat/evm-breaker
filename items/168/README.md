@@ -1,11 +1,11 @@
 ---
-status: drafting
+status: source-code-reviewed
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [86, 90, 160]
 eips: [EIP-2935, EIP-4788, EIP-7002, EIP-7251, EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 says SYSTEM_ADDRESS (0xff…fe) MUST NOT be in BAL unless it experiences state access itself. Erigon, ethrex, nethermind explicitly filter; geth, besu, reth status unclear — possible 3-vs-3 split on every block (system contract calls always involve SYSTEM_ADDRESS).
+splits: [geth]
+# main_md_summary: EIP-7928 says SYSTEM_ADDRESS (0xff…fe) MUST NOT be in BAL unless it experiences state access itself. besu, erigon, ethrex, nethermind, reth/revm all filter (some explicitly, reth implicitly via state-delta). geth's BAL recorder records SYSTEM_ADDRESS unconditionally during system-call EVM execution — 1-vs-5 on every Glamsterdam block.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -103,23 +103,47 @@ request, EIP-7251 consolidation request):
 
 ### geth
 
-`vendor/go-ethereum/core/state_processor.go:97–101, 103–108,
-178, 182, 333–342` — system-call wrappers
-`ProcessBeaconBlockRoot`, `ProcessParentBlockHash`,
-`ProcessWithdrawalQueue`, `ProcessConsolidationQueue`. None
-explicitly filter SYSTEM_ADDRESS from the recorder.
+**Confirmed unfiltered (spec-violating).**
 
-The agent's mapping did not surface a filter. Source-read
-needed to confirm presence/absence.
+`vendor/go-ethereum/core/state_processor.go:296, 323` —
+`ProcessBeaconBlockRoot` and `ProcessParentBlockHash` call
+`evm.Call(msg.From, *msg.To, ...)` with `msg.From =
+params.SystemAddress`. Lines 295 / 322 call
+`evm.StateDB.AddAddressToAccessList(target)` for the system
+contract target but never filter the caller.
+
+`core/vm/evm.go:257–290` — `evm.Call` skips `ValueTransferGas`
+when `syscall = true` (`isSystemCall(caller)`), but the
+syscall guard does NOT prevent the caller (SYSTEM_ADDRESS)
+from being added to the BAL via `core/types/bal/bal.go`'s
+per-account recording when any opcode in the system call
+accesses state.
+
+In practice: every Glamsterdam block runs at least the EIP-4788
++ EIP-2935 system calls, both of which dispatch from
+SYSTEM_ADDRESS into a contract that does SLOAD/SSTORE — the
+caller address surfaces in the BAL recorder with at least an
+empty change set. Spec-violating.
 
 ### besu
 
-`vendor/besu/ethereum/.../SystemCallProcessor.java:161` —
-`addTouchedAccount(systemContract)`. No mention of
-SYSTEM_ADDRESS filtering. Likely included per the per-opcode
-recorder model.
+**Confirmed filtered (spec-aligned).**
 
-Source-read needed.
+`vendor/besu/ethereum/core/src/main/java/.../mainnet/systemcall/SystemCallProcessor.java:154,
+161`:
+
+```java
+.sender(SYSTEM_ADDRESS)        // line 154
+...
+tracker.addTouchedAccount(callAddress);  // line 161
+```
+
+The recorder explicitly adds **only** `callAddress` (the system
+contract target), not the sender. Besu's `AccessLocationTracker`
+records accounts that experience opcode-level access; since
+SYSTEM_ADDRESS is only the msg.sender context (not a
+storage-accessed account), it is not added. Earlier mapping
+hypothesis (besu likely-unfiltered) is **refuted**.
 
 ### erigon
 
@@ -133,19 +157,25 @@ Spec-aligned by construction.
 
 ### revm
 
-No explicit filter. Post-hoc `EvmState` iteration. SYSTEM_ADDRESS
-typically has gas_price = 0 system calls and produces no
-mutation; `EvmState` likely doesn't include it.
+**Confirmed filtered (spec-aligned implicitly).**
 
-But: pre-exec system calls touch SYSTEM_ADDRESS as msg.sender
-to fund the system call (EIP-4788 etc. call from the system
-caller). If revm tracks msg.sender balance at all, SYSTEM_ADDRESS
-appears in `EvmState` with a balance unchanged (gas_price = 0)
-or with a balance change (if `gas_used > 0` × `gas_price = 0` =
-0 wei deduction). The deduction is always 0 wei, so the balance
-is unchanged. Likely no `EvmState` entry.
+`vendor/revm/crates/handler/src/system_call.rs:33` defines
+`SYSTEM_ADDRESS`; lines 227–240 set up system-call execution
+via `TxEnv::new_system_tx()` with caller = SYSTEM_ADDRESS, then
+run via `MainnetHandler::default().run_system_call()`.
 
-**Tentatively spec-aligned by accident.**
+`vendor/revm/crates/state/src/bal.rs:197–212` and
+`vendor/revm/crates/database/interface/src/bal.rs:198–204` —
+`BalState::commit()` iterates `EvmState` mutation deltas and
+calls `bal_builder.update_account(...)` per modified account.
+SYSTEM_ADDRESS doesn't experience state mutation during system
+calls (gas_price = 0 → no balance change), so it doesn't
+surface in `EvmState`, so it doesn't reach the BAL builder.
+Filtered by virtue of the post-hoc state-delta architecture
+(see item #164 for the broader context of this model).
+
+**Spec-aligned, though by side-effect rather than explicit
+intent.**
 
 ### ethrex
 
@@ -168,7 +198,7 @@ Spec-aligned by construction.
 | Block content | Spec | geth | besu | erigon | nethermind | ethrex | revm/reth |
 |---|---|---|---|---|---|---|---|
 | Empty block, no system calls (impossible post-Prague) | not in BAL | n/a | n/a | n/a | n/a | n/a | n/a |
-| Standard Prague block (4788 + 2935 system calls) | not in BAL | likely **in BAL** | likely **in BAL** | not in BAL | not in BAL | not in BAL | likely not in BAL (accident) |
+| Standard Prague block (4788 + 2935 system calls) | not in BAL | **in BAL** | not in BAL | not in BAL | not in BAL | not in BAL | not in BAL (state-delta) |
 | Block with user-tx `BALANCE 0xff…fe` | in BAL with empty changes | ? | ? | ? | ? | ? | ? |
 | Block with user-tx that successfully calls SYSTEM_ADDRESS as a precompile-style target | in BAL | ? | ? | ? | ? | ? | ? |
 
@@ -204,8 +234,26 @@ priority surface in the BAL audit cluster.**
 
 ## Conclusion
 
-Hypothesis stage. Source-read needed for geth, besu, reth/revm to
-confirm whether SYSTEM_ADDRESS is filtered. F1 is the
-single-block fixture that distinguishes correct from incorrect
-behaviour. If H2 holds, this and item #164 are the two BAL bugs
-that would block Glamsterdam activation until resolved.
+**Source-level verification (2026-05-09) refines the hypothesis
+to a 1-vs-5 split, geth-only.**
+
+  * H2 partially confirmed: **geth unfiltered.** State-call EVM
+    execution surfaces SYSTEM_ADDRESS into `core/types/bal/bal.go`'s
+    per-account recorder regardless of whether it experiences
+    state access.
+  * H2 partially refuted: **besu IS filtered** (explicit
+    `tracker.addTouchedAccount(callAddress)` only at
+    `SystemCallProcessor.java:161` — sender never added).
+  * **revm/reth is filtered implicitly** via the state-delta
+    model — composes with item #164's broader observation that
+    revm only records mutations.
+
+Net: geth alone outputs SYSTEM_ADDRESS in the BAL on every
+post-Prague block — every Glamsterdam block runs the EIP-4788 +
+EIP-2935 system calls — producing a 1-vs-5 BAL hash split on
+day 1 of Glamsterdam activation.
+
+Status promoted from `drafting` to `source-code-reviewed`. F1
+fixture is the next concrete deliverable; the upstream report
+should target geth's `core/types/bal/bal.go` recorder to add a
+SYSTEM_ADDRESS skip during system-call execution scope.

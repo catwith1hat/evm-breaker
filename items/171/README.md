@@ -1,11 +1,11 @@
 ---
-status: drafting
+status: source-code-reviewed
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [160]
 eips: [EIP-7928]
 splits: [reth]
-# main_md_summary: EIP-7928 §"BlockAccessIndex Assignment" requires post-execution system contract calls to use index n+1. Mapping of reth/revm flagged "no explicit BAL index bump after apply_post_execution_changes()". Hypothesis: post-exec EIP-7002 / EIP-7251 reads/writes get attributed to the last tx index n instead of n+1.
+# main_md_summary: reth omits the post-exec BAL-index bump after apply_post_execution_changes() at execute.rs:618 and at the eth_blockAccessList RPC helper bal.rs:58 — confirmed source-level; post-exec EIP-7002/7251 entries get block_access_index = n instead of n+1, diverging from the canonical 5 on every Glamsterdam block with non-empty post-exec queues.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -146,29 +146,49 @@ Spec-aligned.
 
 ### revm
 
-`vendor/reth/crates/evm/evm/src/execute.rs:618` calls
-`executor.apply_post_execution_changes()`. The agent flagged
-that **no subsequent BAL index bump is visible**. Specifically
-the per-tx loop (lines 491, 1115) does:
+**Confirmed source-level** (2026-05-09 verification pass).
+
+The bump pattern in `vendor/reth/crates/evm/evm/src/execute.rs`:
 
 ```rust
-// per tx i
-bal_builder.bump_index();  // index = i + 1 after this
-execute_transaction(tx);
-bal_builder.commit(...);
+// Line 600: Bal::new() → block_access_index = 0 (PRE_EXECUTION)
+// Line 605: apply_pre_execution_changes() runs at index 0
+// Line 608: bump_bal_index() → block_access_index = 1
+// Lines 611-616:
+for tx in block.transactions_recovered() {
+    executor.execute_transaction(tx)?;       // runs at current index
+    if has_bal {
+        executor.evm_mut().db_mut().bump_bal_index();
+    }
+}
+// After the loop: block_access_index = n
+// Line 618:
+let result = executor.apply_post_execution_changes()?;
+// NO bump before, NO bump after. Post-exec state changes get
+// recorded with block_access_index = n.
 ```
 
-After the loop, `bump_index` has been called `n` times (so the
-builder's index = `n`). Then `apply_post_execution_changes()`
-runs with no further bump, and any state changes from EIP-7002
-/ EIP-7251 system calls inside it are recorded with index `n`,
-not `n + 1`.
+So EIP-7002 (withdrawal queue dequeue) and EIP-7251
+(consolidation queue dequeue), which run inside
+`apply_post_execution_changes()`, attribute their SLOAD/SSTORE
+entries to index `n` — the value carried over from the last
+user tx — instead of the spec-required `n + 1`.
 
-**Possible counter-evidence**: reth's
-`BlockAssembler::assemble_block()` (line 510-512 of execute.rs)
-or the `BlockBuilder::finalize()` path may set the index for
-post-exec entries via a different mechanism. The agent's
-mapping did not surface such a path; targeted source-read needed.
+The same pattern is duplicated in the RPC helper at
+`vendor/reth/crates/rpc/rpc-eth-api/src/helpers/bal.rs:48-59`,
+so `eth_blockAccessList` also returns the wrong index for
+post-exec entries.
+
+The bump primitive itself is at
+`vendor/revm/crates/database/interface/src/bal.rs:43-47`:
+
+```rust
+pub const fn bump_bal_index(&mut self) {
+    self.bal_index.increment();
+}
+```
+
+`bump_bal_index` is fine; the call sites are wrong.
 
 ### ethrex
 
@@ -197,7 +217,7 @@ Spec-aligned.
 |---|---|---|---|---|---|---|---|
 | Pre-exec calls (EIP-2935, EIP-4788) | index 0 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | User tx i (1-indexed) | index i | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Post-exec calls (EIP-7002, EIP-7251) | index n+1 | ✓ | ✓ | ✓ | ✓ | ✓ | **? (gap flagged)** |
+| Post-exec calls (EIP-7002, EIP-7251) | index n+1 | ✓ | ✓ | ✓ | ✓ | ✓ | **✗ (n)** |
 
 ## Empirical tests
 
@@ -231,16 +251,29 @@ differs from the canonical 5 on every such block.
 
 ## Conclusion
 
-The agent's flagged ambiguity is the highest-confidence gap in
-the BAL audit. The fix is straightforward (one explicit bump
-between the per-tx loop and `apply_post_execution_changes()`)
-but the omission is consensus-critical.
+**H2 confirmed source-level (2026-05-09).** reth assigns
+`block_access_index = n` to post-execution system contract
+entries; spec requires `n + 1`. The other 5 clients all assign
+`n + 1`, producing a 1-vs-5 split.
 
-F2 is the minimum-viable reproducer. Source-reading at
-`vendor/reth/crates/evm/evm/src/execute.rs:472-615` and
-`vendor/reth/crates/ethereum/evm/src/build.rs:94-122` should
-either confirm the gap (verifying H2) or surface the alternative
-path (verifying H4).
+The bug surfaces on every Glamsterdam block with non-empty
+EIP-7002 / EIP-7251 dequeue queues — common on mainnet since
+Pectra. F2 is a clean minimum reproducer.
 
-This and item #168 are the two highest-priority BAL items for
-empirical verification before Glamsterdam activation.
+The fix is one line, applied in two places:
+
+```diff
++   if has_bal {
++       executor.evm_mut().db_mut().bump_bal_index();
++   }
+    let result = executor.apply_post_execution_changes()?;
+```
+
+  * `vendor/reth/crates/evm/evm/src/execute.rs:618`
+    (`BasicBlockExecutor`)
+  * `vendor/reth/crates/rpc/rpc-eth-api/src/helpers/bal.rs:58`
+    (RPC helper for `eth_blockAccessList`)
+
+Status promoted from `drafting` to `source-code-reviewed`.
+Empirical fixture (F2) is the next concrete step before
+upstream report.
