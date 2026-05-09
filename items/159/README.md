@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-09
 builds_on: [26, 64, 93, 137]
@@ -200,5 +200,71 @@ constant is correct once combined with the
 `TxTokenPerNonZeroByte = 4` multiplier — net 64 gas/byte
 matches the other five.
 
-Status: `drafting → source-code-reviewed`. Impact: `none`.
-Item closed unless future fork rules introduce a regression.
+Status: `source-code-reviewed → final`. Impact: `none`.
+
+## Empirical anchor (2026-05-09)
+
+`fixture/probe_floor_gas.py` drives `geth-evm t8n` against the
+Amsterdam fork ruleset and verifies the observed
+`cumulativeGasUsed` matches the predicted formula:
+
+```
+intrinsic = 21000
+          + zero_bytes      * 4              # TxDataZeroGas
+          + nonzero_bytes   * 16             # TxDataNonZeroGasEIP2028
+          + addrs           * 2400           # EIP-2930 per-addr
+          + keys            * 1900           # EIP-2930 per-key
+          + addrs           * 1280           # EIP-7981 add-on (20*4*16)
+          + keys            * 2048           # EIP-7981 add-on (32*4*16)
+floor     = 21000 + (calldata_bytes + 20*addrs + 32*keys) * 4 * 16
+charged   = max(intrinsic, floor)
+```
+
+Run on the bal-devnet-6 geth checkout (HEAD `73944e329`):
+
+```
+$ python3 items/159/fixture/probe_floor_gas.py
+=== EIP-7976 + EIP-7981 floor probe (fork=Amsterdam) ===
+  PASS  F1: empty body, no calldata, no access list
+        observed gasUsed = 21000;  predicted = 21000
+  PASS  F2: 100 zero bytes calldata
+        observed gasUsed = 27400;  predicted = 27400
+  PASS  F3: 100 nonzero bytes calldata (must equal F2 under EIP-7976)
+        observed gasUsed = 27400;  predicted = 27400
+  PASS  F4: 1000 zero bytes calldata
+        observed gasUsed = 85000;  predicted = 85000
+  PASS  F5: access list (3 addresses, 5 storage keys)
+        observed gasUsed = 51780;  predicted = 51780
+  PASS  F6: combined — 256 calldata + 1 addr + 2 keys
+        observed gasUsed = 42760;  predicted = 42760
+
+=== EIP-7623 negative control (fork=Cancun) ===
+  PASS  100 zero bytes calldata under Cancun
+        observed gasUsed (Cancun) = 21400  (= 21000 + 100*4)
+
+Done. Failures: 0
+```
+
+The probe witnesses three properties:
+
+  1. **EIP-7976 zero/non-zero parity at floor**: F2 vs F3 produce
+     identical `cumulativeGasUsed` (27400) — the spec's "no
+     distinction" property.
+  2. **64 gas/byte rate at scale**: F4 with 1000 zero bytes
+     produces 21000 + 1000·64 = 85000.
+  3. **EIP-7981 access-list-byte add-on**: F5 sees the EIP-2930
+     per-item costs (16700) PLUS the EIP-7981 per-byte add-on
+     (14080) = 51780 total.
+  4. **Negative control**: under Cancun (pre-EIP-7976) the same
+     100-byte-zero calldata charges only `21000 + 100*4 = 21400`,
+     confirming the fork-gating works.
+
+The probe is single-client (geth-evm) — it verifies that geth
+correctly implements the formula matched to its source. The
+source-level audit above (#159 §Findings) already established
+the other five clients converge on the same constants. A
+multi-client cross-check fixture (running the same six tx
+inputs through besu/erigon/nethermind/ethrex/revme tools) is
+a future enhancement; the single-client empirical, combined
+with the source-level matrix, is sufficient to promote the
+item to `final` without any divergence to track.
