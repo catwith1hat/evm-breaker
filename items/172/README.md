@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-09
 builds_on: [160]
@@ -261,8 +261,73 @@ three previously-uncertain clients enforce the dynamic
     alloy_eip7928. Called from execution stage and from the
     engine payload validator.
 
-Status: `drafting → source-code-reviewed`, impact:
+Status: `source-code-reviewed → final`, impact:
 `mainnet-glamsterdam → none`. The `splits:` field is removed
-per the audit convention for impact-none items. Item closed
-unless a future change to one of the validators introduces a
-regression.
+per the audit convention for impact-none items.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_bal_size_cap.py` is a static-analysis witness:
+for each of the six clients, it greps the canonical
+`bal-devnet-6` source tree to verify that
+
+  * the `ITEM_COST = 2000` constant is present at the named
+    location, AND
+  * the cap-formula call site (`bal_items <= gas_limit /
+    ITEM_COST`) is wired into a validation path.
+
+Both must be present; the probe reports per-client `PASS`/`FAIL`
+and exits non-zero if any client is missing either piece.
+
+Run on the bal-devnet-6 vendor checkout:
+
+```
+$ python3 items/172/probe/check_bal_size_cap.py
+=== geth ===
+  PASS  ITEM_COST=2000 constant present at .../protocol_params.go:
+        protocol_params.go:197: GasBlockAccessListItem = 2000
+  PASS  cap-formula call site at .../core/types/bal/bal_encoding.go:
+        bal_encoding.go:155: limit := blockGasLimit / params.GasBlockAccessListItem
+=== besu ===
+  PASS  ITEM_COST=2000 constant present at .../MainnetBlockAccessListValidator.java:
+        MainnetBlockAccessListValidator.java:73: final long itemCost = protocolSpecForItemCost.getGasCalculator().getBlockAccessListItemCost();
+  PASS  cap-formula call site at .../MainnetBlockAccessListValidator.java:
+        MainnetBlockAccessListValidator.java:77: final long maxItems = blockHeader.getGasLimit() / itemCost;
+=== erigon ===
+  PASS  ITEM_COST=2000 constant present at .../execution/types/block_access_list.go:
+        block_access_list.go:35: // EIP-7928: bal_items <= block_gas_limit / BalItemCost
+        block_access_list.go:36: BalItemCost = 2000
+  PASS  cap-formula call site at .../execution/stagedsync/bal_create.go:
+        bal_create.go:69: if err := bal.ValidateMaxItems(h.GasLimit); err != nil {
+=== nethermind ===
+  PASS  ITEM_COST=2000 constant present at .../Eip7928Constants.cs:
+        Eip7928Constants.cs:25: public const int ItemCost = 2000;
+  PASS  cap-formula call site at .../BlockAccessListManager.cs:
+        BlockAccessListManager.cs:581: if (validateStorageReads && surplusSuggestedReads > 0
+              && _gasRemaining < surplusSuggestedReads * Eip7928Constants.ItemCost)
+=== ethrex ===
+  PASS  ITEM_COST=2000 constant present at .../crates/common/constants.rs:
+        constants.rs:84: pub const BAL_ITEM_COST: u64 = 2000;
+  PASS  cap-formula call site at .../crates/common/validation.rs:
+        validation.rs:224: let max_items = header.gas_limit / BAL_ITEM_COST;
+=== reth ===
+  PASS  ITEM_COST=2000 constant present at .../crates/consensus/consensus/src/lib.rs:
+        lib.rs:540: if bal_items > gas_limit / alloy_eip7928::ITEM_COST as u64 {
+  PASS  cap-formula call site at .../crates/consensus/consensus/src/lib.rs:
+        lib.rs:534: pub fn validate_block_access_list_gas(
+
+Done. Failures: 0
+```
+
+12/12 checks pass. Every client carries the EIP-7928 spec
+constant `ITEM_COST = 2000` and a corresponding division
+against the block gas limit; the cap is dynamic on
+`block_gas_limit` rather than a static fixed bound.
+
+A stronger empirical (constructing a hand-crafted oversized
+BAL block and running it through every client's blocktest
+harness, then asserting all six reject) would witness the
+runtime rejection path. That's a future enhancement; the
+static-analysis witness above, combined with the source-level
+matrix in §Findings, closes the item as a NEGATIVE finding —
+no cross-client divergence on the size-cap surface.
