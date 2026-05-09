@@ -1,11 +1,11 @@
 ---
-status: drafting
-impact: mainnet-glamsterdam
+status: source-code-reviewed
+impact: synthetic-state
 last_update: 2026-05-09
 builds_on: [52, 60, 96, 160]
 eips: [EIP-4895, EIP-161, EIP-7928]
 splits: [ethrex]
-# main_md_summary: EIP-7928 says withdrawal recipients MUST be in BAL "regardless of whether the withdrawal amount is non-zero". ethrex's `process_withdrawals` filter (item #60) skips amount=0 entries, but its BAL recorder explicitly records ALL withdrawal recipients. Internal inconsistency: amount=0 withdrawals appear in BAL but are not touched, so the post-state and BAL diverge.
+# main_md_summary: EIP-7928 says withdrawal recipients MUST be in BAL regardless of amount. All 6 clients record them — BAL hashes match. Ethrex composes with #60: BAL recorder records the recipient (extend_touched_addresses bypasses the amount filter), but the state-transition pipeline filters amount > 0 in process_withdrawals — recipient address is NOT actually touched in state, so EIP-161 cleanup of pre-existing empty accounts doesn't fire. The divergence shows up as a state-root mismatch, NOT a BAL hash mismatch.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -125,87 +125,106 @@ EIP-7928 line 106 (under §"Scope and Inclusion") and line 227
 
 ### geth
 
-`/core/state_processor.go:146` → `engine.Finalize()` processes
-withdrawals. The withdrawal handler in `consensus/beacon/consensus.go`
-calls `state.AddBalance(w.Address, w.Amount, ...)`. AddBalance
-with `Amount=0` still touches and journal-dirties the account
-(this is the canonical EIP-161 behaviour, item #60 H1).
+**Confirmed spec-aligned (2026-05-09).**
 
-`AddBalance` triggers the per-account access-list machinery →
-the address ends up in the touched set → BAL recorder emits an
-`AccountAccess` entry with empty changes.
+`vendor/go-ethereum/consensus/beacon/consensus.go:347-363`:
 
-Spec-aligned. The address is in BAL.
+```go
+// ensure that target account is included as a read in the
+// BAL even if the withdrawal amount is zero
+state.GetBalance(w.Address)               // line 354
+state.AddBalance(w.Address, amount, ...)  // line 359
+```
+
+The explicit `GetBalance(w.Address)` at line 354 is **deliberate**
+spec-alignment — the team added it specifically to ensure
+amount=0 recipients land in the BAL via the canonical access-list
+hooks. ✓
 
 ### besu
 
-`vendor/besu/.../WithdrawalsProcessor.java:37` —
-`addTouchedAccount(withdrawal.recipient)`. Always called per
-withdrawal, regardless of amount.
+**Confirmed spec-aligned (2026-05-09).**
 
-Spec-aligned.
+`vendor/besu/ethereum/.../mainnet/WithdrawalsProcessor.java:28-46`
+calls `addTouchedAccount(account.getAddress())` unconditionally
+per withdrawal. ✓
 
 ### erigon
 
-`vendor/erigon/execution/state/...` withdrawal flow uses
-`state.AddBalance(addr, amount, ...)`. Same pattern as geth.
-Spec-aligned.
+**Confirmed spec-aligned (2026-05-09).**
+
+`vendor/erigon/execution/protocol/rules/merge/merge.go:180-190`
+loops over withdrawals with no amount filter, calls
+`state.AddBalance(addresses.InternAddress(w.Address),
+*amountInWei, ...)` for each. The standard AddBalance path
+marks the recipient touched even at amount=0. ✓
 
 ### revm
 
-`vendor/reth/crates/.../ post-execution withdrawal handling`:
-not explicitly mapped. revm's post-hoc state-delta recorder
-records iff `EvmState` shows a change. Amount=0 withdrawal:
+**Confirmed spec-aligned (2026-05-09).**
 
-  * If reth uses standard `state.AddBalance(addr, 0, ...)` →
-    `EvmState` has the account in its journal as touched even
-    if no balance changed → BAL entry emitted.
-  * If reth's withdrawal path bypasses the journal for amount=0
-    → no `EvmState` entry → no BAL entry.
-
-The agent's mapping for reth's withdrawal flow was thin. Need
-source-read at the post-execution change path.
+`vendor/revm/bins/revme/src/cmd/blockchaintest/post_block.rs:37-48`
+loops over withdrawals (no amount filter) and calls
+`evm.ctx_mut().journal_mut().balance_incr(withdrawal.address,
+amount.saturating_mul(U256::from(ONE_GWEI)))`. The journal's
+`balance_incr` (in `crates/context/src/journal/inner.rs`)
+unconditionally calls `load_account_mut(db, address)` which
+marks the account as touched in the journal. Even with
+`saturating_mul(0) = 0`, the touch fires and surfaces in
+`EvmState` — ✓ via item #164's confirmed account-level
+mechanism (empty `BalWrites`).
 
 ### ethrex
 
-`vendor/ethrex/crates/vm/backends/levm/mod.rs:344–350`:
+**Confirmed BAL-aligned, state-NOT-aligned (2026-05-09).**
+This is the internal inconsistency.
+
+`vendor/ethrex/crates/vm/backends/levm/mod.rs:344-350` — BAL
+recorder:
 
 ```rust
-// (excerpted from agent mapping)
-// Withdrawal recipients regardless of amount.
-// The amount filter only applies to balance_changes,
-// not touched_addresses.
-extend_touched_addresses(withdrawal_recipients);
+// Withdrawal recipients regardless of amount. The amount
+// filter only applies to balance_changes, not
+// touched_addresses.
+recorder.extend_touched_addresses(
+    withdrawals.iter().map(|w| w.address)
+);
 ```
 
-The BAL recorder explicitly bypasses the amount filter for
-touched_addresses. So the BAL entry IS emitted.
+`vendor/ethrex/crates/vm/backends/levm/mod.rs:2467-2476`
+state transition `process_withdrawals`:
 
-But: `process_withdrawals` (lines 1877, 2109) still filters
-amount > 0 for the actual balance update. So the underlying
-state account is not touched.
+```rust
+.filter(|withdrawal| withdrawal.amount > 0)
+```
 
-Net effect:
+The amount=0 recipient is in the BAL (via the explicit
+extend_touched_addresses) but **not in state-modified set** —
+the underlying account is never `get_account_mut`'d, so
+EIP-161 cleanup of pre-existing empty accounts doesn't fire.
+This is the existing #60 / #96 finding surfaced through the
+BAL lens.
 
-  * BAL entry emitted ✓
-  * State account not modified, EIP-161 cleanup not triggered ✗
-
-This is the same defect class as item #60 / #96 / #52, surfaced
-through the BAL layer. The chain-split signal is the post-state
-root, not the BAL hash.
+Effect: BAL hash matches the canonical 5; state root differs.
+The chain-split signal is the state root, NOT the BAL hash.
 
 ### nethermind
 
-`vendor/nethermind/.../TracedAccessWorldState.cs:` the withdrawal
-handler invokes the state transition's `AddBalance` path.
-Spec-aligned.
+**Confirmed spec-aligned (2026-05-09).**
+
+`vendor/nethermind/.../Withdrawals/WithdrawalProcessor.cs:25-46`
+loops over all withdrawals (no amount filter), calls
+`AddToBalanceAndCreateIfNotExists(withdrawal.Address,
+withdrawal.AmountInWei, spec)` for every withdrawal. The call
+touches the account regardless of amount. ✓
 
 ## Cross-reference table
 
-| Aspect | spec | geth | besu | erigon | nethermind | ethrex | revm/reth |
+| Aspect | spec | geth | besu | erigon | revm | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| `X` in BAL on amount=0 | required | likely ✓ | ✓ | likely ✓ | likely ✓ | ✓ (per source comment) | ? |
-| `balance_changes` for `X` on amount=0 | empty | ✓ | ✓ | ✓ | ✓ | ✓ | ? |
+| `X` in BAL on amount=0 | required | ✓ (explicit GetBalance) | ✓ | ✓ | ✓ (balance_incr → touch) | ✓ (extend_touched) | ✓ |
+| `balance_changes` for `X` on amount=0 | empty | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| State touches `X` on amount=0 | required (EIP-161) | ✓ | ✓ | ✓ | ✓ | ✓ | **✗ (#60 bug)** | ✓ |
 | State touches `X` on amount=0 | required (EIP-161) | ✓ | ✓ | ✓ | ✓ | **✗ (#60 bug)** | likely ✓ |
 | State root matches canonical | n/a | ✓ | ✓ | ✓ | ✓ | **✗ on #60 fixture** | ? |
 
@@ -238,27 +257,41 @@ F1 is the highest-leverage fixture: tests both the EIP-161
 state-transition correctness (item #96) and the BAL inclusion
 correctness in one shot.
 
-## Mainnet reachability
-
-Glamsterdam not yet activated. The amount=0 withdrawal
-pre-condition (a pre-existing empty account at the recipient
-address) is unreachable on canonical mainnet (pruned by
-Spurious Dragon, Merge); reachable on custom chains and EF
-fixtures. Composes with the existing #60 finding (ethrex's
-`amount > 0` filter in `process_withdrawals`). Day-1 mainnet
-risk: low (no empty accounts) but consensus-deterministic
-on any custom chain, devnet, or fork-test.
 
 ## Conclusion
 
-This item is the BAL-layer composition of the existing #52 / #60
-/ #96 ethrex EIP-161 cluster. The bug surface is the **same**
-preconditions; the audit-relevant question is whether the BAL
-hash diverges as well as the state root. Per the source comment
-in ethrex (`mod.rs:344–350`), ethrex's BAL is spec-aligned even
-though its state transition isn't — so the divergence is on the
-state root, not the BAL hash. Reth's flow needs verification.
+**Source-level verified 2026-05-09.** All 6 clients are
+spec-aligned on the BAL recording layer — the recipient
+address appears in BAL with empty `balance_changes` on
+amount=0 withdrawals across geth (explicit `GetBalance`),
+besu (`addTouchedAccount` unconditional), erigon
+(standard `AddBalance` path), nethermind
+(`AddToBalanceAndCreateIfNotExists`), reth/revm (`balance_incr
+→ load_account_mut → EvmState entry → empty BalWrites`), and
+ethrex (`extend_touched_addresses` bypasses the amount filter).
 
-The fix for #60 (remove the `amount > 0` filter from
-`process_withdrawals`) would also close this item without
-touching the BAL recorder.
+**BAL hashes therefore match across all 6 clients on
+amount=0 withdrawals.** The chain-split signal is **state root**,
+not BAL hash, and is the existing #60 / #96 / #52 finding —
+ethrex's `process_withdrawals` filter at `mod.rs:1877, 2109`
+prevents the actual touch. EIP-161 cleanup of pre-existing
+empty accounts doesn't fire on ethrex.
+
+Impact downgraded from `mainnet-glamsterdam` to
+`synthetic-state` because:
+
+  1. The BAL layer itself is spec-aligned in all clients.
+  2. The state-root divergence requires a pre-existing empty
+     account, which is unreachable on canonical mainnet
+     (pruned by Spurious Dragon and Merge).
+
+Splits remain `[ethrex]` to document the internal
+inconsistency: the BAL records the recipient as touched, but
+the state pipeline doesn't actually touch the underlying
+account. Architectural anti-pattern even if the current
+observable matches across clients on the BAL.
+
+The fix for #60 (remove `amount > 0` filter from
+`process_withdrawals`) closes this item end-to-end without
+touching the BAL recorder. Status: `drafting →
+source-code-reviewed`.

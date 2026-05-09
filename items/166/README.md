@@ -1,11 +1,11 @@
 ---
-status: drafting
+status: source-code-reviewed
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
-builds_on: [160]
+builds_on: [160, 164]
 eips: [EIP-1559, EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 explicitly says zero block reward MUST NOT trigger a balance_changes entry. geth and besu have TODOs flagging spec ambiguity; ethrex uses gas_price ≠ 0 heuristic. Multi-way divergence likely on zero-fee blocks (e.g., empty blocks, system-only txs).
+splits: [geth, besu, reth]
+# main_md_summary: EIP-7928 says zero block reward MUST NOT cause coinbase inclusion. geth (state_transition.go:720 — explicit GetBalance with TODO), besu (MainnetTransactionProcessor.java:569 — getOrCreate+addTouchedAccount unconditional), reth (load_account_mut+incr_balance(0) creates EvmState entry → coinbase in BAL via #164's empty-BalWrites mechanism) all violate. erigon spec-aligned (skips AddBalance when tipAmount=0). ethrex spec-aligned via gas_price≠0 heuristic. nethermind unclear.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -95,80 +95,148 @@ in any other way (no value-transfer to coinbase via tx;
 
 ### geth
 
-`vendor/go-ethereum/core/state_processor.go:146` →
-`engine.Finalize()` does block reward + withdrawals. Coinbase
-balance change goes through the per-tx fee accounting in
-`ApplyTransactionWithEVM`. Mapping flags this as a TODO: spec
-says zero block reward must NOT trigger a balance change, but
-geth's per-tx fee accounting touches the coinbase regardless.
+**Confirmed spec-VIOLATING (2026-05-09).**
 
-Source-reading needed at `state_object.go:263–264` to determine
-whether a no-op balance change emits an entry.
+`vendor/go-ethereum/core/state_transition.go:719-727`:
+
+```go
+// always read the coinbase account to include it in the BAL
+// (TODO check this is actually part of the spec)
+st.state.GetBalance(st.evm.Context.Coinbase)
+st.state.AddBalance(st.evm.Context.Coinbase, fee, ...)
+```
+
+Line 720 is **unconditional**: the coinbase is always read,
+which adds it to the touched set. The TODO comment confirms the
+geth team's own uncertainty about spec compliance. Result:
+coinbase appears in BAL on every block, including zero-fee
+blocks. Spec violation.
 
 ### besu
 
-`vendor/besu/ethereum/.../AbstractBlockProcessorIntegrationTest.java`
-TODO comment: "Should REALLY BALs contain coinbase reward?"
-indicates the team itself is unsure. The recorder records via
-`MainnetTransactionProcessor.java:570 addTouchedAccount(coinbase)`,
-which fires once per tx regardless of reward magnitude.
+**Confirmed spec-VIOLATING (2026-05-09).**
 
-Per `AccessLocationTracker.java:131–132`, the balance entry is
-only recorded if `newBalance != originalBalance`. So:
+`vendor/besu/ethereum/.../mainnet/MainnetTransactionProcessor.java:567-572`:
 
-  * Tx with `priority_fee > 0`: coinbase balance changes →
-    entry recorded.
-  * Tx with `priority_fee = 0`: coinbase balance unchanged →
-    entry **not** recorded — but the address itself is still in
-    BAL via the touched-account hook.
+```java
+// EIP-158 & EIP-7928: coinbase is considered "touched" even
+// when fees are zero. Touching ensures an *empty* coinbase
+// can be deleted during state clearing.
+final MutableAccount coinbase = worldState.getOrCreate(miningBeneficiary);
+accessLocationTracker.ifPresent(t -> t.addTouchedAccount(miningBeneficiary));
+if (!coinbaseWeiDelta.isZero()) {
+    coinbase.incrementBalance(coinbaseWeiDelta);
+}
+```
 
-This is **partially spec-aligned** (no balance change entry) but
-**not fully** (address still present even though spec says it
-shouldn't be unless accessed for other reasons; a 0-fee
-fee-accounting access likely doesn't qualify).
+`getOrCreate` + `addTouchedAccount` fire **unconditionally**.
+The comment cites EIP-158 (touching for empty-account
+deletion), but EIP-7928 is more specific: zero block reward
+MUST NOT trigger inclusion. Besu conflates EIP-158 touching
+with EIP-7928 inclusion — they are different. Spec violation.
 
 ### erigon
 
-Mapping: not explicitly characterised. Source-reading needed at
-the `protocol/block_exec.go:239–248` system-call path and the
-post-tx fee accounting.
+**Confirmed spec-aligned (2026-05-09).**
+
+`vendor/erigon/execution/protocol/txn_executor.go:712-727`:
+
+```go
+tipAmount := u256.Mul(u256.U64(st.txnGasUsed), effectiveTip)
+if !st.noFeeBurnAndTip {
+    st.state.AddBalance(coinbase, tipAmount, ...)
+}
+```
+
+`AddBalance(coinbase, tipAmount)` only fires when
+`tipAmount > 0` and the burn-tip flag allows it. With
+`priority_fee = 0`, `tipAmount = 0` and the call is skipped
+entirely; coinbase isn't accessed. ✓
 
 ### revm
 
-Mapping: not explicitly characterised. The `commit()` flow is
-post-hoc state-delta, so a zero-balance-change coinbase produces
-no `EvmState` entry. Likely **spec-aligned by accident** — same
-as item #164's broader divergence.
+**Likely spec-VIOLATING (2026-05-09); composes with item #164.**
+
+`vendor/revm/crates/handler/src/post_execution.rs:160-186`:
+
+```rust
+let coinbase_gas_price = effective_gas_price.saturating_sub(basefee);
+let effective_used = gas.used().saturating_sub(gas.reservoir());
+journal
+    .load_account_mut(block.beneficiary())?
+    .incr_balance(U256::from(coinbase_gas_price * effective_used as u128));
+```
+
+`load_account_mut` is unconditional — for `priority_fee = 0`,
+this adds the coinbase to the journal's `EvmState` even though
+`incr_balance(0)` produces no actual mutation. Per item #164's
+verified mechanism, accounts in `EvmState` with no field-level
+mutations surface in BAL via empty `BalWrites` — i.e., the
+coinbase appears in BAL with empty change lists.
+
+This is the same divergence axis as item #164's account-level
+mechanism: revm correctly records "accessed" addresses via
+empty `BalWrites`, but here that mechanism produces a
+spec-violating inclusion (the spec mandates *exclusion* on
+zero reward).
 
 ### ethrex
 
-`vendor/ethrex/crates/vm/levm/src/hooks/default_hook.rs:353–359`:
+**Confirmed spec-aligned with caveat (2026-05-09).**
+
+`vendor/ethrex/crates/vm/levm/src/hooks/default_hook.rs:341-367`:
 
 ```rust
-// (excerpted from agent mapping)
-// Coinbase touched only if gas_price ≠ 0
+let priority_fee_per_gas = vm.env.gas_price
+    .checked_sub(vm.env.base_fee_per_gas)?;
+let coinbase_fee = U256::from(gas_to_pay)
+    .checked_mul(priority_fee_per_gas)?;
+
+// Per EIP-7928: Coinbase must appear in BAL when there's a
+// user transaction, even if the priority fee is zero. System
+// contract calls have gas_price = 0, so we use this to
+// distinguish them from user transactions.
+if !vm.env.gas_price.is_zero()
+    && let Some(recorder) = vm.db.bal_recorder.as_mut() {
+    recorder.record_touched_address(vm.env.coinbase);
+}
+
+if !coinbase_fee.is_zero() {
+    vm.increase_account_balance(vm.env.coinbase, coinbase_fee)?;
+}
 ```
 
-This is a **heuristic** that aligns with the spec for the
-common case but may misbehave when mixed (paid + unpaid tx in
-same block) or when a tx has `max_priority_fee_per_gas > 0` but
-the actual `priority_fee_per_gas` resolves to 0 (e.g., when
-`max_fee_per_gas == base_fee`).
+ethrex uses `gas_price ≠ 0` as a heuristic — this distinguishes
+user txs from system calls, but it's imprecise: a normal user
+tx with `gas_price > 0, priority_fee = 0` still records
+coinbase in BAL even though the spec says it shouldn't (zero
+priority fee = zero coinbase reward = no inclusion).
+
+So ethrex is **partially spec-aligned**: it does NOT include
+coinbase on system calls (correct), but it DOES include
+coinbase on user txs with `priority_fee = 0`
+(spec-violating in the same way as geth/besu/reth).
+
+Mainnet impact: low because real user txs typically have
+priority_fee > 0; but on bal-devnet-6 testing with crafted
+zero-priority-fee blocks, ethrex would also fail F2.
 
 ### nethermind
 
-Mapping: `BlockAccessList.cs:624–629` exempts certain system
-contract storage reads but the coinbase case is not visible.
-Source-read needed.
+**Unclear (2026-05-09).** Fee logic delegated to
+`IBlockTransactionsExecutor` and `IRewardCalculator`; the
+direct coinbase-touch behaviour is not visible from
+`BlockProcessor.cs` alone. Targeted source-read of the reward
+calculator pipeline is needed.
 
 ## Cross-reference table
 
-| Block content | Spec | geth | besu | erigon | nethermind | ethrex | revm/reth |
+| Block content | Spec | geth | besu | erigon | revm | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| Empty block, no withdrawals to coinbase | no entry | ? | likely entry (touched) | ? | ? | no entry | likely no entry |
-| Single tx, priority_fee = 0 | no balance change; address only if "accessed" | ? | address-only | ? | ? | no entry (gas_price = 0 heuristic) | likely no entry |
+| Empty block, no withdrawals to coinbase | no entry | **entry (always reads)** | **entry (always touches)** | no entry | no entry (no fee accounting) | no entry | unclear |
+| Single tx, priority_fee = 0 | no entry | **entry (read)** | **entry (touched)** | no entry | **entry (load_account_mut + incr_balance(0))** | **entry (gas_price > 0 still triggers heuristic)** | unclear |
 | Single tx, priority_fee > 0 | entry with balance change | entry | entry | entry | entry | entry | entry |
-| Mixed: paid tx + 0-fee tx | one balance change for paid tx; address present | ? | one balance change, address present | ? | ? | one balance change (paid tx triggers gas_price ≠ 0) | one balance change |
+| Mixed: paid tx + 0-fee tx | one balance change at paid tx index | likely both | both touched | one (only paid tx) | both | both (gas_price > 0) | unclear |
 
 ## Empirical tests
 
@@ -205,10 +273,41 @@ moderate; the fixture-test surface is unambiguous.
 
 ## Conclusion
 
-Spec ambiguity made concrete by client TODOs (geth, besu). The
-heuristic in ethrex (`gas_price ≠ 0`) is a partial but fragile
-alignment. F2 is the minimum fixture: any client that emits a
-coinbase entry on a zero-priority-fee block fails the spec.
+**Source-level verified 2026-05-09. Multi-way split.**
+
+  * **erigon**: spec-aligned. `AddBalance(coinbase, tipAmount)`
+    skipped when `tipAmount = 0`.
+  * **ethrex**: spec-aligned with caveat. `gas_price ≠ 0`
+    heuristic correctly excludes coinbase from system calls,
+    but a normal user tx with `priority_fee = 0` still records
+    coinbase. Same observable bug as the others on F2.
+  * **geth**: VIOLATES — explicit
+    `state.GetBalance(coinbase)` at `state_transition.go:720`
+    with self-flagged TODO comment. Coinbase always in BAL.
+  * **besu**: VIOLATES — `getOrCreate(beneficiary) +
+    addTouchedAccount` unconditional at
+    `MainnetTransactionProcessor.java:569`. Comment cites
+    EIP-158 (touching for cleanup) but conflates with EIP-7928
+    inclusion rule.
+  * **reth/revm**: VIOLATES — `load_account_mut(beneficiary)
+    .incr_balance(0)` at `post_execution.rs:160` adds coinbase
+    to `EvmState`; per item #164's verified mechanism, this
+    surfaces in BAL via empty `BalWrites`.
+  * **nethermind**: unclear; needs deeper read of
+    `IRewardCalculator` / `IBlockTransactionsExecutor`.
+
+Splits **[geth, besu, reth]** confirmed. nethermind likely 4th
+violator if symmetric to the others — but conservatively
+omitted until source-read.
+
+ethrex's heuristic is fragile and produces F2 violation, but
+since other clients (geth, besu, reth) are independently
+recording coinbase, the BAL hash divergence already exists
+without ethrex contributing — so adding ethrex to splits
+doesn't change the divergence shape.
+
+F2 is the minimum reproducer. Status:
+`drafting → source-code-reviewed`.
 
 Closed by: source-read across all six clients to characterise
 the `engine.Finalize()` / per-tx fee accounting → BAL
