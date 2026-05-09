@@ -171,7 +171,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | final |
 | [#163](items/163/) | EIP-7702 cross-tx authority "exists pollution" via reverted touch (ethrex) | final |
 | [#164](items/164/) | EIP-7928 BAL recording model — revm omits SLOAD-only storage reads from BAL | source-code-reviewed |
-| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | source-code-reviewed |
+| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | final |
 | [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | final |
 | [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | final |
 | [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | final |
