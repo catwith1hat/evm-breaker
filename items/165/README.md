@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [88, 95, 150, 160]
@@ -135,11 +135,17 @@ Balance entry: lines 885-888 explicitly check
 `!obj.txPreBalance.IsZero()` before emitting `Balance: 0`.
 Zero pre-tx balance produces no balance entry.
 
-Rule 5 (storage writes → reads demotion): no source evidence
-of the demotion. Storage mutations from the skipped finalise()
-are simply omitted from the BAL. **Likely non-spec on storage
-demotion**, though the slots' absence may be defensible
-depending on how the spec text is read. Open gap.
+Rule 5 (storage writes → reads demotion): no *explicit* hook,
+but the **implicit access-list path** delivers the demote.
+SSTORE invokes `state_object.go:194 stateReadList.AddState(addr,
+slot)` *before* the SELFDESTRUCT marks the object. At
+Finalise, `obj.finalise()` is skipped so `mutations.StorageWrites`
+stays empty, but `stateReadList` still contains the slot. At
+BAL assembly, `AddAccesses` promotes the slot into
+`storageReads`. Empirically witnessed in 2026-05-09 (see
+"Empirical anchor" below): a CREATE-then-SSTORE-then-
+SELFDESTRUCT tx produces `"storageReads": ["0x0"]` with
+`storageChanges` absent. **Spec-aligned on rule 5.**
 
 ### besu
 
@@ -241,7 +247,7 @@ exactly once per SELFDESTRUCT'd account at tx-end.
 | `nonce_changes = []` (rule 2) | ✓ | ✓ (selfDestructed-skip-finalise) | ✓ (no mutation initiated) | ✓ (journal entry omits nonce) | **✗ records nonce=0** | ✓ (track_selfdestruct removes) | **✗ DeleteAccount records LIFO** |
 | `code_changes = []` (rule 3) | ✓ | ✓ | ✓ | ✓ | **✗ records empty code** | ✓ | **✗** |
 | Balance entry only if pre>0 (rule 4) | ✓ | ✓ (`txPreBalance.IsZero()` check) | ~ (likely ✓ via "new ≠ original") | ✓ (coincidental via net-zero filter) | ✓ (`BalWrites::update`) | ✓ | ~ (likely ✗ — no pre>0 check observed) |
-| Storage writes → reads (rule 5) | ✓ | ✗ (writes simply omitted) | ✗ | ✗ | ✗ (records writes-to-zero) | ✓ (track_selfdestruct converts) | ✗ (writes omitted, not demoted) |
+| Storage writes → reads (rule 5) | ✓ | ✓ (implicit via stateReadList → storageReads, witnessed 2026-05-09) | ~ (likely ✓ via access-list path; needs witness) | ~ (likely ✓ via versioned-map path; needs witness) | ✗ (records writes-to-zero) | ✓ (track_selfdestruct converts) | ✗ (writes omitted, not demoted) |
 
 `?` = mapping incomplete; needs source-reading or empirical test.
 
@@ -297,22 +303,126 @@ does this.
 
 ## Conclusion
 
-**Source-level verified 2026-05-09. Multi-way divergence:**
+**Source-level verified 2026-05-09; geth empirically verified
+2026-05-09:**
 
   * **ethrex**: spec-aligned on all 4 rules via `track_selfdestruct()`.
-  * **geth**: spec-aligned on rules 2-4 via `selfDestructed`-skip-finalise; rule 5 missing.
-  * **besu, erigon**: spec-aligned on rules 2-4 (inferred); rule 5 missing.
+  * **geth**: spec-aligned on rules 2-5 — rule 5 holds via the
+    implicit access-list path (SSTORE adds the slot to
+    `stateReadList` before SELFDESTRUCT marks the object;
+    obj.finalise() is then skipped so it lands in `storageReads`
+    not `storageChanges`).
+  * **besu, erigon**: spec-aligned on rules 2-4 (inferred);
+    rule 5 likely also via implicit access-list path, needs
+    empirical witness in each client.
   * **nethermind**: VIOLATES rules 2 + 3 (DeleteAccount records LIFO).
   * **reth/revm**: VIOLATES rules 2 + 3 (`AccountInfoBal::update`
     sees nonce/code change vs. `empty_info`).
 
 So splits are clearly **[nethermind, reth]** for the rule-2/3
-violations. The rule-5 demotion is missing in 4 of 6 clients
-(only ethrex implements it) — but the absence is uniform
-enough that it may be a spec-ambiguity question rather than a
-client bug. EIP-7928 spec authors should clarify whether rule
-5 is normative.
+violations. The rule-5 demotion is observably-correct in geth
+via the implicit path — and the same mechanism likely covers
+besu/erigon. The audit's earlier framing of "rule 5 missing in
+4 of 6 clients" is corrected to "geth confirmed via empirical
+witness; besu/erigon likely also via the access-list path,
+needs cross-client confirmation."
 
 Items #88, #95, #150 cover the EVM-level SELFDESTRUCT
-mechanics; this item adds the BAL-recording layer. Status:
-`drafting → source-code-reviewed`.
+mechanics; this item adds the BAL-recording layer.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_selfdestruct_bal.go` drives geth through three
+SELFDESTRUCT scenarios using `core.ApplyTransactionWithEVM`
+and asserts the resulting BAL.
+
+Critical EIP-6780 interaction (corrects the audit's framing):
+geth's `opSelfdestruct6780` at
+`vendor/go-ethereum/core/vm/instructions.go:920` only calls
+`evm.StateDB.SelfDestruct(this)` when `newContract == true`.
+So the spec rules 2-5 only fire for the same-tx
+**CREATE-and-destroy** case. SELFDESTRUCT on a pre-existing
+contract is a no-op delete: balance is moved to the
+beneficiary, but the `selfDestructed` flag is never set,
+`obj.finalise()` runs normally, and storage writes / nonce /
+code / balance are recorded via the standard path.
+
+Three cases:
+
+| Case | Setup | Expected geth BAL |
+|---|---|---|
+| C1 | CREATE-then-SELFDESTRUCT, no SSTORE, no value     | C in BAL, no nonce/code/balance changes |
+| C2 | CREATE-then-SSTORE-then-SELFDESTRUCT, no value    | As C1 + slot 0 in **storageReads** (rule 5) |
+| C3 | Pre-existing contract issues SELFDESTRUCT (EIP-6780 control) | Normal balance accounting; nonce/code unchanged |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/165/probe/check_selfdestruct_bal.go
+
+=== C1: CREATE-then-SELFDESTRUCT (no SSTORE, no value) ===
+…BAL contains 0xac29… (predicted CreateAddress(sender, nonce=0))
+   with NO nonce/code/balance fields…
+    PASS  Created contract C in BAL
+    PASS  C has NO nonceChanges (rule 2)
+    PASS  C has NO codeChanges/code field (rule 3)
+    PASS  C has NO balanceChanges (rule 4: pre-tx bal was 0)
+
+=== C2: CREATE-then-SSTORE-then-SELFDESTRUCT ===
+…BAL contains 0xac29… with `"storageReads": ["0x0"]`…
+    PASS  Created contract C in BAL
+    PASS  C has NO nonceChanges (rule 2)
+    PASS  C has NO codeChanges/code field (rule 3)
+    PASS  C has NO balanceChanges (rule 4: pre-tx bal was 0)
+    PASS  C has NO storageChanges (rule 5: writes erased
+                                    → NOT storageChanges)
+    PASS  C has storageReads with slot 0 (rule 5: writes
+                                          demoted to reads
+                                          via stateReadList path)
+
+=== C3: pre-existing contract SELFDESTRUCT (EIP-6780 control) ===
+    PASS  Pre-existing contract in BAL
+    PASS  EIP-6780: nonceChanges absent (no actual destruction)
+    PASS  EIP-6780: codeChanges absent (no actual destruction)
+    PASS  EIP-6780: balanceChanges PRESENT (balance moved)
+    PASS  Pre-existing contract balanceChanges contains 0
+
+Done. Checks: 15  Failures: 0
+```
+
+15/15 PASS.
+
+### Audit correction (2026-05-09)
+
+The original source-level finding said:
+
+> **geth**: spec-aligned on rules 2-4 via `selfDestructed`-skip-finalise; rule 5 missing.
+
+The empirical witness in C2 refutes the rule-5 gap. Geth's
+mechanism: when `obj.selfDestructed == true`,
+`statedb.go:873-896` skips `obj.finalise()` so
+`mutations.StorageWrites` stays empty — but `stateReadList`
+still contains the SSTORE'd slot (it was added at the
+`SetState` call, before the SELFDESTRUCT). At BAL
+assembly, `AddAccesses` promotes the slot into
+`storageReads`. Net observable: slot 0 lands in
+`storageReads`, exactly as the spec mandates.
+
+The "rule 5 gap" framing was unfounded — geth gets the demote
+for free via the access-list path without needing an explicit
+ethrex-style `track_selfdestruct()` hook. By symmetry, besu
+and erigon (which the audit also flagged as "rule 5 missing")
+likely also get the demote via their own access-list paths,
+though confirming each requires an empirical witness in those
+clients.
+
+The 4-vs-2 split for rules 2-3 (nethermind and reth record
+nonce_changes and code_changes for CREATE-and-destroyed
+accounts) stands. Splits remain `[nethermind, reth]`.
+Reproducing those deviations requires running each client;
+future-enhancement multi-client extension.
+
+Status: `source-code-reviewed → final`. Splits unchanged
+(`[nethermind, reth]`). Impact unchanged
+(`mainnet-glamsterdam`).
