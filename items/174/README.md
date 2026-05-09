@@ -1,0 +1,192 @@
+---
+status: drafting
+impact: mainnet-glamsterdam
+last_update: 2026-05-09
+builds_on: [10, 43, 100, 113, 145, 160, 167]
+eips: [EIP-7702, EIP-7928]
+splits: []
+# main_md_summary: EIP-7928 says the EIP-7702 delegation target MUST NOT be included in BAL during delegation creation/modification — only when actually loaded as an execution target via CALL/STATICCALL/etc. under the authority. Source-read needed across all 6 clients to verify each correctly distinguishes "authority load" from "target load".
+go_ethereum_version: v1.17.2-116-g73944e329
+ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
+besu_version: 26.4.0-27-ga2f3330170
+reth_version: v2.1.0-105-g8ebfaff13
+revm_version: v106-84-gab63aab0
+erigon_version: v3.0.0-beta1-3695-gdf1a3b2601
+nethermind_version: 1.14.1-4180-g2b8b649217
+---
+
+# 174: EIP-7928 EIP-7702 delegation target inclusion in BAL
+
+## Summary
+
+Item #167 covered the EIP-7702 **authority** address inclusion
+in BAL (the address that signs the auth tuple). This item
+covers the **delegation target** — the address the authority
+is delegating to.
+
+EIP-7928 §"Edge Cases / EIP-7702 Delegations" carries a sharp
+rule for the target:
+
+> The delegation target MUST NOT be included during delegation
+> creation or modification and MUST only be included once it is
+> actually loaded as an execution target (e.g., via
+> `CALL`/`CALLCODE`/`DELEGATECALL`/`STATICCALL` under authority
+> execution).
+
+So during the auth-list processing phase of a type-4 tx, the
+target's address (the "delegation designator" payload —
+`0xef0100<target>`) is **written to** the authority's code
+field, but the target itself is **not accessed**. The target
+should NOT be in BAL.
+
+The target is in BAL only when subsequent execution actually
+uses the delegation:
+
+  * A user transaction calls the authority address via
+    `CALL/STATICCALL/DELEGATECALL/CALLCODE`.
+  * The EVM resolves the authority's code, finds the
+    `0xef0100<target>` designator, and dispatches to the
+    target.
+  * That dispatch counts as "loading the target as an
+    execution target" — target enters the BAL.
+
+Two subtle failure modes:
+
+  1. **Eager inclusion**: a client that adds the target to BAL
+     during the auth processing phase (perhaps via the same
+     code path that records the authority) violates the spec.
+  2. **Lazy non-inclusion**: a client that records the target
+     only via a separate state-mutation hook (e.g., revm's
+     post-hoc EvmState model) might miss the target on the
+     dispatch path if no state change occurs in the target's
+     execution.
+
+Both are candidate divergences. Source-reading needed.
+
+## Question
+
+For each of these scenarios:
+
+  1. **Auth tuple successful, target NOT subsequently called**:
+     Does each client's BAL include the target? (Spec: NO.)
+  2. **Auth tuple successful, authority is then called via
+     `CALL/STATICCALL/DELEGATECALL/CALLCODE`** in the same or
+     a later tx, dispatching to the target: Does each client's
+     BAL include the target? (Spec: YES, with whatever empty/
+     non-empty change set the target's execution produces.)
+  3. **Authority delegates to a precompile target** (per item
+     #38): does the target's precompile address surface in
+     BAL via the dispatch?
+  4. **Authority delegates to address(0)** (delegation clear):
+     no target to include.
+
+## Hypotheses
+
+- **H1.** Per-opcode-instrumented clients (geth, besu, erigon,
+  nethermind, ethrex) record the target via the standard
+  CALL-family recorder hooks at dispatch time — same path as
+  any normal CALL. Spec-aligned.
+- **H2.** Some clients may "eagerly" record the delegation
+  target during auth processing — e.g., if the auth-list
+  code path calls `addAccessedAddress(target)` or similar to
+  warm the target slot for later access. This would be
+  spec-violating per the EIP-7928 sentence.
+- **H3.** revm's post-hoc state-delta model: target appears in
+  BAL only via the EvmState capture during dispatch. If the
+  authority is called and the target's bytecode runs, target
+  enters the BAL via the same empty-BalWrites mechanism as
+  item #164. Likely spec-aligned.
+- **H4.** The cleanest failure mode would be a mid-call
+  recording: a client that records the target inside the
+  delegation-resolution step (between authority lookup and
+  target bytecode execution). The exact line is brittle.
+
+## Findings
+
+### Spec
+
+EIP-7928 lines 266 of `vendor/EIPs/EIPS/eip-7928.md`.
+
+### geth
+
+TODO: source-read of `core/state_transition.go` auth processing
+and `core/vm/evm.go` CALL-family handler. Specifically, the
+delegation-resolution path
+(`core/vm/evm.go:resolveDelegation` or similar — exact name in
+this branch needs to be located).
+
+### besu
+
+TODO: source-read of `CodeDelegationProcessor.java` to confirm
+the target is NOT recorded during auth processing. Plus
+`AbstractCallOperation.java` for the dispatch path.
+
+### erigon
+
+TODO.
+
+### revm
+
+TODO: revm's auth processing at
+`crates/handler/src/pre_execution.rs:apply_auth_list` —
+confirm the target isn't added to the journal during auth.
+Plus the call dispatch path.
+
+### ethrex
+
+TODO: source-read of
+`crates/vm/levm/src/utils.rs:eip7702_set_access_code` —
+confirm `record_touched_address(target)` is NOT called during
+auth. Plus the CALL handler at
+`crates/vm/levm/src/opcode_handlers/system.rs` for the
+dispatch path.
+
+### nethermind
+
+TODO.
+
+## Cross-reference table
+
+| Scenario | spec | geth | besu | erigon | revm | ethrex | nethermind |
+|---|---|---|---|---|---|---|---|
+| Auth successful, target uncalled | not in BAL | TBD | TBD | TBD | TBD | TBD | TBD |
+| Auth + CALL on authority | target in BAL | TBD | TBD | TBD | TBD | TBD | TBD |
+| Auth target = precompile | target in BAL on dispatch | TBD | TBD | TBD | TBD | TBD | TBD |
+| Auth target = 0x0 (clear) | no target | n/a | n/a | n/a | n/a | n/a | n/a |
+
+## Empirical tests
+
+  * **F1 — Auth without subsequent call.** Tx 1: type-4
+    EIP-7702 SetCode with auth tuple `(authority A, target T,
+    chain_id, nonce)`. Body of tx 1: `STOP` (no calls).
+    Expected canonical: A in BAL with nonce + code changes;
+    T NOT in BAL.
+  * **F2 — Auth + subsequent call.** Tx 1: same as F1.
+    Tx 2: regular EIP-1559 tx that `CALL`s A. The EVM
+    dispatches to T's code. Expected canonical: A and T both
+    in BAL; T's entry reflects whatever T's bytecode did.
+  * **F3 — Same-tx auth + call.** Tx 1: type-4 SetCode that
+    also has a body which `CALL`s A. The auth list runs first
+    (item #145 confirmed), then the body dispatches to T.
+    Expected canonical: A and T both in BAL.
+  * **F4 — Precompile delegation.** Authority delegates to
+    `0x01` (ECRECOVER). A subsequent CALL to A dispatches to
+    the precompile. Expected canonical: 0x01 in BAL.
+  * **F5 — Delegation clear.** Authority delegates to
+    `0x000…000`. No target to record.
+
+## Mainnet reachability
+
+Glamsterdam not yet activated. EIP-7702 is mainnet-active at
+Pectra. Once Glamsterdam activates, this divergence fires on
+every type-4 tx whose auth target is not subsequently called,
+or on the dispatch path of every tx that calls a delegated
+authority. Mainnet-reachable on every Glamsterdam block with
+EIP-7702 traffic.
+
+## Conclusion
+
+Drafting; needs source-read across all 6 clients. Items #167
+(authority), #38 (delegation to precompile), and #82
+(delegation cycles) cover adjacent surfaces; this item adds
+the BAL-recording layer for the target specifically.
