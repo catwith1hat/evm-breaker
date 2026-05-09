@@ -18,34 +18,6 @@ Every item in the audit (whether or not it produced a divergence): [ITEM_TOC.md]
 
 ## Active findings (as of 2026-05-09)
 
-### Glamsterdam BAL audit (EIP-7928, status: source-code-reviewed; empirical fixtures pending)
-
-Forward-looking divergences that materialise on day 1 of
-Glamsterdam activation. See [forks/glamsterdam.md](forks/glamsterdam.md)
-for the fork pipeline and devnet branches; [items/160/](items/160/)
-is the BAL audit's root mapping.
-
-| # | Finding | Split | Mainnet reach |
-|---|---|---|---|
-| [#164](items/164/) | revm omits SLOAD-only `storage_reads` from BAL — `update_reads()` exists at `bal/account.rs:353` but is never called by `commit()` | reth (1-vs-5) | Glamsterdam day-1 — every block with any pure SLOAD |
-| [#165](items/165/) | SELFDESTRUCT-in-tx records nonce/code changes for the destroyed account: nethermind via `DeleteAccount` LIFO; reth via `AccountInfoBal::update` against `empty_info` | nethermind, reth (2-vs-4) | Glamsterdam day-1 — every SELFDESTRUCT execution |
-| [#166](items/166/) | Coinbase forced into BAL on zero-priority-fee blocks: geth's `state.GetBalance(coinbase)` (TODO-flagged), besu's `getOrCreate+addTouchedAccount`, reth's `load_account_mut+incr_balance(0)` | geth, besu, reth (3-vs-3) | Glamsterdam day-1 — synthetic blocks; mainnet rare |
-| [#167](items/167/) | EIP-7702 authority recorded in BAL preemptively before ecrecover validation completes: besu `CodeDelegationProcessor.java:128` | besu (1-vs-5) | Glamsterdam day-1 — every type-4 tx with chain_id-mismatched / failed-ecrecover auth |
-| [#168](items/168/) | SYSTEM_ADDRESS unfiltered in BAL: geth's recorder records the system caller during EIP-2935/EIP-4788 system calls | geth (1-vs-5) | Glamsterdam day-1 — **every block** runs system calls |
-| [#170](items/170/) | EIP-7002 / EIP-7251 dequeue's slot-4+ reads missing from `storage_reads`: nethermind explicit predicate exemption (`BlockAccessList.cs:626`); reth via #164 | nethermind, reth (2-vs-4) | Glamsterdam day-1 — every block with active validator queues |
-| [#171](items/171/) | reth's `apply_post_execution_changes()` runs without bumping BAL index from `n` to `n+1` — post-exec entries get tagged with the wrong index. Same bug in the `eth_blockAccessList` RPC helper | reth (1-vs-5) | Glamsterdam day-1 — every block with non-empty post-exec queues |
-| [#173](items/173/) | No-op SSTORE (`SSTORE x` with pre=`x`): nethermind keeps in `storage_changes` (per-index dedup ignores pre-tx baseline); reth omits the slot entirely (no `EvmState` entry) | nethermind, reth (2-vs-4) | Glamsterdam day-1 — common contract patterns |
-| [#169](items/169/) | ethrex withdrawal recipient amount=0 internal inconsistency: BAL records via `extend_touched_addresses` but state-transition `process_withdrawals` filters `amount > 0` (composes with #60). State root diverges, BAL hash matches | ethrex (1-vs-5; state-side) | D — synthetic state |
-
-**Summary**: 14 confirmed BAL-related divergences across 5 of 6
-clients. erigon clean; ethrex clean on BAL hash. reth/revm
-carries 6 surfaces (5 sharing the same architectural choice —
-state-delta-only recording). nethermind 3, besu 2, geth 2.
-4 surfaces (#164, #168, #170, #171) fire on every Glamsterdam
-block.
-
-### Pre-Glamsterdam findings (Fusaka-era; status: final)
-
 | # | Finding | Split | Mainnet reach |
 |---|---|---|---|
 | [#44](items/044/) | revm/reth bytecode-decoder rejects malformed `0xef01...` prefixes as bad EIP-7702 designators; 5 strict clients accept as legacy bytecode | reth (1-vs-5) | D — custom chain |
@@ -58,6 +30,7 @@ block.
 | [#86](items/086/) | EIP-4788 system-call halt-on-revert: only reth strict-rejects per spec; geth/erigon/ethrex/nethermind tolerate; besu crashes | besu, erigon, ethrex, geth, nethermind (5-vs-1) | D — custom chain |
 | [#90](items/090/) | EIP-2935 syscall-revert: erigon/nethermind bypass EVM and extend the bad-block chain; geth/besu/reth/ethrex halt | erigon, nethermind (2-vs-4) | D — custom chain |
 | [#112](items/112/) | erigon parses tx type 0x05 (gated by `--aa`, off on mainnet); ethrex parses 0x7d/0x7e for L2 — by-design custom-chain extensions | erigon, ethrex (2-vs-4) | D — custom chain |
+| [#157](items/157/) | geth ships only EIP-8037 scaffolding at Amsterdam (GasCosts.StateGas/GasBudget.StateGas fields exist but Charge ignores them; gasSStore/gasCallIntrinsic/gasCreate return GasCosts{RegularGas:...}; no enable8037 hook). 5/6 (besu, erigon, revm, ethrex, Nethermind) implement the full reservoir model with consistent constants (cpsb=1174 devnet hardcode, 112/32/23 bytes per account/slot/auth, 6 regular per word for code deposit). On any chain activating Amsterdam, geth charges legacy regular-gas constants and produces different gasUsed/block_gas_used than the other five. | geth (1-vs-5) | D — custom chain |
 | [#89](items/089/) | Second `fake_exponential` overflow at ~900M excess_blob_gas → 4-way BLOBBASEFEE split | erigon, ethrex, nethermind, reth (4-vs-2) | D — synthetic state |
 | [#96](items/096/) | ethrex skips zero-amount withdrawal; pre-existing empty account not deleted | ethrex (1-vs-5) | D — synthetic state |
 | [#99](items/099/) | `codeHash=0` in EIP-161 predicate: 3-vs-3 split | besu, erigon, reth (3-vs-3) | D — synthetic state |
@@ -66,14 +39,29 @@ block.
 | [#108](items/108/) | T2.2 pre-Prague-disallow of `requestsHash` header missing in geth/besu (T2.1 closed; unreachable on post-Pectra) | besu, geth (2-vs-4) | D — synthetic state |
 | [#121](items/121/) | `withdrawalsRoot` absent from header: ethrex lacks fork-gating check | ethrex (1-vs-5) | D — synthetic state |
 | [#122](items/122/) | `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks | besu (1-vs-5) | D — synthetic state |
+| [#169](items/169/) | EIP-7928 says withdrawal recipients MUST be in BAL regardless of amount. All 6 clients record them — BAL hashes match. Ethrex composes with #60: BAL recorder records the recipient (extend_touched_addresses bypasses the amount filter), but the state-transition pipeline filters amount > 0 in process_withdrawals — recipient address is NOT actually touched in state, so EIP-161 cleanup of pre-existing empty accounts doesn't fire. The divergence shows up as a state-root mismatch, NOT a BAL hash mismatch. | ethrex (1-vs-5) | D — synthetic state |
+| [#175](items/175/) | EIP-7928 Engine API: all 6 clients use camelCase `blockAccessList` JSON field (alloy `serde(rename_all = "camelCase")` applies to reth despite snake_case Rust field names). Hex-encoded RLP everywhere. Empty-BAL serialization differs: erigon `omitempty`, ethrex `skip_serializing_if`, besu conditional, nethermind `JsonRequired` always-include. Validation strictness varies (erigon/reth explicit, besu/ethrex implicit RLP failure). All differences are operational, not consensus-level. | reth (1-vs-5) | D — contained upstream |
+| [#158](items/158/) | TBD - draft item, no divergence identified yet | — | Unknown |
+| [#159](items/159/) | TBD - draft item, no divergence identified yet | — | Unknown |
+| [#160](items/160/) | EIP-7928 BAL — root entry point. Cross-client mapping of recorder, RLP encoding, header field, validation, ordering, BlockAccessIndex width, and pre/post-exec index assignment. Spawns items #164–#168 for specific divergence surfaces. | — | Unknown |
+| [#161](items/161/) | TBD - draft item, no divergence identified yet | — | Unknown |
+| [#162](items/162/) | TBD - draft item, no divergence identified yet | — | Unknown |
+| [#164](items/164/) | revm's post-hoc state-delta BAL recorder correctly handles accessed-but-unchanged ACCOUNTS via empty BalWrites entries (initial account-level hypothesis refuted), but does NOT capture SLOAD-only STORAGE reads — update_reads() exists at bal/account.rs:353 but is never invoked during commit(). Storage reads only enter via external try_from_alloy(). 1-vs-5 split on every block with any pure SLOAD. | reth (1-vs-5) | mainnet-glamsterdam |
+| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx requires no nonce/code changes for the destroyed account, balance entry only if pre-tx > 0, and intra-tx storage writes demoted to storage_reads. nethermind and reth/revm both record nonce_changes and code_changes for SELFDESTRUCT'd accounts (rule 2/3 violations); ethrex's track_selfdestruct() and geth's selfDestructed-skip-finalise are spec-aligned. besu/erigon agree on rules 2-3. | nethermind, reth (2-vs-4) | mainnet-glamsterdam |
+| [#166](items/166/) | EIP-7928 says zero block reward MUST NOT cause coinbase inclusion. geth (state_transition.go:720 — explicit GetBalance with TODO), besu (MainnetTransactionProcessor.java:569 — getOrCreate+addTouchedAccount unconditional), reth (load_account_mut+incr_balance(0) creates EvmState entry → coinbase in BAL via #164's empty-BalWrites mechanism) all violate. erigon spec-aligned (skips AddBalance when tipAmount=0). ethrex spec-aligned via gas_price≠0 heuristic. nethermind unclear. | geth, besu, reth (3-vs-3) | mainnet-glamsterdam |
+| [#167](items/167/) | EIP-7928 says authority MUST be in BAL only if loaded into accessed_addresses; auth-fail-before-load MUST NOT be included. besu records preemptively at CodeDelegationProcessor.java:128 — confirmed 1-vs-5 spec violation. geth, erigon, nethermind, ethrex, reth/revm all record only after ecrecover succeeds. | besu (1-vs-5) | mainnet-glamsterdam |
+| [#168](items/168/) | EIP-7928 says SYSTEM_ADDRESS (0xff…fe) MUST NOT be in BAL unless it experiences state access itself. besu, erigon, ethrex, nethermind, reth/revm all filter (some explicitly, reth implicitly via state-delta). geth's BAL recorder records SYSTEM_ADDRESS unconditionally during system-call EVM execution — 1-vs-5 on every Glamsterdam block. | geth (1-vs-5) | mainnet-glamsterdam |
+| [#170](items/170/) | EIP-7928 mandates EIP-7002 / EIP-7251 dequeue's slot-4+ reads in storage_reads. nethermind suppresses them via predicate exemption at BlockAccessList.cs:626 (IsFreeStorageReadAccount, hardcoded against the two predeploy addresses); reth omits them via the broader item-#164 storage_reads bug. geth/besu/erigon/ethrex emit them. 4-vs-2 split on every block with active withdrawal/consolidation queues. | nethermind, reth (2-vs-4) | mainnet-glamsterdam |
+| [#171](items/171/) | reth omits the post-exec BAL-index bump after apply_post_execution_changes() at execute.rs:618 and at the eth_blockAccessList RPC helper bal.rs:58 — confirmed source-level; post-exec EIP-7002/7251 entries get block_access_index = n instead of n+1, diverging from the canonical 5 on every Glamsterdam block with non-empty post-exec queues. | reth (1-vs-5) | mainnet-glamsterdam |
+| [#173](items/173/) | EIP-7928 demands no-op SSTORE (post=pre) be demoted to storage_reads, not storage_changes. nethermind keeps the slot in storage_changes (per-index dedup ignores pre-tx baseline); reth/revm omits the slot entirely (journal diff sees no mutation, then never calls update_reads()). geth, besu, erigon, ethrex all demote correctly. 4-vs-2 split. | nethermind, reth (2-vs-4) | mainnet-glamsterdam |
 
 ## Remediated findings
 
 | # | Finding | Split | Mainnet reach |
 |---|---|---|---|
 | [#15](items/015/) | ethrex BLS12-381 `from_uncompressed` misinterpreted byte[0]=0x40 as the infinity flag, returning the identity point instead of rejecting coords ≥ p (5-vs-1; fixed upstream in ethrex 28f3e58677) | ethrex (1-vs-5) | Active — anyone |
+| [#163](items/163/) | ethrex `restore_cache_state` omitted `exists` flag; reverted tx that touched a non-existent address leaked `exists=true` into the per-tx cache, causing a same-block EIP-7702 SetCode tx with that authority to apply the spurious 12500-gas refund (5-vs-1; fixed upstream in ethrex d71b53d68 / v12.0.0-rc.2) | ethrex (1-vs-5) | Active — anyone |
 | [#127](items/127/) | ethrex accepted blob versioned hash with 0x02 prefix (5-vs-1; fixed upstream in ethrex 0458d5e67) | ethrex (1-vs-5) | Active — proposer |
-| [#163](items/163/) | ethrex `restore_cache_state` did not restore `exists`; reverted-tx touch leaked into the per-tx cache, causing same-block EIP-7702 SetCode to apply spurious 12500 refund (5-vs-1; fixed upstream in ethrex d71b53d68 / v12.0.0-rc.2) | ethrex (1-vs-5) | Active — anyone |
 
 ## Cross-cutting observations
 
