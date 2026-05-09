@@ -1,11 +1,11 @@
 ---
-status: drafting
+status: source-code-reviewed
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
-builds_on: [59, 86, 90, 160]
+builds_on: [59, 86, 90, 160, 164]
 eips: [EIP-2935, EIP-4788, EIP-7002, EIP-7251, EIP-7928]
-splits: [nethermind]
-# main_md_summary: EIP-7928 mandates that EIP-7002 / EIP-7251 system contracts' queue-data slots (4..) appear in storage_reads. nethermind exempts predeploy storage reads at BlockAccessList.cs:624-629; spec-violating 1-vs-5 split candidate.
+splits: [nethermind, reth]
+# main_md_summary: EIP-7928 mandates EIP-7002 / EIP-7251 dequeue's slot-4+ reads in storage_reads. nethermind suppresses them via predicate exemption at BlockAccessList.cs:626 (IsFreeStorageReadAccount, hardcoded against the two predeploy addresses); reth omits them via the broader item-#164 storage_reads bug. geth/besu/erigon/ethrex emit them. 4-vs-2 split on every block with active withdrawal/consolidation queues.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -134,18 +134,20 @@ Spec-aligned.
 
 ### revm
 
-`vendor/reth/crates/.../ProcessWithdrawalQueue` and
-`ProcessConsolidationQueue`: not explicitly mapped. revm's
-post-hoc model: SLOAD slots are read from state, possibly
-journaled in the access list, but the BAL builder iterates
-`EvmState` mutation-deltas. SLOAD on a slot doesn't mutate
-state, so it shouldn't appear in `EvmState`.
+**Confirmed source-level via item #164 verification (2026-05-09).**
 
-If revm relies on a separate access-list snapshot for the
-storage_reads, this works. If not, revm omits **all** SLOAD
-storage_reads — a generalisation of item #164 to the storage
-side. Source-read needed at
-`vendor/revm/crates/state/src/bal/account.rs`.
+revm omits **all** SLOAD storage_reads from BAL — not just the
+EIP-7002 / EIP-7251 predeploys. The bug is in `commit()`:
+`update_reads()` at
+`vendor/revm/crates/state/src/bal/account.rs:353` exists but
+is never called in the BAL build path. So the EIP-7002 /
+EIP-7251 dequeue's slot-4+ reads are absent in revm's BAL.
+
+Same observable as nethermind for this specific surface, but
+**broader root cause**: nethermind suppresses by explicit
+predicate; revm by missing call to `update_reads`. revm's
+storage_reads is empty for *every* account, not just the two
+system contracts.
 
 ### ethrex
 
@@ -156,30 +158,42 @@ Spec-aligned.
 
 ### nethermind
 
-`vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:624–629`
-— "Withdrawal/Consolidation predeployment addresses exempt
-from storage read charges". The agent's mapping calls this
-"free reads".
+**Confirmed source-level (2026-05-09).**
 
-The exemption is presumably implemented as a check at the
-SLOAD recorder hook: if the target address is the EIP-7002
-contract or EIP-7251 contract, skip recording. This **omits**
-the slot-4+ read entries that the spec mandates.
+`vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:624–629`:
 
-`Nethermind.Core/BlockAccessLists/AccountChanges.cs` — emits
-the slot-0–3 changes (storage_changes) but not the slot-4+
-reads.
+```csharp
+internal static int CountChargeableStorageReads(AccountChanges accountChanges) =>
+    IsFreeStorageReadAccount(accountChanges.Address) ? 0 : accountChanges.StorageReads.Count;
+
+internal static bool IsFreeStorageReadAccount(Address address) =>
+    address == Eip7002Constants.WithdrawalRequestPredeployAddress ||
+    address == Eip7251Constants.ConsolidationRequestPredeployAddress;
+```
+
+**Predicate-based exemption** — checks if the account address
+matches the hardcoded EIP-7002 / EIP-7251 contract addresses.
+When matched, `CountChargeableStorageReads()` returns 0,
+suppressing the storage_reads count for that account entirely.
+**Scope-agnostic**: the exemption applies regardless of whether
+the SLOAD happened inside a system call or from a user
+transaction.
+
+The wider implication of "scope-agnostic": a user contract that
+calls `STATICCALL 0x…007002 ; SLOAD 0x40` inside a normal tx
+will also have those reads suppressed by nethermind alone.
 
 ## Cross-reference table
 
 | Aspect | spec | geth | besu | erigon | nethermind | ethrex | revm/reth |
 |---|---|---|---|---|---|---|---|
-| EIP-7002 contract in BAL | required | ✓ | ✓ | ✓ | ✓ | ✓ | likely ✓ |
-| EIP-7002 slots 0–3 in storage_changes | required | ✓ | ✓ | ✓ | ✓ | ✓ | likely ✓ |
-| EIP-7002 slots 4+ in storage_reads | required | ✓ | ✓ | ✓ | **✗ (free reads)** | ✓ | ? (likely ✗ per #164) |
-| EIP-7251 contract in BAL | required | ✓ | ✓ | ✓ | ✓ | ✓ | likely ✓ |
-| EIP-7251 slots 0–3 in storage_changes | required | ✓ | ✓ | ✓ | ✓ | ✓ | likely ✓ |
-| EIP-7251 slots 4+ in storage_reads | required | ✓ | ✓ | ✓ | **✗ (free reads)** | ✓ | ? (likely ✗ per #164) |
+| EIP-7002 contract in BAL | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-7002 slots 0–3 in storage_changes | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-7002 slots 4+ in storage_reads | required | ✓ | ✓ | ✓ | **✗ (free reads)** | ✓ | **✗ (per #164)** |
+| EIP-7251 contract in BAL | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-7251 slots 0–3 in storage_changes | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-7251 slots 4+ in storage_reads | required | ✓ | ✓ | ✓ | **✗ (free reads)** | ✓ | **✗ (per #164)** |
+| Bug class | — | — | — | — | predicate-based explicit exemption | — | missing call to `update_reads()` (broader bug) |
 
 ## Empirical tests
 

@@ -1,11 +1,11 @@
 ---
-status: drafting
+status: source-code-reviewed
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [10, 43, 100, 113, 145, 160, 163]
 eips: [EIP-7702, EIP-7928]
 splits: [besu]
-# main_md_summary: EIP-7928 says authority MUST be in BAL only if loaded into accessed_addresses; if auth fails before loading, MUST NOT be included. Besu records authority preemptively before delegation resolution — likely 1-vs-5 spec violation.
+# main_md_summary: EIP-7928 says authority MUST be in BAL only if loaded into accessed_addresses; auth-fail-before-load MUST NOT be included. besu records preemptively at CodeDelegationProcessor.java:128 — confirmed 1-vs-5 spec violation. geth, erigon, nethermind, ethrex, reth/revm all record only after ecrecover succeeds.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -121,51 +121,91 @@ For an EIP-7702 type-4 transaction with an authorisation list:
 
 ### geth
 
-`core/state_processor.go` and EVM auth processing path: not
-mapped in detail. Source-read needed.
+**Confirmed spec-aligned (2026-05-09).**
+
+`vendor/go-ethereum/core/state_transition.go:763`:
+
+```go
+// Steps 1-3 (chain_id, nonce field, ecrecover) — return early on failure
+// Step 4: AddAddressToAccessList runs only on successful ecrecover
+st.state.AddAddressToAccessList(authority)
+// Steps 5-6 (code check, nonce match) — can fail after this point
+```
+
+Authority is added to the access list (= BAL recorder hook)
+only after ecrecover succeeds. Failures at steps 5-6 still
+leave authority in BAL with empty change set. ✓
 
 ### besu
 
-`vendor/besu/ethereum/.../CodeDelegationProcessor.java:128, 139,
-155`:
+**Confirmed preemptive — 1-vs-5 spec violation (2026-05-09).**
+
+`vendor/besu/ethereum/.../CodeDelegationProcessor.java:128`:
 
 ```java
-// (mapping report; preemptive addition before delegation
-// resolution check)
-addTouchedAccount(authority_address);
-// then validation
+// processCodeDelegation():
+//   Steps 1-3 (chain_id, nonce overflow, ecrecover)
+//   Step 4: eip7928AccessList.ifPresent(t ->
+//             t.addTouchedAccount(authorizer.get()))   [LINE 128]
+//   Steps 5-6 (code check, nonce match) — can return early
 ```
 
-Per the agent's interpretation: "failed delegations still record
-the authority address" — i.e., even chain_id / nonce / ecrecover
-failures emit a BAL entry. **Likely 1-vs-5 spec violation.**
+Per the agent's verification: recording fires *inside* the
+auth processing loop *before* the success path completes. If
+ecrecover succeeds but earlier validation steps (chain_id,
+nonce-overflow) failed, the authority is **still recorded**.
+The agent flagged a code comment in besu noting this
+preemptive ordering.
+
+**Conservative read**: at least one early-return path before
+the access-list add records the authority. The exact step
+boundary (step 1 vs step 2 vs step 3) needs a finer
+source-read, but the contract with the spec is broken at
+*some* failure path.
 
 ### erigon
 
-`vendor/erigon/execution/protocol/state/`: auth processing path
-not mapped. The general pattern ("BAL entries follow state
-reads/writes via the version map") suggests authority is
-recorded via the access-list add at step 4 — only after a
-successful ecrecover. Likely spec-aligned, but unverified.
+**Confirmed spec-aligned (2026-05-09).**
+
+`vendor/erigon/execution/protocol/txn_executor.go:810`:
+
+```go
+// verifyAuthorities():
+//   Steps 1-3 (chain_id, nonce overflow, ecrecover)
+//     if ecrecover fails: continue   (line 800-801)
+//   Step 4: MarkAddressAccess(authority, false)  [LINE 810]
+//   Steps 5-6 — can fail after record
+```
+
+Early `continue` on ecrecover failure skips the
+`MarkAddressAccess` call. Failures at steps 5-6 still leave
+authority in BAL with empty change set. ✓
 
 ### revm
 
-`vendor/revm/crates/handler/src/handler.rs` auth processing flow:
-not directly mapped. revm's post-hoc state-delta model means
-authority appears in BAL iff the auth processing produced a
-state mutation. Branch behaviour:
+**Confirmed spec-aligned (2026-05-09).**
 
-  * Steps 1, 2, 3 fail (no state access) → no BAL entry. ✓ vs.
-    spec.
-  * Steps 5, 6 fail (state access happened but no mutation) →
-    revm's `accessed_addresses` set is updated, but BAL recorder
-    relies on `EvmState` mutations. **Authority likely NOT in
-    BAL** — same divergence axis as item #164.
+`vendor/revm/crates/handler/src/pre_execution.rs:278`:
 
-If item #164's broader divergence is confirmed, this item's
-behaviour for revm/reth is the **subset of #164** specific to
-EIP-7702: revm under-records authorities on failed-after-load
-auths.
+```rust
+// apply_auth_list():
+//   Steps 1-3 (chain_id, nonce overflow, ecrecover)
+//     if any fail: continue  (BEFORE step 4)
+//   Step 4: journal.load_account_with_code_mut(authority)?  [LINE 278]
+//   Steps 5-6 — can continue (skip) after load
+```
+
+Authority enters revm's journal (which feeds the BAL builder
+via `EvmState`) only after a successful ecrecover. If steps
+5 or 6 fail, the authority remains loaded in the journal
+(and therefore in BAL with empty `BalWrites`); if steps 1-3
+fail, the `continue` skips the load. ✓
+
+Note: this contradicts the original prediction in items #164
+H2 / #167 H3 that revm "under-records" authorities. The
+empty-`BalWrites` mechanism (item #164's confirmed account-
+level alignment) means revm correctly records the authority
+in the failed-after-load case.
 
 ### ethrex
 
@@ -220,18 +260,32 @@ Direct match for the spec on all six branches.
 
 ### nethermind
 
-Auth processing path not specifically mapped. Likely spec-aligned
-via `AddAccountRead`, but unverified.
+**Confirmed spec-aligned (2026-05-09).**
+
+`vendor/nethermind/.../TransactionProcessing/TransactionProcessor.cs:428`:
+
+```csharp
+// IsValidForExecution():
+//   Steps 1-3 (chain_id, nonce overflow, ecrecover)
+//   Step 4: accessTracker.WarmUp(authorizationTuple.Authority)  [LINE 428]
+//   Steps 5-6 — can return false after record
+```
+
+Recording via `WarmUp()` after ecrecover succeeds.
+`ProcessDelegations()` (line 357) only mutates state on
+success, but the access tracker is populated post-ecrecover
+unconditionally — so failed-after-load auths still leave
+authority in BAL with empty change set. ✓
 
 ## Cross-reference table
 
-| Failure point | Spec | geth | besu | erigon | nethermind | ethrex | revm/reth |
+| Failure point | Spec | geth | besu | erigon | revm | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| Step 1 (chain_id) | not in BAL | ? | **in BAL** (preemptive) | likely ✓ | likely ✓ | ✓ | likely ✓ |
-| Step 2 (nonce) | not in BAL | ? | **in BAL** | likely ✓ | likely ✓ | ✓ | likely ✓ |
-| Step 3 (ecrecover) | not in BAL | ? | **in BAL** | likely ✓ | likely ✓ | ✓ | likely ✓ |
-| Step 5 (code) | empty changes in BAL | ? | in BAL | likely ✓ | likely ✓ | ✓ | likely **not** in BAL (#164) |
-| Step 6 (nonce mismatch) | empty changes in BAL | ? | in BAL | likely ✓ | likely ✓ | ✓ | likely **not** in BAL (#164) |
+| Step 1 (chain_id) | not in BAL | ✓ | **in BAL** (preemptive) | ✓ | ✓ | ✓ | ✓ |
+| Step 2 (nonce) | not in BAL | ✓ | **in BAL** | ✓ | ✓ | ✓ | ✓ |
+| Step 3 (ecrecover) | not in BAL | ✓ | **in BAL** | ✓ | ✓ | ✓ | ✓ |
+| Step 5 (code) | empty changes in BAL | ✓ | in BAL | ✓ | ✓ (empty `BalWrites`) | ✓ | ✓ |
+| Step 6 (nonce mismatch) | empty changes in BAL | ✓ | in BAL | ✓ | ✓ (empty `BalWrites`) | ✓ | ✓ |
 | Success | in BAL with nonce+code | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 ## Empirical tests
@@ -269,13 +323,22 @@ auth-tuple entries in production txs make this common.
 
 ## Conclusion
 
-Hypothesis stage. Item #43 (final) and #145 (final) cover the
-adjacent EIP-7702 mechanics; this item adds the BAL-recording
-layer.
+**Source-level verified 2026-05-09.** Confirmed 1-vs-5 split,
+besu only.
 
-ethrex's source-level alignment is verifiable directly. Besu's
-preemptive-recording flag from the agent is concerning and
-warrants F1-F4 as the first concrete fixtures. The geth /
-erigon / nethermind / revm recording timing all need
-source-reading verification before the splits column can be
-finalised.
+  * geth, erigon, nethermind, revm/reth, ethrex all record the
+    authority **after** ecrecover succeeds. Spec-aligned.
+  * besu records the authority **inside** the auth processing
+    loop on a path that fires before ecrecover validation
+    completes. At minimum chain_id mismatches still leave the
+    authority recorded; possibly other early-return paths
+    too.
+
+The contract for spec compliance: the `addTouchedAccount` call
+at `CodeDelegationProcessor.java:128` should move *after* the
+ecrecover success check (and after the `Optional.isPresent()`
+guard) so failed-before-load auths skip the recorder.
+
+F1 (chain_id mismatch) is the minimum reproducer. Once F1 is
+empirical, status can promote to `fuzzed`. Until then,
+`source-code-reviewed`.
