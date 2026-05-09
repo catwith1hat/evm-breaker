@@ -1,11 +1,9 @@
 ---
-status: drafting
-impact: mainnet-glamsterdam
+status: source-code-reviewed
+impact: none
 last_update: 2026-05-09
 builds_on: [160]
 eips: [EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 size cap `bal_items <= block_gas_limit / 2000`. geth, besu, erigon, ethrex enforce; nethermind partial; reth/revm not surfaced — possible permissive client accepts blocks others reject.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -242,28 +240,29 @@ bind.
     1_000_001` (1 over nethermind's MaxAccounts = 1M). Should
     reject everywhere.
 
-## Mainnet reachability
-
-Glamsterdam not yet activated. The cap-exceed pathological
-case requires an attacker-constructed BAL with malicious-many
-storage_reads. Mainnet-reachable by a malicious proposer who
-fills a block with cheapest-cost cold-SLOAD patterns. Per
-spec §"Early Rejection of Malicious BALs" (lines 565–586),
-this is an explicit DoS attack surface that the SHOULD-mitigate
-formula `G_remaining >= R_remaining * 2000` is meant to close.
-
 ## Conclusion
 
-This item is the simplest BAL-validation correctness check.
-F1 is the minimum reproducer. The mapping has clear gaps for
-besu, nethermind, reth — all need source-reading to confirm
-whether the dynamic formula is enforced.
+**Source-level verified 2026-05-09. No divergence found.** All
+three previously-uncertain clients enforce the dynamic
+`bal_items ≤ block_gas_limit / 2000` formula:
 
-This composes with item #168 (SYSTEM_ADDRESS) and item #170
-(EIP-7002/7251 free reads): all three are validation-correctness
-items affecting the BAL-recording pipeline that nethermind and
-revm/reth show divergent flags on.
+  * **besu**: `MainnetBlockAccessListValidator.java:73-78`
+    computes `maxItems = blockHeader.getGasLimit() / itemCost`
+    where `itemCost` is retrieved dynamically from the protocol
+    spec's gas calculator. Validates `itemCount ≤ maxItems` and
+    rejects oversized BALs.
+  * **nethermind**: `BlockAccessListManager.cs:581` enforces
+    `surplusSuggestedReads * Eip7928Constants.ItemCost (2000) ≤
+    _gasRemaining` — equivalent to the spec formula.
+    `Eip7928Constants.cs:25` defines `ItemCost = 2000`.
+  * **reth**: `crates/consensus/consensus/src/lib.rs:534-545`
+    `validate_block_access_list_gas()` computes `bal_items >
+    gas_limit / ITEM_COST` where `ITEM_COST = 2000` from
+    alloy_eip7928. Called from execution stage and from the
+    engine payload validator.
 
-A coordinated source-read pass across these three items
-(#168, #170, #172) for besu / nethermind / revm / reth is the
-next concrete step before fixtures.
+Status: `drafting → source-code-reviewed`, impact:
+`mainnet-glamsterdam → none`. The `splits:` field is removed
+per the audit convention for impact-none items. Item closed
+unless a future change to one of the validators introduces a
+regression.

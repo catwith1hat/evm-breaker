@@ -1,11 +1,11 @@
 ---
-status: drafting
+status: source-code-reviewed
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
-builds_on: [160]
+builds_on: [160, 164]
 eips: [EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 mandates only "actual writes" go in storage_changes; no-op writes (post=pre) and reverted-then-rewritten slots go in storage_reads. Six clients implement net-zero filtering with five different mechanisms; multi-way divergence likely on intra-tx-revert and SSTORE-back-to-original cases.
+splits: [nethermind, reth]
+# main_md_summary: EIP-7928 demands no-op SSTORE (post=pre) be demoted to storage_reads, not storage_changes. nethermind keeps the slot in storage_changes (per-index dedup ignores pre-tx baseline); reth/revm omits the slot entirely (journal diff sees no mutation, then never calls update_reads()). geth, besu, erigon, ethrex all demote correctly. 4-vs-2 split.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -132,99 +132,138 @@ EIP-7928 §"Storage" (lines 200–214) and §"Balance" (lines
 
 ### geth
 
-`vendor/go-ethereum/core/state/state_object.go:280-323`
-finalise — captures pre-tx storage value, compares with post-tx
-to distinguish writes from no-op writes. `statedb.go:885-889`
-SELFDESTRUCT zero-balance only if pre>0.
+**Confirmed spec-aligned (2026-05-09).**
 
-For balance round-trip: per-tx finalise compares `txPreBalance`
-to current balance; same-value → no entry. Spec-aligned.
+`vendor/go-ethereum/core/state/state_object.go:280-323`
+`finalise()` — explicitly compares `txPrestateVal` (pre-tx
+value from `GetCommittedState`) against post-execution value:
+
+```go
+// Line 284: if origin, exist := s.uncommittedStorage[key]; origin == value
+//   → marks as reverted
+// Lines 292-295: txPrestateVal := s.GetCommittedState(key)
+//   if txPrestateVal != value → only adds to StorageWrites if changed
+```
+
+A no-op SSTORE (post == pre-tx) is excluded from
+`StorageWrites`, surfaces in `storage_reads` instead.
 
 ### besu
 
-`vendor/besu/.../AccessLocationTracker.java:131-132` — balance
-recording only if `newBalance != originalBalance`. Same-value
-no-op → no balance entry. Spec-aligned for case 4.
+**Confirmed spec-aligned (2026-05-09).**
 
-For storage no-op (case 1): the recorder emits a write entry on
-SSTORE; whether the dedup at `BlockAccessList.java:331` removes
-it later depends on the slot's value vs. pre-tx value. Looks
-spec-aligned but verification needed.
+`vendor/besu/ethereum/.../mainnet/block/access/list/AccessLocationTracker.java:168-181`:
+
+```java
+final UInt256 originalValue = account.getOriginalStorageValue(touchedSlot);
+final UInt256 updatedValue = updatedStorage.get(touchedSlot);
+final boolean isUpdate = originalValue != null
+                        && !originalValue.equals(updatedValue);
+```
+
+For a no-op SSTORE both values are equal, so `isUpdate = false`
+→ slot is demoted to read. Earlier hypothesis (besu keeps in
+storage_changes) **refuted** — the AccessLocationTracker dedup
+DOES compare against pre-tx value.
 
 ### erigon
 
-`vendor/erigon/execution/state/versionedio.go:1327-1336` —
-intra-tx net-zero storage writes converted to reads.
-`versionedio.go:1351-1383` — net-zero balance filter on
-new-empty-account / reverted-CALL-with-value cases.
+**Confirmed spec-aligned (2026-05-09).**
 
-The net-zero balance filter may be **too aggressive** —
-the agent's mapping noted: "Skips 'touching' accounts with zero
-balance if pre-block balance was zero". Per spec, an account
-with zero pre-balance touched by a value=0 transfer should be
-in BAL with empty changes. If erigon skips it entirely,
-divergence vs. spec.
+`vendor/erigon/execution/state/versionedio.go:1327-1336`:
 
-Storage no-op via REVERT (case 2): version-map records the write
-and the snapshot-revert. The builder's net-zero filter
-(`versionedio.go:1327-1336`) catches it.
+```go
+if !hasStorageWrite(account.changes, vw.Key) {
+    if val, ok := vw.Val.(uint256.Int); ok {
+        if origVal, wasRead := account.storageReadValues[vw.Key]; wasRead && val.Eq(&origVal) {
+            return  // Skip recording as write
+        }
+    }
+}
+```
+
+Pre-tx value cached in `storageReadValues`; if the write
+matches, it's omitted (and the slot stays in storage_reads
+from the cached SLOAD).
 
 ### revm
 
-`vendor/revm/crates/state/src/bal/writes.rs:95-136`
-`BalWrites.update()` "prunes redundant writes when value reverts
-to previous; dedup happens implicitly via update semantics".
+**Confirmed spec-VIOLATING (2026-05-09).**
 
-For case 1: SSTORE x → pre=x. The journal-diff mechanism sees
-the slot's value as unchanged → no `EvmState` entry → no BAL
-write. But spec says it should be in `storage_reads`. **revm
-likely omits the slot entirely** — same divergence axis as
-item #164.
+For a no-op SSTORE: revm's journal-diff mechanism sees
+`old_value == new_value` → no `EvmState` entry for the slot.
+The slot reaches `into_alloy_account()`
+(`vendor/revm/crates/state/src/bal/account.rs:120-136`) only
+if it was modified. The dispatch at lines 124-127:
 
-For case 2: REVERT rolls back the write in the journal → no
-`EvmState` entry → no BAL write. Same as case 1.
+```rust
+if value.writes.is_empty() {
+    storage_reads.push(key)
+} else {
+    storage_changes.push(...)
+}
+```
 
-For case 4: balance round-trip via the journal sees net delta
-= 0 → no `EvmState` entry. **Likely sender absent from BAL** —
-generalisation of item #164.
+For a no-op SSTORE, the slot **never reaches the dispatch**
+because it's absent from EvmState. Result: slot **omitted
+entirely** from both `storage_reads` and `storage_changes`.
+This is the same architectural divergence as item #164:
+revm doesn't capture pure-read or no-op-write slots.
 
 ### ethrex
 
+**Confirmed spec-aligned (2026-05-09).**
+
 `vendor/ethrex/crates/common/types/block_access_list.rs:793-906`
-— net-zero filter at tx-end:
+— `filter_net_zero_storage()` at tx-end:
 
-  * If post-tx value equals pre-tx value → write removed,
-    converted to read.
-  * If post-tx code equals pre-tx code → code change removed.
+  * Lines 809-835: iterates `tx_initial_storage` (pre-tx values).
+  * Lines 817-826: For each slot, finds the final value (last
+    write with current tx index).
+  * Lines 828-832: If `final_val == *pre_value`, marks for
+    conversion.
+  * Lines 837-864: Removes write entries, adds to
+    `storage_reads`.
 
-Spec-aligned. Explicit per-tx filter run before BAL emission.
-
-For balance: similar tx-end filter; if post = pre, no
-`balance_changes` entry. Spec-aligned.
+Quote (line 807): "Net-zero writes are converted to reads
+instead". Direct match for spec.
 
 ### nethermind
 
-`vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:207`
-— `TryPopBalanceChange(currentIndex, out prior)` removes
-prior change at same index before adding new. Per-index dedup,
-not net-zero filter.
+**Confirmed spec-VIOLATING (2026-05-09).**
 
-For case 3 (cross-tx round-trip): different indices, no dedup
-fires, both entries kept. Spec-aligned.
+`vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:332-351`
+`StorageChange()`:
 
-For case 1 (no-op SSTORE within same tx): `TryPopStorageChange`
-at same index removes the prior write. Final write recorded.
-But this **emits a storage_change entry**, not a storage_read.
-**Possibly non-spec.**
+```csharp
+bool changedDuringTx = HasStorageChangedDuringTx(
+    accountChanges, slotChanges, key, before, after);
+// Lines 478-517 in HasStorageChangedDuringTx:
+//   For no-op SSTORE at same index: return beforeInstr != afterInstr
+//   → false (so changedDuringTx == false)
+// But lines 343-345:
+slotChanges.AddStorageChange(new(Index, after));
+accountChanges.RemoveStorageRead(key);
+```
+
+The slot is added to `storage_changes` regardless of whether
+`changedDuringTx` is true — and crucially **also removed from
+`storage_reads`**. So for a no-op SSTORE: slot ends up in
+`storage_changes` (NOT `storage_reads`), with the final value.
+**Spec violation.**
+
+The check that compares pre-tx vs. post-tx (the spec's
+demotion rule) is absent; nethermind only compares
+adjacent-instruction values, which is insufficient.
 
 ## Cross-reference table
 
-| Case | spec | geth | besu | erigon | nethermind | ethrex | revm/reth |
+| Case | spec | geth | besu | erigon | revm | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| No-op SSTORE → reads | storage_reads | likely ✓ | ? | ✓ | likely **storage_changes** | ✓ | likely absent |
-| Reverted SSTORE → reads | storage_reads | likely ✓ | ✓ (revert journal) | ✓ | likely ✓ | ✓ | likely absent |
-| Cross-tx round-trip | both storage_changes | ✓ | ✓ | ✓ | ✓ | ✓ | depends |
-| Balance round-trip | no entry | ✓ | ✓ | ✓ | likely ✓ | ✓ | absent (likely correct by accident) |
+| No-op SSTORE → reads | storage_reads | ✓ | ✓ | ✓ | **✗ omitted** | ✓ | **✗ in storage_changes** |
+| Reverted SSTORE → reads | storage_reads | ✓ (revert journal undoes write) | ✓ | ✓ | likely ✗ omitted | ✓ | likely ✗ |
+| Cross-tx round-trip | both in storage_changes | ✓ | ✓ | ✓ | depends | ✓ | ✓ |
+| Balance round-trip | no entry | ✓ | ✓ | ✓ | ✓ (likely accidental via state-delta) | ✓ | likely ✓ |
 
 ## Empirical tests
 
@@ -264,12 +303,28 @@ blocks. Day-1 mainnet risk: high.
 
 ## Conclusion
 
-This item is the most complex BAL audit surface because the
-spec carries multiple normative subcases (3 storage + 1 balance),
-each with subtle pre-state vs. post-state semantics, and six
-clients have five different mechanisms.
+**Source-level verified 2026-05-09. 4-vs-2 split:**
 
-The cleanest reproducer is F1 (no-op SSTORE). It should be the
-first concrete BAL fixture written; if all 6 clients disagree,
-the EIP-7928 spec authors and client teams need to coordinate
-on the precise semantics of the no-op-write demotion rule.
+  * **geth, besu, erigon, ethrex**: spec-aligned. All four
+    compare against pre-tx storage value at the recorder /
+    finaliser level; no-op SSTOREs are demoted to
+    `storage_reads`.
+  * **nethermind**: VIOLATES — the `HasStorageChangedDuringTx`
+    check at `BlockAccessList.cs:478-517` only compares
+    adjacent-instruction values, not pre-tx vs. post-tx, so
+    `SSTORE 5; SSTORE 5` (with pre=5) ends up in
+    `storage_changes` instead of `storage_reads`. The slot is
+    also removed from storage_reads at line 345.
+  * **reth/revm**: VIOLATES — the journal-diff mechanism never
+    creates an `EvmState` entry for a value-unchanged slot; the
+    slot is **omitted from both** `storage_changes` and
+    `storage_reads`. Different failure mode than nethermind, but
+    same observable: BAL hash differs from the canonical 4.
+
+Note that besu's earlier flagged hypothesis (likely keeps in
+storage_changes) is **refuted** — the AccessLocationTracker
+does compare against `originalValue` at line 169.
+
+F1 (no-op SSTORE) is the clearest empirical reproducer and
+should generate three distinct BAL hashes (canonical / nethermind /
+reth). Status: `drafting → source-code-reviewed`.

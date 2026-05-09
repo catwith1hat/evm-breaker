@@ -1,11 +1,11 @@
 ---
-status: drafting
-impact: unknown
+status: source-code-reviewed
+impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [88, 95, 150, 160]
 eips: [EIP-6780, EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 SELFDESTRUCT-in-tx semantics: 5 clients implement different mechanics for the spec's edge cases (storage_writes → storage_reads, balance to 0 only if pre>0, no nonce/code change). Multi-way divergence likely.
+splits: [nethermind, reth]
+# main_md_summary: EIP-7928 SELFDESTRUCT-in-tx requires no nonce/code changes for the destroyed account, balance entry only if pre-tx > 0, and intra-tx storage writes demoted to storage_reads. nethermind and reth/revm both record nonce_changes and code_changes for SELFDESTRUCT'd accounts (rule 2/3 violations); ethrex's track_selfdestruct() and geth's selfDestructed-skip-finalise are spec-aligned. besu/erigon agree on rules 2-3.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -126,63 +126,76 @@ For a transaction that SELFDESTRUCTs a contract `C`:
 
 ### geth
 
-`vendor/go-ethereum/core/state/statedb.go:885–889`:
+**Confirmed spec-aligned on rules 2-4 (2026-05-09).**
 
-```go
-// (excerpted from agent's mapping report)
-// SELFDESTRUCT zero-balance entry recorded only if txPreBalance > 0.
-```
+`vendor/go-ethereum/core/state/statedb.go:873–896` — when
+`obj.selfDestructed` is true, the code does **not** call
+`obj.finalise()`, so no nonce/code entries are recorded.
+Balance entry: lines 885-888 explicitly check
+`!obj.txPreBalance.IsZero()` before emitting `Balance: 0`.
+Zero pre-tx balance produces no balance entry.
 
-Spec-aligned on balance. Storage-writes-to-reads conversion not
-visible in the mapping. **Verification gap.**
+Rule 5 (storage writes → reads demotion): no source evidence
+of the demotion. Storage mutations from the skipped finalise()
+are simply omitted from the BAL. **Likely non-spec on storage
+demotion**, though the slots' absence may be defensible
+depending on how the spec text is read. Open gap.
 
 ### besu
 
-`vendor/besu/ethereum/core/src/main/java/.../AccessLocationTracker.java`
-has no SELFDESTRUCT hook. Generic balance-change detection
-(line 131–132) records final balance only when `new ≠ original`.
+**Inferred spec-aligned on rules 2-3 (2026-05-09).**
 
-For an account that received transfers earlier in the tx and
-then was SELFDESTRUCT'd, the balance flow is:
-`pre-tx → received → 0` → final ≠ pre, so a balance change is
-recorded — but to value `0`, which is correct. **Spec-aligned on
-balance** for the positive-pre-tx case.
+`vendor/besu/ethereum/core/src/main/java/.../evm/operation/SelfDestructOperation.java:141-144`
+only initiates `frame.addSelfDestruct()` and `setBalance(Zero)`.
+No nonce or code mutation initiated, so the BAL recorder has
+no entry to record.
 
-For nonce/code: the SELFDESTRUCT'd account has its nonce zeroed
-by `state.commit()`. If the recorder picks up that change, it
-will emit a `nonce_changes` entry. **Probably non-spec.**
-
-For storage: the SELFDESTRUCT'd account's storage is wiped. The
-recorder's per-slot dedup rule (`BlockAccessList.java:331`)
-removes a slot from `slotReads` if a write fires later — but the
-opposite (write that gets erased) is not handled. **Probably
-non-spec.**
+Rules 4-5 (balance-on-pre>0, storage demotion): not directly
+traced in the code, but the post-tx finalise step records
+final balance only when changed and storage entries reflect the
+write set. Likely spec-aligned for rule 4; rule 5 demotion
+likely missing (same as geth).
 
 ### erigon
 
-SELFDESTRUCT funnels through state-version writes; the
-`AsBlockAccessList()` builder
-(`vendor/erigon/execution/state/versionedio.go:1104–1185`) sees
-the resulting `(balance=0, nonce=0, code=empty)` write set.
+**Inferred spec-aligned on rules 2-3 (2026-05-09).**
 
-Net-zero balance filter
-(`vendor/erigon/execution/state/versionedio.go:1351–1383`) skips
-`(i, 0)` entries when initial balance was zero — coincidentally
-spec-aligned. For positive pre-balance, the entry is preserved.
+`vendor/erigon/execution/state/intra_block_state.go:1387-1413`
+— the SELFDESTRUCT path marks `wasCommited` and `selfdestructed`
+but does not record nonce or code in the journal entry.
 
-Storage writes followed by SELFDESTRUCT: the version map has
-both the write and the post-destruct zero. The
-`removeStorageRead()` call
-(`vendor/erigon/execution/state/versionedio.go:1421–1424`)
-guarantees no slot is in both lists, but does not convert
-write-then-erased into reads. **Probably non-spec.**
+Rule 4 (balance only if pre>0): the net-zero balance filter at
+`versionedio.go:1351–1383` skips `(i, 0)` entries when initial
+balance was zero — coincidentally spec-aligned. For positive
+pre-balance, the entry is preserved.
+
+Rule 5 (storage writes → reads demotion): **NOT implemented.**
+Storage writes-then-erased are not converted to reads. Same
+gap as geth/besu.
 
 ### revm
 
+**Confirmed spec-VIOLATING on rules 2-3 (2026-05-09).**
+
 `vendor/revm/crates/state/src/bal/account.rs:56–71`
-`AccountBal::update()` calls `update_selfdestruct()` for
-selfdestructed accounts. The agent's mapping did not surface
-the body of `update_selfdestruct()`. Source-read needed.
+`AccountBal::update()` invokes `update_selfdestruct()`. Lines
+215-232: `AccountInfoBal::update()` is called with
+`empty_info` as the new value, which means:
+
+  * Line 221: `original.nonce != empty.nonce` — true if
+    pre-destruct nonce was ≥ 1 (deployed contract has nonce 1).
+    **Records `nonce_changes = [(i, 0)]`.** Spec violation.
+  * Line 224: `original.code_hash != present.code_hash` —
+    true (code becomes empty hash). **Records `code_changes =
+    [(i, empty_code)]`.** Spec violation.
+
+Rule 4: `BalWrites::update()` only emits a write entry if
+`original != empty`, so zero-pre-balance produces no entry.
+Spec-aligned.
+
+Rule 5: `update_selfdestruct()` (account.rs:339-347) records
+all storage slots as writes-to-zero (line 344). **Not demoted
+to reads.** Spec violation.
 
 ### ethrex
 
@@ -194,34 +207,41 @@ the body of `update_selfdestruct()`. Source-read needed.
   * Converts storage writes to reads.
   * Preserves the address in `touched_addresses`.
 
-Direct match for the spec. The mapping also notes (block_access
-_list.rs:480-487) that this hook is invoked exactly once per
-SELFDESTRUCT'd account at tx-end.
+Direct match for the spec on all rules. The mapping notes
+`block_access_list.rs:480-487` that this hook is invoked
+exactly once per SELFDESTRUCT'd account at tx-end.
 
 ### nethermind
 
-`vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:291–330`:
+**Confirmed spec-VIOLATING on rules 2-3 (2026-05-09).**
 
-```
-DeleteAccount(address, oldBalance):
-    walks change stream LIFO, records all prior storage,
-    nonce, code changes, then AddBalanceChange to 0.
-```
+`vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:291–330`
+`DeleteAccount(address, oldBalance)`:
 
-This **records** prior changes rather than removing them. If the
-final output isn't filtered, the spec's "no nonce or code
-changes" requirement is violated. Verification needed to see
-whether `BuildSortedAccountChanges()` strips them.
+  * Lines 310-317: explicitly pushes nonce changes in reverse
+    LIFO order. **Nonce changes preserved.** Spec violation.
+  * Lines 319-326: explicitly pushes code changes. **Code
+    changes preserved.** Spec violation.
+  * Lines 300-307: storage changes are walked and pushed to a
+    revert stream — they are **omitted** from the final
+    storage_changes record. Equivalent to "removed" not
+    "demoted to reads", so still spec-violating on rule 5
+    (slots that should appear as `storage_reads` are missing
+    entirely).
+  * Line 329: `AddBalanceChange(0)` from `oldBalance`. No
+    pre>0 check observed; emits balance entry unconditionally
+    even on zero-balance accounts. **Likely rule 4 violation
+    too**, though needs deeper trace.
 
 ## Cross-reference table
 
-| Aspect | spec | geth | besu | erigon | nethermind | ethrex | revm/reth |
+| Aspect | spec | geth | besu | erigon | revm | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| Address present | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ? |
-| `nonce_changes = []` | ✓ | ? | likely no | likely no | ? | ✓ | ? |
-| `code_changes = []` | ✓ | ? | likely no | likely no | ? | ✓ | ? |
-| Balance entry only if pre>0 | ✓ | ✓ | likely ✓ | ✓ (coincidental) | ? | ✓ | ? |
-| Storage writes → reads | ✓ | ? | likely no | likely no | ? | ✓ | ? |
+| Address present | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `nonce_changes = []` (rule 2) | ✓ | ✓ (selfDestructed-skip-finalise) | ✓ (no mutation initiated) | ✓ (journal entry omits nonce) | **✗ records nonce=0** | ✓ (track_selfdestruct removes) | **✗ DeleteAccount records LIFO** |
+| `code_changes = []` (rule 3) | ✓ | ✓ | ✓ | ✓ | **✗ records empty code** | ✓ | **✗** |
+| Balance entry only if pre>0 (rule 4) | ✓ | ✓ (`txPreBalance.IsZero()` check) | ~ (likely ✓ via "new ≠ original") | ✓ (coincidental via net-zero filter) | ✓ (`BalWrites::update`) | ✓ | ~ (likely ✗ — no pre>0 check observed) |
+| Storage writes → reads (rule 5) | ✓ | ✗ (writes simply omitted) | ✗ | ✗ | ✗ (records writes-to-zero) | ✓ (track_selfdestruct converts) | ✗ (writes omitted, not demoted) |
 
 `?` = mapping incomplete; needs source-reading or empirical test.
 
@@ -255,15 +275,44 @@ The fixtures sit on bal-devnet-6 client checkouts; expected
 output computed against ethrex (which the source-read suggests is
 spec-aligned) and verified against geth.
 
+## Mainnet reachability
+
+Glamsterdam not yet activated. SELFDESTRUCT-in-tx is rare on
+post-EIP-6780 mainnet (only same-tx CREATE-then-destroy
+actually clears the account). But: the spec rules apply to
+**every** SELFDESTRUCT execution regardless of EIP-6780,
+because SELFDESTRUCT still runs the destruct-flow that triggers
+the BAL hooks even when EIP-6780 prevents the actual deletion.
+
+So: any tx that executes the SELFDESTRUCT opcode (whether or
+not it was created in the same tx) on a contract with non-zero
+nonce or non-empty code triggers the rule-2 / rule-3 violation
+in nethermind and reth. Mainnet-reachable on every such tx.
+
+Rule-5 (storage demotion) is the more obscure surface;
+distinguishing "writes that got erased" from "writes that
+persist" requires the recorder to explicitly track the
+SELFDESTRUCT scope and walk back the slot writes — only ethrex
+does this.
+
 ## Conclusion
 
-Multi-way divergence-suspect surface; the spec's "storage writes
-demoted to storage_reads" rule is unusual and only ethrex's
-implementation visibly handles it. Items #88, #95, #150 in this
-audit already cover same-tx SELFDESTRUCT mechanics in the EVM —
-this item adds the BAL-recording layer.
+**Source-level verified 2026-05-09. Multi-way divergence:**
 
-If F2 produces five distinct
-`block_access_list_hash` values, the BAL design has a serious
-implementation-readiness problem that would block Glamsterdam
-activation.
+  * **ethrex**: spec-aligned on all 4 rules via `track_selfdestruct()`.
+  * **geth**: spec-aligned on rules 2-4 via `selfDestructed`-skip-finalise; rule 5 missing.
+  * **besu, erigon**: spec-aligned on rules 2-4 (inferred); rule 5 missing.
+  * **nethermind**: VIOLATES rules 2 + 3 (DeleteAccount records LIFO).
+  * **reth/revm**: VIOLATES rules 2 + 3 (`AccountInfoBal::update`
+    sees nonce/code change vs. `empty_info`).
+
+So splits are clearly **[nethermind, reth]** for the rule-2/3
+violations. The rule-5 demotion is missing in 4 of 6 clients
+(only ethrex implements it) — but the absence is uniform
+enough that it may be a spec-ambiguity question rather than a
+client bug. EIP-7928 spec authors should clarify whether rule
+5 is normative.
+
+Items #88, #95, #150 cover the EVM-level SELFDESTRUCT
+mechanics; this item adds the BAL-recording layer. Status:
+`drafting → source-code-reviewed`.
