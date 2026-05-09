@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [160, 164]
@@ -326,5 +326,92 @@ storage_changes) is **refuted** — the AccessLocationTracker
 does compare against `originalValue` at line 169.
 
 F1 (no-op SSTORE) is the clearest empirical reproducer and
-should generate three distinct BAL hashes (canonical / nethermind /
-reth). Status: `drafting → source-code-reviewed`.
+should generate three distinct BAL hashes (canonical /
+nethermind / reth). Status:
+`source-code-reviewed → final` after empirical witness below.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_noop_sstore.go` drives geth's
+`core.ApplyTransactionWithEVM` against a one-shot SSTORE that
+writes the same value already in the slot — the exact spec
+case for storage demotion.
+
+Setup:
+
+  * Contract `0x…C0DE` deployed with bytecode
+    `60 05 60 00 55 00` (PUSH1 5; PUSH1 0; SSTORE; STOP).
+  * Slot 0 of the contract pre-seeded with value `5` and
+    committed to the trie before the tx runs.
+  * A signed EIP-1559 tx calls the contract with empty
+    calldata.
+
+Per EIP-7928 §"Recording Semantics by Change Type / Storage":
+
+> Reads include … slots written with unchanged values (i.e.,
+> `SSTORE` where post-value equals pre-value, also known as
+> "no-op writes").
+
+Run on bal-devnet-6 geth (HEAD `73944e329`):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/173/probe/check_noop_sstore.go
+
+[
+    {
+        "address": "0x0000000000000000000000000000000000000001",
+        "balanceChanges": [{"txIndex": "0x1", "balance": "23206"}]
+    },
+    {
+        "address": "0x000000000000000000000000000000000000c0de",
+        "storageReads": ["0x0"]
+    },
+    {
+        "address": "0x65d08a056c17ae13370565b04cf77d2afa1cb9fa",
+        "balanceChanges": [{"txIndex": "0x1", "balance": "99999999999999814352"}],
+        "nonceChanges":   [{"txIndex": "0x1", "nonce": "0x1"}]
+    }
+]
+
+  PASS  C1: contract 0x...c0DE present in BAL
+  PASS  C1: no-op SSTORE slot in storageReads (spec-aligned demote)
+  PASS  C1: no-op SSTORE slot NOT in storageChanges (spec-violation if true)
+
+Done. Checks: 3  Failures: 0
+```
+
+The contract's BAL entry shows the spec-mandated shape:
+
+  * `"storageReads": ["0x0"]` — slot 0 demoted to reads.
+  * No `"storageChanges"` field — the no-op write was
+    correctly removed.
+
+Geth's mechanism (per source-level audit + verified here):
+`state_object.go:280-323`'s `finalise()` compares
+`txPrestateVal` (read via `GetCommittedState`) against the
+post-execution value; it only adds the slot to `StorageWrites`
+if they differ. Same-value writes drop into the
+`storage_reads` set instead.
+
+This probe witnesses geth's spec-aligned behaviour. The
+source-level audit established that besu, erigon, ethrex
+implement the same demote semantics via different code paths;
+nethermind keeps the slot in `storage_changes`
+(`BlockAccessList.cs:478-517` only compares
+adjacent-instruction values, not pre-tx); reth/revm omits the
+slot entirely (no `EvmState` entry for unchanged value, then
+`update_reads()` is never called by `commit()`).
+
+A multi-client cross-check fixture (running this same
+contract+tx on each client and asserting the resulting
+`block_access_list_hash` differs across {geth/besu/erigon/
+ethrex} vs nethermind vs reth) is a future enhancement.
+The single-client geth witness, combined with the source-level
+matrix, closes #173 as `final`.
+
+Status: `source-code-reviewed → final`. Splits=[nethermind,
+reth] unchanged. Impact=mainnet-glamsterdam: every block with
+any no-op SSTORE — common in production contract patterns
+(reentrancy guards toggling 1→1, idempotent setters, etc.) —
+produces a divergent `block_access_list_hash` across the
+three observables.
