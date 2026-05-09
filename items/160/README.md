@@ -347,12 +347,13 @@ post-exec `(uint)block.Transactions.Length + 1`
 | #164 | EIP-7928 BAL recording model: post-hoc state-delta vs per-opcode | reth (1-vs-5) |
 | #165 | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | multi-way |
 | #166 | EIP-7928 coinbase zero-reward inclusion in BAL | multi-way |
-| #167 | EIP-7928 EIP-7702 authority recording on failed delegation | besu |
-| #168 | EIP-7928 SYSTEM_ADDRESS filtering in BAL | possible 3-vs-3 |
-| (TBD) | EIP-7928 withdrawal recipient amount=0 in BAL (composes with #60) | TBD |
-| (TBD) | EIP-7928 system-contract storage reads (EIP-7002/7251) inclusion | nethermind |
-| (TBD) | EIP-7928 reth post-execution index bump | reth |
-| (TBD) | EIP-7928 size-cap enforcement | TBD |
+| #167 | EIP-7928 EIP-7702 authority recording on failed delegation | **besu** |
+| #168 | EIP-7928 SYSTEM_ADDRESS filtering in BAL | **geth** |
+| #169 | EIP-7928 withdrawal recipient amount=0 in BAL | ethrex (state-only, not BAL hash) |
+| #170 | EIP-7928 system-contract storage reads (EIP-7002/7251) | **nethermind, reth** |
+| #171 | EIP-7928 reth post-execution index bump | **reth** |
+| #172 | EIP-7928 size-cap enforcement | none — all 6 spec-aligned |
+| #173 | EIP-7928 net-zero filtering (no-op SSTORE) | **nethermind, reth** |
 
 ## Empirical tests
 
@@ -380,23 +381,69 @@ vectors live in items #164–#168.
 
 ## Conclusion
 
-Initial cross-client mapping done at bal-devnet-6 checkouts (HEADs
-recorded in frontmatter). The structural surfaces (index width,
-empty hash, lex/index ordering, uniqueness, pre/post-exec
-indexing) are uniform across the six clients. **Two
-architecture-level gaps are flagged**:
+**Cross-client mapping + 10 spawned items source-code-reviewed
+2026-05-09.** All structural surfaces (index width, empty hash,
+lex/index ordering, uniqueness, pre/post-exec indexing,
+size cap) are uniform across the six clients — these are the
+no-divergence surfaces. The behavioural surfaces are where the
+audit yield concentrates.
 
-  1. **Recording model (item #164)**: revm/reth use post-hoc
-     state-delta capture, while the other five instrument
-     specific opcodes. Ramifications for accessed-but-unchanged
-     addresses (BALANCE/EXTCODE*/STATICCALL targets) need
-     verification.
-  2. **Validation strictness**: nethermind enforces incremental
-     row-by-row validation with early reject; reth/revm only
-     enforces a hash check; the other four enforce post-decode
-     ordering / uniqueness / size-cap checks.
+**Final divergence scoreboard (BAL-related, mainnet-glamsterdam
+items only):**
 
-Five behavioural divergence surfaces are spawned as items
-#164–#168 below. Three more are tracked TBD until the
-mapping is broadened. The structural F1–F5 fixtures are
-the next concrete deliverable.
+| Client | Confirmed BAL bugs | Items |
+|---|---|---|
+| **reth/revm** | **6** | #164, #165, #166, #170, #171, #173 |
+| **nethermind** | **3** | #165, #170, #173 |
+| **besu** | **2** | #166, #167 |
+| **geth** | **2** | #166, #168 |
+| **ethrex** | **0** on BAL hash (1 state-side: #169 composes with #60) | — |
+| **erigon** | **0** | — |
+
+  * **erigon** is the only client with zero issues on this
+    audit cluster. Its version-map architecture handles BAL
+    correctly by construction.
+  * **ethrex** is clean on BAL hash, with the lone caveat that
+    the existing #60 finding (state-side filter on
+    `process_withdrawals`) creates a state-vs-BAL inconsistency
+    that #169 documents.
+  * **reth/revm** carries the largest implementation gap. Five
+    of the six bugs (#164, #166, #170, #171, #173) trace to
+    the same architectural choice — state-delta-only recording
+    via `EvmState` iteration with no per-opcode BAL hooks.
+    `update_reads()` exists but is never called by
+    `commit()`. This is fixable as a coherent unit.
+  * **nethermind** has three independent design choices that
+    violate the spec (predicate-based predeploy exemption,
+    DeleteAccount LIFO, per-index dedup that ignores pre-tx
+    baseline). Each is fixable independently.
+  * **besu** and **geth** each carry two bugs; geth's
+    state_transition.go:720 has a self-flagged TODO and
+    state_processor.go's per-account finalise records
+    SYSTEM_ADDRESS unconditionally.
+
+**Empirical fixture priorities (most-leverage first):**
+
+  1. F1 for #168 (SYSTEM_ADDRESS) — every Glamsterdam block
+     diverges between geth and the canonical 5.
+  2. F1 for #171 (reth post-exec index) — every Glamsterdam
+     block with non-empty queues diverges between reth and
+     the canonical 5.
+  3. F1 for #164 (revm storage_reads) — minimum reproducer is
+     a single SLOAD; reth misses it.
+  4. F1 for #170 (EIP-7002/7251 free reads) — composes with
+     #164 to produce a 4-vs-2 split on every block with
+     active withdrawal/consolidation queues.
+
+These four are the "every Glamsterdam block" surfaces; the
+others (#165, #166, #167, #173) require slightly more crafted
+fixtures.
+
+**Spec ambiguity surfaces** worth coordinating with EIP-7928
+authors:
+
+  * Rule 5 of #165 (SELFDESTRUCT storage demotion) — only
+    ethrex implements; may need explicit clarification.
+  * #166 coinbase zero-reward — geth/besu/reth all have
+    self-flagged TODOs; the touch-vs-include distinction
+    needs spec text.
