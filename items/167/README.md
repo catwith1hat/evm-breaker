@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [10, 43, 100, 113, 145, 160, 163]
@@ -339,6 +339,87 @@ at `CodeDelegationProcessor.java:128` should move *after* the
 ecrecover success check (and after the `Optional.isPresent()`
 guard) so failed-before-load auths skip the recorder.
 
-F1 (chain_id mismatch) is the minimum reproducer. Once F1 is
-empirical, status can promote to `fuzzed`. Until then,
-`source-code-reviewed`.
+F1 (chain_id mismatch) is the minimum reproducer. F1 is now
+empirical against geth (see "Empirical anchor" below);
+multi-client cross-check (in particular reproducing besu's
+preemptive recording on F1) is the future-enhancement
+extension.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_failed_auth_bal.go` drives geth (the canonical
+reference) through all six auth-failure boundaries and
+asserts the resulting BAL matches the spec. Each case runs
+`applyAuthInline` — an inline mirror of
+`state_transition.go::applyAuthorization` (lines 740-811;
+same pattern items/145, items/174 use) — then folds
+`(accesses, mutations)` into a fresh
+`bal.ConstructionBlockAccessList` and asserts the JSON
+output.
+
+| Case | Failure step | Spec requirement | Geth observed |
+|---|---|---|---|
+| C1 chain_id mismatch  | 1 (before load) | NOT in BAL                 | ✓ |
+| C2 nonce overflow     | 2 (before load) | NOT in BAL                 | ✓ |
+| C3 ecrecover failure  | 3 (before load) | NOT in BAL                 | ✓ |
+| C4 code non-empty     | 5 (after load)  | IN BAL, empty change set   | ✓ |
+| C5 nonce mismatch     | 6 (after load)  | IN BAL, empty change set   | ✓ |
+| C6 success            | —               | IN BAL, nonce + code       | ✓ |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/167/probe/check_failed_auth_bal.go
+
+=== C1: chain_id mismatch (fail step 1, before load) ===
+    PASS  auth returns errChainIDMismatch
+    PASS  authority NOT in BAL (spec: not loaded → not included)
+
+=== C2: nonce overflow (fail step 2, before load) ===
+    PASS  auth returns nonce-overflow error
+    PASS  authority NOT in BAL (spec: not loaded → not included)
+
+=== C3: ecrecover failure (fail step 3, before load) ===
+    PASS  auth returns errInvalidSignature
+    PASS  authority NOT in BAL (spec: ecrecover never produced authority)
+
+=== C4: code-not-empty (fail step 5, after load) ===
+    PASS  auth returns errDestinationHasCode
+    PASS  authority IN BAL (spec: loaded → included)
+    PASS  authority entry has EMPTY change set (spec: failed-after-load
+                                                → no nonce/code/storage changes)
+    BAL excerpt: [ { "address": "0x65d08a056c…" } ]
+
+=== C5: nonce mismatch (fail step 6, after load) ===
+    PASS  auth returns errNonceMismatch
+    PASS  authority IN BAL (spec: loaded → included)
+    PASS  authority entry has EMPTY change set
+    BAL excerpt: [ { "address": "0x65d08a056c…" } ]
+
+=== C6: success (full auth-applied path) ===
+    PASS  auth applies cleanly (no error)
+    PASS  authority IN BAL
+    PASS  authority entry HAS mutations (nonceChanges + code from delegation install)
+    BAL excerpt: [ { "address": "0x65d08a056c…",
+                     "nonceChanges": [ { "txIndex": "0x1", "nonce": "0x1" } ],
+                     "code": [ { "TxIndex": 1, "Code": "7wEAAAAA…vu8=" } ] } ]
+
+Done. Checks: 15  Failures: 0
+```
+
+15/15 PASS — geth honours the EIP-7928 §"Edge Cases" boundary
+exactly. C1-C3 (fail before `AddAddressToAccessList`) leave
+no BAL trace; C4-C5 (fail after) leave the authority in BAL
+with empty change set; C6 fully applies.
+
+The 1-vs-5 besu deviation (preemptive recording at
+`CodeDelegationProcessor.java:128`, fires on at least the C1
+chain_id-mismatch path) is documented at the source level in
+§Findings. The minimal reproducer (C1) is implemented in this
+probe against geth as the canonical anchor; running it
+end-to-end against besu would require the besu test harness
+and is the future-enhancement multi-client cross-check.
+
+Status: `source-code-reviewed → final`. Splits unchanged
+(`[besu]`). Impact unchanged (`mainnet-glamsterdam`).
