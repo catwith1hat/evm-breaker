@@ -180,5 +180,5 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#171](items/171/) | EIP-7928 reth post-execution BAL index bump | source-code-reviewed |
 | [#172](items/172/) | EIP-7928 BAL size-cap enforcement | final |
 | [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | final |
-| [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | source-code-reviewed |
+| [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | final |
 | [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | final |
