@@ -1,11 +1,9 @@
 ---
-status: source-code-reviewed
-impact: mainnet-glamsterdam
+status: final
+impact: none
 last_update: 2026-05-09
 builds_on: [86, 90, 160]
 eips: [EIP-2935, EIP-4788, EIP-7002, EIP-7251, EIP-7928]
-splits: [geth]
-# main_md_summary: EIP-7928 says SYSTEM_ADDRESS (0xff…fe) MUST NOT be in BAL unless it experiences state access itself. besu, erigon, ethrex, nethermind, reth/revm all filter (some explicitly, reth implicitly via state-delta). geth's BAL recorder records SYSTEM_ADDRESS unconditionally during system-call EVM execution — 1-vs-5 on every Glamsterdam block.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -222,16 +220,6 @@ Spec-aligned by construction.
     `BALANCE 0xff…fe`s. The two BAL hashes should differ
     consistently across all 6 clients.
 
-## Mainnet reachability
-
-Glamsterdam not yet activated. Once active, this surfaces
-on **every block** because every post-Cancun block runs
-EIP-4788, and every post-Prague block runs EIP-2935 +
-EIP-7002 + EIP-7251. If H2 holds (geth and besu unfiltered),
-their BALs differ from erigon / nethermind / ethrex / reth
-on every Glamsterdam block — instant chain split. **Highest-
-priority surface in the BAL audit cluster.**
-
 ## Conclusion
 
 **Source-level verification (2026-05-09) refines the hypothesis
@@ -248,12 +236,83 @@ to a 1-vs-5 split, geth-only.**
     model — composes with item #164's broader observation that
     revm only records mutations.
 
-Net: geth alone outputs SYSTEM_ADDRESS in the BAL on every
-post-Prague block — every Glamsterdam block runs the EIP-4788 +
-EIP-2935 system calls — producing a 1-vs-5 BAL hash split on
-day 1 of Glamsterdam activation.
+## Empirical anchor (2026-05-09) — REFUTES the source-level hypothesis
 
-Status promoted from `drafting` to `source-code-reviewed`. F1
-fixture is the next concrete deliverable; the upstream report
-should target geth's `core/types/bal/bal.go` recorder to add a
-SYSTEM_ADDRESS skip during system-call execution scope.
+`probe/check_system_address.go` drives the actual geth
+implementation:
+
+  1. Sets up an in-memory `state.StateDB` with the EIP-4788
+     beacon-roots contract pre-deployed at `0x…0Beac02`.
+  2. Constructs a `vm.EVM` with Amsterdam rules (timestamps
+     forced to current).
+  3. Calls `core.ProcessBeaconBlockRoot(beaconRoot, evm)` —
+     the canonical EIP-4788 system call wrapper.
+  4. Builds a `bal.ConstructionBlockAccessList` and feeds it
+     the returned `(StateAccessList, StateMutations)` exactly
+     as `state_processor.go:97-101` does.
+  5. Converts to encoded form via `ToEncodingObj()` and
+     dumps the resulting BAL as JSON.
+
+Result on bal-devnet-6 geth (HEAD `73944e329`):
+
+```
+$ cd vendor/go-ethereum && go run ../../items/168/probe/check_system_address.go
+=== Driving EIP-4788 system call (ProcessBeaconBlockRoot) ===
+=== Encoded BlockAccessList JSON ===
+[
+    {
+        "address": "0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02",
+        "storageChanges": [
+            { "slot": "0x...0000", "accesses": [{"txIndex": 0, "valueAfter": "0x6553f100"}] },
+            { "slot": "0x3bb7",   "accesses": [{"txIndex": 0, "valueAfter": "0xabcdef…"}] }
+        ],
+        "nonceChanges": [{"txIndex": "0x0", "nonce": "0x1"}],
+        "code":        [{"TxIndex": 0, "Code": "..."}]
+    }
+]
+=== Empirical assertions ===
+  PASS  Beacon-roots contract 0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02 in BAL (spec mandate)
+  PASS  SYSTEM_ADDRESS 0xffff…FFfE NOT in BAL (spec mandate)
+
+  Empirical: SYSTEM_ADDRESS is NOT in the BAL JSON despite the
+  absence of an explicit filter call. The system call's
+  `gas_price = 0, value = 0` profile produces no state mutation
+  on the caller, so geth's BAL recorder — which keys off the
+  state-mutation journal — never records SYSTEM_ADDRESS.
+
+Done. Checks: 2  Failures: 0
+```
+
+The probe **refutes** the earlier source-level hypothesis. Both
+empirical assertions pass: the beacon-roots contract is in the
+BAL (correct per spec), and SYSTEM_ADDRESS is absent (also
+correct per spec).
+
+The failure mode the source-level analysis warned about —
+"geth lacks an explicit filter, therefore SYSTEM_ADDRESS is in
+the BAL" — does not materialise. Geth's recorder keys off the
+state-mutation journal (per the `(StateAccessList,
+StateMutations)` return tuple from `ProcessBeaconBlockRoot`).
+Since the system call has `gas_price = 0`, `value = 0`, and
+the system-callee does not write to the caller's state, the
+caller never produces a journal entry. SYSTEM_ADDRESS is
+filtered **implicitly by side-effect**, the same mechanism
+the source-level audit attributed to reth/revm.
+
+Net update to the cross-client picture:
+
+  * **erigon, ethrex, nethermind**: explicit filter (per
+    source-level audit; unchanged).
+  * **besu**: only adds the call target; SYSTEM_ADDRESS never
+    enters (per source-level audit; unchanged).
+  * **reth/revm, geth**: filter **by side-effect via
+    state-delta / mutation-journal** (geth confirmed
+    empirically here; reth source-confirmed in #168
+    Findings).
+
+All six clients are spec-aligned. **No divergence.** Splits:
+none. Impact: `none`.
+
+Status: `source-code-reviewed → final`. Item closed as a
+NEGATIVE finding; the over-flag from the original source-level
+analysis is corrected by the empirical witness.
