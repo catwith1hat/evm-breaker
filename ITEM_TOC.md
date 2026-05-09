@@ -178,7 +178,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | source-code-reviewed |
 | [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251) inclusion | source-code-reviewed |
 | [#171](items/171/) | EIP-7928 reth post-execution BAL index bump | source-code-reviewed |
-| [#172](items/172/) | EIP-7928 BAL size-cap enforcement | source-code-reviewed |
+| [#172](items/172/) | EIP-7928 BAL size-cap enforcement | final |
 | [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | source-code-reviewed |
 | [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | source-code-reviewed |
 | [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | source-code-reviewed |
