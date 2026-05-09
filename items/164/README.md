@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-09
 builds_on: [160]
@@ -320,5 +320,82 @@ dequeue paths, just for different reasons. nethermind by
 explicit policy at `BlockAccessList.cs:624–629`; revm by the
 missing-call to `update_reads`.
 
-F1 is the minimum reproducer. Status promoted from
-`drafting` to `source-code-reviewed`.
+F1 is the minimum reproducer.
+
+## Empirical anchor (2026-05-09)
+
+`probe/check_sload_storage_reads.go` drives geth (the canonical
+reference) through three scenarios using
+`core.ApplyTransactionWithEVM` and asserts the resulting BAL.
+
+| Case | Setup | Geth observed |
+|---|---|---|
+| C1 (= F1) | Contract C bytecode `PUSH1 0; SLOAD; POP; STOP` | C in BAL, `storageReads=["0x0"]`, no storageChanges |
+| C2 (= F3-shrunk) | Three SLOADs of slots 0/1/2 | C in BAL, `storageReads=["0x0","0x1","0x2"]` |
+| C3 (= F5) | Account B touched via `BALANCE` opcode | B in BAL with empty change set (account-level inclusion via empty `BalWrites` analogue) |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/164/probe/check_sload_storage_reads.go
+
+=== C1: SLOAD slot 0 (minimum reproducer) ===
+…
+{
+    "address": "0x000000000000000000000000000000000000c0de",
+    "storageReads": [ "0x0" ]
+}
+…
+    PASS  C in BAL
+    PASS  C has storageReads
+    PASS  C storageReads contains slot 0
+    PASS  C has NO storageChanges (no SSTORE)
+
+=== C2: SLOAD slots 0, 1, 2 (multi-slot) ===
+…
+{
+    "address": "0x000000000000000000000000000000000000c0de",
+    "storageReads": [ "0x0", "0x1", "0x2" ]
+}
+…
+    PASS  C storageReads contains slot 0
+    PASS  C storageReads contains slot 1
+    PASS  C storageReads contains slot 2
+    PASS  C has NO storageChanges
+
+=== C3: BALANCE on account B (account-level inclusion control) ===
+…
+{
+    "address": "0x000000000000000000000000000000000000beef"
+}
+…
+    PASS  B in BAL (account-level inclusion required)
+    PASS  B has NO storageReads (no SLOAD on B)
+    PASS  B has NO storageChanges (no SSTORE on B)
+    PASS  B has NO balanceChanges (BALANCE is a read)
+    PASS  B has NO nonceChanges
+    PASS  B has NO codeChanges/code field
+
+Done. Checks: 16  Failures: 0
+```
+
+16/16 PASS — geth's BAL contains exactly the slots SLOAD'd
+(C1, C2) and includes touched-but-unchanged accounts with
+empty change sets (C3).
+
+C3 also confirms the audit's refutation of the account-level
+hypothesis: revm/reth IS spec-aligned at the account layer
+(via empty `BalWrites`); the 1-vs-5 deviation is purely at
+the storage-read layer.
+
+The 1-vs-5 reth/revm split — `update_reads()` at
+`bal/account.rs:353` exists but is never invoked by
+`commit()`, so reth-produced BALs always have
+`storage_reads = []` — is documented at the source level in
+§Findings. Reproducing it end-to-end against reth requires
+the reth test harness, which is the future-enhancement
+multi-client cross-check.
+
+Status: `source-code-reviewed → final`. Splits unchanged
+(`[reth]`). Impact unchanged (`mainnet-glamsterdam`).
