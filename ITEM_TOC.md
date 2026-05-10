@@ -192,5 +192,5 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#183](items/183/) | EIP-8246 remove SELFDESTRUCT burn | final |
 | [#184](items/184/) | bal-devnet-7 re-audit harness | drafting |
 | [#185](items/185/) | EIP-7594 6-blob-per-tx limit cross-client enforcement | final |
-| [#186](items/186/) | engine_hasBlobs — partial-blob availability EL API | drafting |
+| [#186](items/186/) | engine_hasBlobs — partial-blob availability EL API | final |
 | [#187](items/187/) | EIP-7594 cell KZG proofs in EIP-4844 tx-pool wrapper | drafting |
