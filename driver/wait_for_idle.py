@@ -25,13 +25,21 @@ _INTERVAL = 20
 
 
 def session_exists(target: ScreenSession) -> bool:
-    """Return True iff `screen -ls` lists `target.session`."""
+    """Return True iff `screen -ls` lists `target.session`.
+
+    Accepts either the bare session name (e.g. ``evmbreaker``) or the
+    fully-qualified ``pid.name`` form (e.g. ``28575.evmbreaker``).
+    `screen -ls` always lists matching sessions as ``<pid>.<name>``, so
+    we make the leading ``<pid>.`` optional in the match.
+    """
     result = subprocess.run(
         ["screen", "-ls", target.session],
         capture_output=True,
         text=True,
     )
-    pattern = re.compile(rf"[0-9]+\.{re.escape(target.session)}\s")
+    pattern = re.compile(
+        rf"(?:^|\s)(?:[0-9]+\.)?{re.escape(target.session)}\s"
+    )
     return bool(pattern.search(result.stdout))
 
 
