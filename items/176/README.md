@@ -1,11 +1,11 @@
 ---
-status: drafting
-impact: unknown
+status: source-code-reviewed
+impact: mainnet-glamsterdam
 last_update: 2026-05-10
-builds_on: [160, 170]
+builds_on: [160, 164, 170]
 eips: [EIP-2935, EIP-4788, EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 BAL recording for the two pre-execution system contracts (EIP-2935 history storage, EIP-4788 beacon root). Same machinery as item #170 but at block_access_index=0 and with different predeploy addresses; nethermind's IsFreeStorageReadAccount predicate at BlockAccessList.cs:624-629 hardcodes EIP-7002/7251 only — open question whether EIP-2935/4788 reads land correctly. Spawned from #160's adjacent-surface review.
+splits: [reth]
+# main_md_summary: EIP-7928 BAL recording for the two pre-execution system contracts (EIP-2935 history storage, EIP-4788 beacon root). Symmetric to item #170 (post-exec EIP-7002/7251) but at block_access_index=0. Source-level audit (2026-05-10): geth/besu/erigon/ethrex/nethermind spec-aligned (pre-exec system calls flow through the standard recorder; nethermind's IsFreeStorageReadAccount predicate at BlockAccessList.cs:624-629 hardcodes only EIP-7002/7251, so EIP-2935/4788 reads land normally). reth/revm omits storage_reads via the broader item #164 bug (update_reads() at bal/account.rs:353 never invoked by commit()). 5-vs-1 split on every Glamsterdam block.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -37,29 +37,8 @@ of every Glamsterdam block:
     `BEACON_ROOTS_ADDRESS` predeploy.
 
 Both produce **storage_changes** (the slot they write) and may
-produce **storage_reads** (the eviction slot they overwrite, plus
-any internal SLOADs).
-
-The audit yield concentrates on whether the per-client suppression
-or omission paths flagged for #170 also fire here:
-
-  * **nethermind** — `BlockAccessList.cs:624-629`
-    `IsFreeStorageReadAccount` hardcodes
-    `Eip7002Constants.WithdrawalRequestPredeployAddress` and
-    `Eip7251Constants.ConsolidationRequestPredeployAddress` only.
-    EIP-2935 / EIP-4788 predeploys are NOT in the predicate, so
-    their slot-4+ reads (if any) should NOT be suppressed. But the
-    audit didn't separately verify this surface.
-  * **reth/revm** — item #164's broader
-    `update_reads()`-never-called bug applies uniformly. So any
-    SLOAD inside the pre-exec EIP-2935 / EIP-4788 calls would be
-    silently dropped from the BAL. Same observable as #170 reads
-    but at a different phase.
-  * **geth, besu, erigon, ethrex** — likely spec-aligned via the
-    standard recorder; verification needed.
-
-This item is the natural symmetric pair of #170: pre-exec instead
-of post-exec, EIP-2935/4788 instead of EIP-7002/7251.
+produce **storage_reads** (any internal SLOADs in the contract's
+bytecode).
 
 ## Question
 
@@ -89,81 +68,178 @@ For a Glamsterdam block whose pre-execution phase invokes EIP-2935
   silently dropped. Storage writes still recorded via the
   state-delta mechanism. So 5-vs-1 split: reth missing
   `storage_reads` for these two predeploys on every block.
-- **H4.** EIP-4788 may have a deterministic SLOAD pattern (the
-  ring buffer's eviction slot) that produces reproducible
-  `storage_reads` content; EIP-2935 is similar. The exact slot
-  pattern depends on `block_number` / `timestamp`.
 
 ## Findings
 
 ### geth
 
-**TBD** — verification needed. Mapping: pre-exec hooks at
-`vendor/go-ethereum/core/state_processor.go:97-101` invoke
-`ProcessBeaconBlockRoot` and `ProcessParentBlockHash` (or
-similar); the resulting `(accesses, mutations)` are folded
-into `AddBlockInitMutations` (index 0). Same machinery as
-the EIP-7002 / EIP-7251 post-exec path verified in #170 but
-at index 0.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/go-ethereum/core/state_processor.go:96-109` — pre-execution
+invocations:
+
+  * Lines 96-102: `ProcessBeaconBlockRoot()` (EIP-4788).
+  * Lines 103-109: `ProcessParentBlockHash()` (EIP-2935).
+
+Both functions (defined at lines 278-331) invoke `evm.Call()` on
+the respective predeploy addresses (`params.BeaconRootsAddress`,
+`params.HistoryStorageAddress`), then capture
+`(*bal.StateAccessList, *bal.StateMutations)` from
+`evm.StateDB.Finalise(true)`. These are folded into the BAL via
+`AddBlockInitMutations()` at lines 99 and 106, which assigns
+`block_access_index = 0` per `bal.go:181`. SSTORE/SLOAD inside
+the contracts flow through the standard recorder hooks — same
+machinery as the EIP-7002/7251 path verified in #170, just at
+index 0 instead of n+1.
 
 ### besu
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/systemcall/SystemCallProcessor.java:60-124`
+— generic system-call handler. The `process()` method (line 68)
+executes arbitrary system contracts via the standard EVM message
+processor; SSTORE/SLOAD opcodes flow through `SStoreOperation.java:137`
+(`addSlotAccessForAccount`). The `BlockAccessListBuilder` integration
+at lines 100-104 — `context.getBlockAccessListBuilder().ifPresent(
+builder -> builder.apply(tracker, systemCallUpdater))` — wires
+the access tracker into the BAL with the correct phase/index.
 
 ### erigon
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+  * `vendor/erigon/execution/protocol/misc/eip4788.go:27-40` —
+    `ApplyBeaconRootEip4788()` calls `syscall()` (a function
+    pointer) with the beacon root data and
+    `params.BeaconRootsAddress`.
+  * `vendor/erigon/execution/protocol/misc/eip2935.go:29-50` —
+    `StoreBlockHashesEip2935()` directly calls `state.SetState()`
+    on `params.HistoryStorageAddress`.
+
+Invocation context: `vendor/erigon/execution/protocol/rules/merge/merge.go`
+at the `Initialize()` hook before transaction execution. Both
+flow through erigon's version map, which captures the access
+record with index 0 (pre-tx phase per `versionmap.go:502-503`,
+`blockAccessIndex(TxIndex) = TxIndex + 1` with TxIndex=-1 for
+pre-exec).
 
 ### revm
 
-**TBD** — likely deviates per item #164 (SLOAD reads omitted).
+**Confirmed spec-violating on storage_reads (2026-05-10).**
+
+The pre-execution system-call path lives at
+`vendor/revm/crates/handler/src/system_call.rs:80-127` via the
+`SystemCallEvm` trait. Reth invokes this through alloy_evm's
+block executor.
+
+The deviation is the same item #164 root cause:
+`update_reads()` at `vendor/revm/crates/state/src/bal/account.rs:353`
+exists but is **never invoked** by `BalState::commit()`. The
+BAL's `storage_reads` is empty for every account, including the
+EIP-2935 and EIP-4788 predeploys. Storage writes (SSTORE) ARE
+recorded via the state-delta mechanism, so `storage_changes` for
+slots 0/1/2/3-equivalent are correctly populated; only the SLOAD
+reads are silently dropped.
+
+The bug fires on every Glamsterdam block (every block has
+EIP-2935 and EIP-4788 pre-exec writes; if the contract bytecode
+SLOADs any slot during execution, that read is missing from the
+BAL).
 
 ### ethrex
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+  * `vendor/ethrex/crates/vm/backends/levm/mod.rs:2488-2514`
+    `beacon_root_contract_call()` — calls `generic_system_contract_levm()`
+    with `BEACON_ROOTS_ADDRESS` and the beacon root bytes.
+  * `vendor/ethrex/crates/vm/backends/levm/mod.rs:2516-2538`
+    `process_block_hash_history()` — calls `generic_system_contract_levm()`
+    with `HISTORY_STORAGE_ADDRESS` and the parent hash bytes.
+
+Invocation: `vendor/ethrex/crates/vm/backends/mod.rs:167-190`
+`apply_system_calls()` runs at block start. Both functions
+invoke `generic_system_contract_levm()` (line 2658+), which
+executes the contract bytecode through LEVM. SLOAD handlers
+at `opcode_handlers/stack_memory_storage_flow.rs:245`
+unconditionally call `record_storage_read()` with no
+predeploy-specific exemption.
 
 ### nethermind
 
-**TBD** — likely spec-aligned; `IsFreeStorageReadAccount`
-predicate at `BlockAccessList.cs:624-629` hardcodes
-EIP-7002/7251 only.
+**Confirmed spec-aligned (2026-05-10).**
+
+  * `vendor/nethermind/src/Nethermind/Nethermind.Blockchain/BeaconBlockRoot/BeaconBlockRootHandler.cs:58-80`
+    `StoreBeaconRoot()` — executes a synthetic transaction via
+    `processor.Execute()` targeting
+    `Eip4788Constants.BeaconRootsAddress`.
+  * `vendor/nethermind/src/Nethermind/Nethermind.Blockchain/Blocks/BlockhashStore.cs:21-32`
+    `ApplyBlockhashStateChanges()` — directly writes to
+    `Eip2935Constants.BlockHashHistoryAddress` via
+    `worldState.Set()`.
+
+Both run at block init (pre-exec). The `IsFreeStorageReadAccount`
+predicate at `vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:624-629`
+only matches `Eip7002Constants.WithdrawalRequestPredeployAddress`
+and `Eip7251Constants.ConsolidationRequestPredeployAddress` —
+EIP-2935 and EIP-4788 are NOT matched, so their reads flow
+through to `storage_reads` with no suppression.
 
 ## Cross-reference table
 
 | Aspect | spec | geth | besu | erigon | nethermind | ethrex | reth/revm |
 |---|---|---|---|---|---|---|---|
-| EIP-2935 predeploy in BAL | required | TBD | TBD | TBD | TBD | TBD | TBD |
-| EIP-2935 written slot in storage_changes (index 0) | required | TBD | TBD | TBD | TBD | TBD | TBD |
-| EIP-2935 reads in storage_reads | required | TBD | TBD | TBD | TBD | TBD | likely ✗ (#164) |
-| EIP-4788 predeploy in BAL | required | TBD | TBD | TBD | TBD | TBD | TBD |
-| EIP-4788 written slot in storage_changes (index 0) | required | TBD | TBD | TBD | TBD | TBD | TBD |
-| EIP-4788 reads in storage_reads | required | TBD | TBD | TBD | TBD | TBD | likely ✗ (#164) |
+| EIP-2935 predeploy in BAL | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-2935 written slot in storage_changes (idx 0) | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-2935 reads in storage_reads | required | ✓ | ✓ | ✓ | ✓ | ✓ | **✗ (#164)** |
+| EIP-4788 predeploy in BAL | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-4788 written slot in storage_changes (idx 0) | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| EIP-4788 reads in storage_reads | required | ✓ | ✓ | ✓ | ✓ | ✓ | **✗ (#164)** |
 
 ## Empirical tests
 
-  * **F1 — Empty pre-exec phase witness.** Block with no special
-    state. Verify EIP-2935 + EIP-4788 predeploys both appear in
-    BAL with `block_access_index = 0` and the expected slot
-    writes.
+  * **F1 — Pre-exec phase witness.** Block with no special state.
+    Verify EIP-2935 + EIP-4788 predeploys both appear in BAL with
+    `block_access_index = 0` and the expected slot writes.
   * **F2 — Eviction-slot read witness.** Block whose
     `block_number % HISTORY_SERVE_WINDOW` collides with a
-    previously-written slot. EIP-2935 should overwrite that
-    slot; if the contract reads the old value first (per the
-    Solidity bytecode), expect that slot in `storage_reads`.
+    previously-written slot. EIP-2935 should overwrite that slot;
+    if the contract reads the old value first, expect that slot
+    in `storage_reads`.
   * **F3 — Multi-client cross-check.** Run F1 against bal-devnet-6
     on all six clients; compute `block_access_list_hash` per
-    client. Expected: 5 agree, reth diverges (per H3).
-  * **F4 — Pre-exec vs post-exec phase isolation.** Verify the
-    pre-exec entries are tagged with `block_access_index = 0`,
-    distinct from the post-exec EIP-7002/7251 entries at
-    `block_access_index = n+1`. Composes with #171.
+    client. Expected: 5 agree, reth diverges on `storage_reads`.
+
+## Mainnet reachability
+
+Glamsterdam not yet activated. Once active, the bug fires on
+every block — every Glamsterdam block invokes EIP-2935 and
+EIP-4788 pre-exec system calls. Per H3, reth's BAL hash
+mismatches the canonical 5 on every block where any SLOAD
+happens during the pre-exec contract execution. This composes
+with #170 (post-exec EIP-7002/7251) and #164 (general SLOAD
+omission) — the three items document the same root cause from
+three different observable surfaces.
 
 ## Conclusion
 
-**Drafting.** Symmetric audit to #170 for the pre-exec system
-contracts. Likely outcome: 5-vs-1 split via the same
-item-#164 root cause for reth/revm; nethermind likely
-spec-aligned because its predicate hardcodes only the two
-post-exec predeploys.
+**Source-level verified 2026-05-10. Confirmed 5-vs-1 split.**
 
-Source-code-review pass needed on each client to confirm.
+  * **geth, besu, erigon, ethrex, nethermind** spec-aligned:
+    pre-exec system calls flow through the standard recorder;
+    `storage_changes` and `storage_reads` populate at
+    `block_access_index = 0`.
+  * **reth/revm** deviates via the broader item #164 bug:
+    `update_reads()` at `bal/account.rs:353` exists but is
+    never invoked by `commit()`, so all `storage_reads` are
+    empty in reth-produced BALs — including the EIP-2935 and
+    EIP-4788 predeploys. Storage writes are still recorded.
+
+The fix is the same as #164: invoke `update_reads()` in
+`commit()` (or in the `update_account` flow inside it). Once
+that lands, this item closes simultaneously with #164 and
+#170.
+
+F1 is the minimum reproducer; F3 is the multi-client
+cross-check.

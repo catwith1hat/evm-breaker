@@ -1,11 +1,9 @@
 ---
-status: drafting
-impact: unknown
+status: source-code-reviewed
+impact: none
 last_update: 2026-05-10
 builds_on: [160, 164]
 eips: [EIP-2929, EIP-2930, EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 BAL must record execution accesses, not EIP-2929/2930 prewarmed-but-untouched access list entries. A type-1/2 tx with `accessList = [(A, [k1, k2])]` whose execution never accesses A or k1 — does the BAL include them? Spec says no; per-client behaviour unverified. Spawned from #160's adjacent-surface review.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -25,37 +23,15 @@ addresses and storage slots via the `accessList` field. The
 warming happens at tx start, so a prewarmed entry is "warm" even
 if execution never actually accesses it.
 
-EIP-7928 §"Recording Semantics" records *execution accesses*:
+EIP-7928 §"Recording Semantics" records *execution accesses* —
+slots the executing bytecode actually reads, not slots in the
+EIP-2929 access list. So a prewarmed entry that's never touched
+should NOT appear in the BAL.
 
-> Reads include … slots accessed via SLOAD that are not written.
-
-Crucially, this is not "slots in the EIP-2929 access list" — it's
-slots that the executing bytecode actually reads. So a prewarmed
-entry that's never touched should **NOT** appear in the BAL.
-
-But the per-client recording mechanism is the question:
-
-  * Clients with **per-opcode hooks** (geth, besu, erigon,
-    nethermind, ethrex) likely record only on actual SLOAD /
-    BALANCE / EXTCODE* execution. Prewarmed entries flow into the
-    EIP-2929 access list directly without a recorder hook —
-    spec-aligned.
-  * Clients with **post-hoc state-delta capture** (reth/revm) —
-    item #164 confirmed they iterate the journal's `EvmState`.
-    Prewarmed entries DO enter the journal at tx start (via
-    `journal.warm_account()` or similar); if the recorder
-    iterates everything in `EvmState`, prewarmed-but-untouched
-    addresses might leak into the BAL.
-
-This is the **inverse** of item #164: there reth UNDER-records
-(misses pure SLOAD reads); here it might OVER-record (includes
-prewarmed-but-untouched entries).
-
-A spec-violating client would either:
-  * Include the prewarmed entry as an `AccountChanges` row with
-    empty change set (false positive — extra row); or
-  * Include the prewarmed slot in `storage_reads` (false positive
-    — extra read entry).
+The architectural question: do clients' EIP-2929 access list and
+EIP-7928 BAL recorder share the same underlying data structure,
+or are they separate? If shared, prewarmed entries leak into BAL.
+If separate, prewarmed entries stay in the warm/cold tracker only.
 
 ## Question
 
@@ -75,88 +51,169 @@ execution never reads/writes A or k1:
   untouched entries are NOT in BAL. Per-opcode hooks fire only on
   actual access. Spec-aligned.
 - **H2.** revm/reth: prewarmed entries enter `EvmState` at tx
-  start via `warm_account_with_storage`. The post-hoc recorder
-  iterates `EvmState` and emits all entries — possibly including
-  the prewarmed-but-untouched ones. **Possible 5-vs-1 split:
-  reth over-records.**
-- **H3.** Alternatively, revm may distinguish "prewarmed via
-  access list" from "actually accessed during execution" via a
-  separate flag, in which case the recorder filters and is
-  spec-aligned.
-- **H4.** EIP-2930 is rare on mainnet (type-1 txs are
-  uncommon), but the same prewarm path is exercised by every
-  type-2 tx with a non-empty `accessList`. So the divergence
-  fires whenever a tx has any unused entries — common because
-  senders often over-include for safety.
+  start; the post-hoc recorder iterates `EvmState` and emits all
+  entries. **Possible 5-vs-1 split: reth over-records.**
+- **H3.** Alternatively, revm distinguishes "prewarmed via access
+  list" from "actually accessed" via a separate flag, in which
+  case the recorder is spec-aligned.
 
 ## Findings
 
 ### geth
 
-**TBD** — verification needed. Mapping: prewarming via
-`AddAddressToAccessList` / `AddSlotToAccessList` modifies
-`s.accessList` (the EIP-2929 list) but NOT `s.stateReadList`
-(the BAL list) — see `vendor/go-ethereum/core/state/statedb.go:1509-1530`.
-So prewarmed entries should NOT enter the BAL access list.
-Spec-aligned. Verification: empirical witness via Go probe.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/go-ethereum/core/state/statedb.go:1474-1507` — `Prepare()`
+initializes `s.accessList` (warm/cold flags) and separately
+`s.stateReadList = bal.NewStateAccessList()` at line 1505.
+Lines 1491-1495 iterate `msg.AccessList` and call `al.AddAddress()`
+/ `al.AddSlot()` — these only modify `accessList`, never
+`stateReadList`.
+
+The recorder at line 601 — single call site
+`s.stateReadList.AddAccount(addr)` — lives inside `getStateObject()`
+and fires on actual account loads (BALANCE, EXTCODE*, etc.), not
+on prewarming. Independent data structures by construction;
+spec-aligned.
 
 ### besu
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetTransactionProcessor.java:240-305`
+builds `eip2930WarmAddressList` and `eip2930StorageList` from the
+tx `accessList`. Lines 2032-2037 (`MessageFrame.Builder`) call
+`warmUpAddress()` / `warmUpStorage()` (gas-cost trackers only).
+
+The BAL recorder is `AccessLocationTracker.java:38`, hooked from
+opcode handlers — BALANCE (`AbstractOperation.java:102`),
+EXTCODESIZE/HASH/COPY (lines 117, 133, 147), SLOAD/SSTORE
+(`SStoreOperation.java:137`), CALL family
+(`AbstractCallOperation.java:368`). The two structures
+(`eip2930WarmAddresses` vs. `AccessLocationTracker`) are
+independent; spec-aligned.
 
 ### erigon
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/erigon/execution/state/intra_block_state.go:2220-2269` —
+`Prepare()` populates `sdb.accessList` (warm/cold) at lines
+2230-2247. Line 2266 initializes `sdb.addressAccess = make(map...)`
+(BAL marker) as empty.
+
+`intra_block_state.go:2308` — `MarkAddressAccess(addr)` is called
+by opcode handlers and is the path that populates
+`sdb.addressAccess`. `versionedio.go:1104-1185`
+`AsBlockAccessList()` iterates `sdb.addressAccess` only —
+prewarmed entries in `sdb.accessList` never enter the BAL map
+unless an opcode marks them. Independent; spec-aligned.
 
 ### revm
 
-**TBD** — verification needed. Mapping: prewarmed entries flow
-through `journal.warm_account_with_storage` which adds to
-`EvmState`. Recorder iterates `EvmState` in `commit()`. Whether
-there's a "warm-only-no-access" filter is the open question.
+**Confirmed spec-aligned (2026-05-10).**
+
+The audit team initially suspected a 5-vs-1 over-record bug, but
+the source is dispositive against H2:
+
+`vendor/revm/crates/handler/src/pre_execution.rs:50-61` builds
+the access list map and calls `journal.warm_access_list(map)`.
+`vendor/revm/crates/context/src/journal.rs:174-176`
+`warm_access_list()` calls
+`self.inner.warm_addresses.set_access_list(access_list)` — updates
+the `warm_addresses` field only.
+`vendor/revm/crates/context/src/journal/warm_addresses.rs:92-94`
+`set_access_list()` assigns to `self.access_list`; does NOT touch
+`EvmState`.
+
+The BAL recorder at
+`vendor/revm/crates/database/interface/src/bal.rs:198-204`
+`BalState::commit()` iterates `changes: &EvmState`. Accounts
+only enter `EvmState` via `load_account_info_skip_cold_load()`
+during opcode execution
+(`vendor/revm/crates/interpreter/src/instructions/host.rs:26`).
+Prewarmed-but-untouched entries remain in `warm_addresses` only
+— `EvmState` never sees them.
+
+The `warm_addresses` and `EvmState` structures are independent;
+spec-aligned. Item #164's bug (storage_reads omitted) is
+unrelated to this surface.
 
 ### ethrex
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/ethrex/tooling/ef_tests/state/runner/levm_runner.rs:149-193`
+parses the access list and passes it to the VM, which initializes
+warm/cold state separately from the BAL recorder.
+
+The BAL recorder at
+`vendor/ethrex/crates/vm/levm/src/opcode_handlers/environment.rs:67,
+301, 330, ~380` records on actual BALANCE, EXTCODESIZE, EXTCODECOPY,
+EXTCODEHASH execution via `record_touched_address(target)`. The
+recorder uses `touched_addresses: IndexSet<Address>` at
+`vendor/ethrex/crates/common/types/block_access_list.rs:739-780`.
+Independent structures; spec-aligned.
 
 ### nethermind
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/nethermind/src/Nethermind/Nethermind.State/TracedAccessWorldState.cs:41-42`
+`WarmUp(accessList)` delegates to `_innerWorldState.WarmUp()` —
+the underlying warm/cold gas tracker.
+
+The BAL recorder at `TracedAccessWorldState.cs:186-192`
+`AddAccountRead(address)` records to `_generatingBlockAccessList`,
+called from opcode handlers (BALANCE, EXTCODE* paths). The
+warm/cold tracker and the BAL recorder use separate structures;
+spec-aligned.
 
 ## Cross-reference table
 
 | Surface | spec | geth | besu | erigon | nethermind | ethrex | reth/revm |
 |---|---|---|---|---|---|---|---|
-| Prewarmed addr untouched → in BAL? | NO | TBD (likely NO) | TBD | TBD | TBD | TBD | TBD (possibly YES) |
-| Prewarmed slot untouched → in storage_reads? | NO | TBD (likely NO) | TBD | TBD | TBD | TBD | TBD |
-| Non-prewarmed accessed addr → in BAL? | YES | ✓ (per #164 C3) | likely ✓ | likely ✓ | likely ✓ | likely ✓ | ✓ (per #164 C3) |
+| Prewarmed addr untouched → in BAL? | NO | ✓ NO | ✓ NO | ✓ NO | ✓ NO | ✓ NO | ✓ NO |
+| Prewarmed slot untouched → in storage_reads? | NO | ✓ NO | ✓ NO | ✓ NO | ✓ NO | ✓ NO | ✓ NO |
+| Non-prewarmed accessed addr → in BAL? | YES | ✓ (per #164 C3) | ✓ | ✓ | ✓ | ✓ | ✓ (per #164 C3) |
+| Underlying structure | separate | separate | separate | separate | separate | separate | separate |
 
 ## Empirical tests
 
   * **F1 — Type-2 tx with unused access list entry.** Tx
     `accessList = [(A, [0x42])]`; A is an EOA with no
-    interaction; execution is `PUSH1 0; PUSH1 0; RETURN` (no
-    SLOAD/BALANCE/EXTCODE*). Expected canonical: A NOT in BAL,
-    slot `0x42` NOT in any `storage_reads` for A.
+    interaction; bytecode is `PUSH1 0; PUSH1 0; RETURN`. Expected
+    canonical: A NOT in BAL, slot `0x42` NOT in `storage_reads`.
   * **F2 — Type-2 tx with mixed access list.** `accessList =
-    [(A, [k1, k2])]`; execution actually reads A.k1 (warm
-    hit), never reads A.k2. Expected canonical: A in BAL,
-    k1 in `storage_reads`, k2 NOT in `storage_reads`.
+    [(A, [k1, k2])]`; bytecode reads A.k1 (warm hit), never reads
+    A.k2. Expected: A in BAL, k1 in `storage_reads`, k2 NOT in
+    `storage_reads`.
   * **F3 — Type-1 tx (EIP-2930) variant of F1.** Same shape,
     different tx-type encoding.
-  * **F4 — Negative control: non-prewarmed accessed addr.**
-    Tx accesses B (not in `accessList`); cold access. Expected:
-    B in BAL — same as #164 C3.
-
-F1 is the minimum reproducer.
+  * **F4 — Negative control: non-prewarmed accessed addr.** B
+    not in `accessList` but accessed via opcode. Expected: B in
+    BAL — same as #164 C3.
 
 ## Conclusion
 
-**Drafting.** Hypothesis stub. Likely outcome: spec-aligned
-across all six clients on the per-opcode-hook side; potential
-5-vs-1 split if reth/revm's `EvmState` iteration includes
-prewarmed-but-untouched entries.
+**Source-level verified 2026-05-10. No divergence found.**
 
-Source-code-review pass needed; the question is whether the
-EIP-2929 access list and the BAL recorder share a journal in
-revm/reth.
+All six clients implement the same architectural separation:
+
+  1. **Prewarming (tx start)** populates a warm/cold tracker
+     that is read-only gas accounting — no journal entry, no
+     state mutation.
+  2. **BAL recording (during execution)** fires only when
+     opcode handlers (BALANCE, EXTCODE*, SLOAD, CALL) execute.
+
+Prewarmed-but-untouched entries are marked warm (saving gas on
+the cold-load cost if accessed) but never enter the BAL. Source
+is dispositive — H2 (reth over-records) is rejected.
+
+Even revm/reth — which #164 confirmed has architectural quirks
+in the BAL recorder — uses two completely separate fields
+(`warm_addresses` vs. `EvmState`), so the prewarming path
+cannot leak into the BAL.
+
+The empirical fixtures (F1-F4) would be confirmation rather
+than verification; source review is conclusive.

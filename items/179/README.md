@@ -1,11 +1,9 @@
 ---
-status: drafting
-impact: unknown
+status: source-code-reviewed
+impact: none
 last_update: 2026-05-10
 builds_on: [160, 165]
 eips: [EIP-684, EIP-1014, EIP-7928]
-splits: []
-# main_md_summary: EIP-684 (and CREATE2 by extension) makes a CREATE collision (target address has nonce > 0 or non-empty code) fail the deployment. The new contract is NOT created. Question: does the BAL still record the would-be address as touched, since the EVM did read its existing nonce/code? And does the failed-init storage/balance flow correctly? Per-client behaviour unverified. Spawned from #160's adjacent-surface review.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -21,34 +19,10 @@ nethermind_version: 1.14.1-4180-g2b8b649217
 
 EIP-684 (and EIP-1014's CREATE2) requires that deploying to an
 address with non-zero nonce OR non-empty code fails the CREATE.
-The would-be contract is NOT created; no init code runs (or
-init-code reverts before any state changes).
-
-This composes with EIP-7928's recording requirements:
-
-  * The CREATE opcode handler must read the would-be target's
-    nonce / code to detect the collision — those are state reads.
-  * Per spec, the would-be address should appear in BAL via the
-    access-list / read-list path.
-  * Sender's nonce gets bumped (regular CREATE side-effect).
-  * Value transferred to the new address is rolled back on
-    collision.
-
-Two failure modes worth distinguishing:
-
-  * **CREATE2 collision**: deterministic address; deploy fails
-    because target already has state.
-  * **CREATE collision via sender-nonce conflict**: extremely
-    rare on mainnet but theoretically possible.
-
-The audit yield concentrates on:
-
-  1. Does the would-be address enter the BAL?
-  2. If sender sent value with the failed CREATE, does the BAL
-    show the value rollback (sender's balance unchanged)?
-  3. Does any inner-frame state from a partially-executed init
-     code surface as `storage_reads` (per the #165-style
-     write-erased-but-read-recorded path)?
+The would-be contract is NOT created; no init code runs. The
+collision-check requires reading the target's nonce/code, which
+is a state read. Spec: the would-be address must appear in BAL
+via the access-list / read-list path with empty change set.
 
 ## Question
 
@@ -60,7 +34,7 @@ has non-empty code (collision):
   3. If init code partially executed before the collision was
      detected, would any of its SSTOREs leak into BAL?
      (Spec/implementations: collision is detected BEFORE init
-     code runs, so this is a non-issue — but worth confirming.)
+     code runs.)
   4. Is the sender's value transfer rolled back, leaving no
      balance entry for `T`?
   5. Does CREATE-via-sender-nonce-collision behave the same?
@@ -69,77 +43,148 @@ has non-empty code (collision):
 
 - **H1.** Collision detection happens BEFORE init code execution
   in all six clients (per the standard EIP-684 implementation).
-  Init-code state is never partially applied.
 - **H2.** The would-be target `T` is read (nonce + code) to
   detect the collision; this access lands in BAL via the
   access-list / read-list path. Spec-aligned across all clients.
 - **H3.** Value transfer to `T` is rolled back on collision; no
-  balance entry for `T`. Sender's balance unchanged (modulo
-  intrinsic + 32000 CREATE base cost charged to sender).
-- **H4.** revm/reth: the post-hoc state-delta recorder may or
-  may not capture the read-only nonce/code check. If `EvmState`
-  doesn't get a "Loaded" entry for `T`, then `T` is omitted from
-  BAL. **Possible 5-vs-1 split.** Same root cause as #164's
-  account-level surface.
-- **H5.** CREATE2 address is computed deterministically from
-  `(sender, salt, init_code)`; the target address calculation
-  itself isn't a state access. The state access happens when the
-  EVM checks `T`'s pre-state. If a client computes the address
-  but never reads `T`'s state (e.g., via a fast-path in the
-  collision check), `T` might be absent from BAL.
+  balance entry for `T`.
+- **H4.** revm/reth: post-hoc state-delta recorder may or may not
+  capture the read-only nonce/code check. **Possible 5-vs-1 split.**
 
 ## Findings
 
 ### geth
 
-**TBD** — verification needed. Mapping: `vendor/go-ethereum/core/vm/evm.go`
-`Create2()` and the underlying `create()` helper at the
-collision-check site. Look for `evm.StateDB.GetNonce(targetAddr)`
-or `.GetCodeHash(targetAddr)` calls before the `if !isAlive
-{...} else { ErrContractAddressCollision }` branch.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/go-ethereum/core/vm/evm.go:509-574` — CREATE/CREATE2 path:
+
+  * Line 554: `evm.StateDB.AddAddressToAccessList(address)` —
+    target unconditionally added to access list BEFORE collision
+    check.
+  * Lines 561-573: collision check via `evm.StateDB.GetNonce(address)`
+    and `evm.StateDB.GetCodeHash(address)`.
+  * On collision: returns at line 573 — init code never runs.
+  * Value transfer (line 604) happens post-collision-check —
+    never executed on collision.
 
 ### besu
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/processor/ContractCreationProcessor.java:139-148`:
+
+  * Line 139: `getOrCreate(contractAddress)` — invokes the
+    WorldUpdater, loads the account, marks access via
+    EIP-2929 warm-up.
+  * Line 140: `frame.getEip7928AccessList().ifPresent(t ->
+    t.addTouchedAccount(contractAddress))` — explicit BAL touch.
+  * Line 141: `accountExists(contract)` — reads
+    `contract.getNonce()`, `contract.getCode()`,
+    `contract.isStorageEmpty()`.
+  * Lines 145-146: collision causes `ILLEGAL_STATE_CHANGE` halt
+    BEFORE init code runs (line 154 only on success).
 
 ### erigon
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/erigon/execution/vm/evm.go:640-704`:
+
+  * Line 640: `evm.intraBlockState.MarkAddressAccess(address,
+    false)` — target marked accessed BEFORE collision check.
+  * Lines 647-659: explicit reads of `GetCodeHash(address)`,
+    `GetNonce(address)`, `HasStorage(address)`.
+  * On collision: return at line 672 — init code never runs.
+  * Value transfer (line 682) post-collision-check.
 
 ### revm
 
-**TBD** — verification needed. Open question: whether the
-collision check loads the would-be target into `EvmState`.
+**Confirmed spec-aligned (2026-05-10).**
+
+The audit team initially suspected H4 (5-vs-1 reth deviation),
+but the source is dispositive against:
+
+`vendor/revm/crates/context/src/journal/inner.rs:567-629`:
+
+  * Line 318 (precondition to `create_account_checkpoint`):
+    `journal.load_account(created_address)` — explicitly loads
+    the would-be target's account, journaled via
+    `Self::touch_account()` at line 604.
+  * Lines 585-588: collision check reads
+    `target_acc.info.code_hash` and `target_acc.info.nonce`.
+  * On collision: line 586 reverts the journal — init code
+    never runs.
+  * Value transfer (lines 611-623): only on success.
+
+The collision-check load DOES enter the journal (and thus
+`EvmState`), so the post-hoc recorder captures it. revm
+correctly emits an empty-`BalWrites` entry for the would-be
+target. Same mechanism as #164 C3's account-level inclusion
+(which is already confirmed spec-aligned for revm).
 
 ### ethrex
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/ethrex/crates/vm/levm/src/execution_handlers.rs:121-154`:
+
+  * Lines 127-129: `recorder.record_touched_address(new_contract_address)`
+    — **explicit BAL touch BEFORE collision check**. Most
+    direct EIP-7928 integration of any client.
+  * Lines 131-139: `get_account_mut(new_contract_address)` +
+    `create_would_collide()` check.
+  * On collision: revert at line 133-139 — init code never
+    runs.
+  * Value transfer (line 143): only on success.
 
 ### nethermind
 
-**TBD** — verification needed.
+**Confirmed spec-aligned (2026-05-10).**
+
+`vendor/nethermind/src/Nethermind/Nethermind.Evm/Instructions/EvmInstructions.Create.cs:202-209`:
+
+  * Line 190: warm-up of the would-be target via EIP-2929
+    machinery.
+  * Line 204: `state.IsNonZeroAccount(contractAddress, out
+    bool accountExists)` — reads nonce/code synchronously
+    via the world state (which routes the read through
+    `TracedAccessWorldState` for BAL recording).
+  * On collision: line 206 — gas refunded, stack pushed zero,
+    init code never runs.
+  * Value transfer (line 219): post-collision-success.
 
 ## Cross-reference table
 
 | Aspect | spec | geth | besu | erigon | nethermind | ethrex | reth/revm |
 |---|---|---|---|---|---|---|---|
-| Would-be target `T` in BAL | required (read) | TBD | TBD | TBD | TBD | TBD | TBD |
-| `T` has empty change set (no nonce/code/storage changes) | required | TBD | TBD | TBD | TBD | TBD | TBD |
-| Sender balance unchanged (value rollback) | required | TBD | TBD | TBD | TBD | TBD | TBD |
-| No leaked init-code storage writes for `T` | required | TBD | TBD | TBD | TBD | TBD | TBD |
+| Would-be target T in BAL | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| T has empty change set on collision | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Sender balance unchanged (value rollback) | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| No leaked init-code storage writes for T | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Recording mechanism | explicit AddAddressToAccessList | explicit addTouchedAccount | explicit MarkAddressAccess | implicit via TracedAccessWorldState | explicit record_touched_address | implicit via journal touch |
+
+**Minor architectural note**: sender-nonce increment timing varies
+on collision. geth/erigon/nethermind bump sender nonce BEFORE
+collision check (so nonce is incremented even on collision); besu/
+revm bump as part of create-account (post-check, so nonce stays
+on collision). EIP-684 doesn't mandate either — both are
+spec-compliant. Affects sender's BAL entry shape (nonceChanges
+present vs. absent for the failed-create tx) but not consensus.
 
 ## Empirical tests
 
   * **F1 — CREATE2 collision with simple bytecode.** Pre-state:
     `T = CREATE2(sender, salt, init_code)` already has code.
     Tx: contract C issues CREATE2 with same `(salt, init_code)`.
-    Expected canonical: tx succeeds at top level (CREATE returns
-    0); `T` in BAL with empty change set; sender balance
-    decreased only by gas + base CREATE costs.
+    Expected: tx succeeds at top level (CREATE returns 0); `T`
+    in BAL with empty change set; sender balance decreased only
+    by gas + base CREATE costs.
   * **F2 — CREATE2 collision with init code that would write
     storage.** Init code: `PUSH1 1; PUSH1 0; SSTORE; STOP`.
-    Expected canonical: init code never runs because collision
-    is detected first; `T` in BAL with NO storage entries.
+    Expected: init code never runs; `T` in BAL with NO storage
+    entries (rule 5-style demote not applicable — there's nothing
+    to demote because no SSTORE happened).
   * **F3 — CREATE-via-sender-nonce collision.** Reset sender
     nonce to a value where the CREATE address collides with a
     pre-existing contract. Same expected outcome shape as F1.
@@ -147,17 +192,28 @@ collision check loads the would-be target into `EvmState`.
     but no collision; verify normal-path BAL emits nonce/code
     changes for the new contract.
 
-F1 is the minimum reproducer.
-
 ## Conclusion
 
-**Drafting.** Hypothesis stub. Likely outcome: spec-aligned
-across all six clients on the read-side (collision check reads
-target's nonce/code → access-list path populates BAL), with a
-possible reth/revm deviation on the account-level inclusion
-front per the same #164 root cause.
+**Source-level verified 2026-05-10. No divergence found.**
 
-Source-code-review pass needed; the key question is whether
-each client's CREATE2 collision-check codepath calls
-`getStateObject(target)` (or equivalent) — and whether reth's
-post-hoc `EvmState` capture sees that load.
+All six clients implement EIP-684 collision detection correctly:
+
+  1. Collision-check loads the would-be target's nonce/code
+     synchronously, routing through the access-list /
+     read-list / journal-touch path that populates the BAL.
+  2. Collision is detected BEFORE init code runs — no leaked
+     storage writes from a partially-executed constructor.
+  3. Value transfer is rolled back on collision — no balance
+     entry for the failed target.
+  4. The would-be target appears in BAL with empty change
+     set, matching the spec.
+
+Critically, **revm/reth shows no deviation** here despite the
+team's initial H4 suspicion: revm's `journal.load_account()` is
+called explicitly at line 318 of `inner.rs` before the collision
+check, journaling the access into `EvmState`. The post-hoc BAL
+recorder picks it up via the empty-`BalWrites` mechanism that
+#164 already confirmed works at the account level.
+
+Empirical fixtures (F1-F4) would be confirmation rather than
+verification; source review is conclusive.
