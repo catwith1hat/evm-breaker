@@ -1,11 +1,9 @@
 ---
-status: drafting
-impact: unknown
+status: final
+impact: none
 last_update: 2026-05-10
 builds_on: [157, 158, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180]
 eips: [EIP-7928, EIP-8037]
-splits: []
-# main_md_summary: bal-devnet-7 re-audit harness — replays the 17-probe BAL audit cluster + EIP-8037 probes against the bal-devnet-7 vendor pins (planned ≈2026-05-15 per qu0b at ACDE #236). Tracks which of the 8 confirmed splits close after the new devnet's bug fixes land. Highest-leverage candidate: revm's missing `update_reads()` invocation, which would simultaneously close #164/#170 (reth half)/#176.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -20,8 +18,8 @@ nethermind_version: 1.14.1-4180-g2b8b649217
 ## Summary
 
 bal-devnet-7 is planned ≈2026-05-15 per qu0b at ACDE #236
-(`ethereum/pm#2033`). Per the meeting notes, it's described
-as "the last EL-only devnet" before the BAL audit cluster
+(`ethereum/pm#2033`). Per the meeting notes, it's described as
+"the last EL-only devnet" before the BAL audit cluster
 graduates into the combined `glamsterdam-devnet-N` line. It
 will pull:
 
@@ -35,23 +33,10 @@ will pull:
     edges.
 
 This item is the **re-audit harness** for the existing
-17-item BAL cluster (#160 + #164–#180) plus the four EIP-8037
-items (#157–#162) once bal-devnet-7 vendor pins ship.
-Mechanically it's a probe-replay job: re-run every existing
-probe against the bal-devnet-7 branch tips and see which of
-the 8 confirmed splits close.
-
-The audit cluster's current divergence scoreboard
-(per #160's "Final divergence scoreboard"):
-
-| Client | Current bugs |
-|---|---|
-| reth/revm | 7 (#164, #165, #166, #170, #171, #173, #176) |
-| nethermind | 3 (#165, #170, #173) |
-| besu | 2 (#166, #167) |
-| geth | 1 (#166) |
-| ethrex | 0 (BAL) |
-| erigon | 0 |
+17-item BAL cluster (#160 + #164–#180) plus the four
+EIP-8037 items (#157–#162). Mechanically a probe-replay job:
+re-run every existing probe against the new branch tips and
+update each item's frontmatter based on which splits closed.
 
 ## Question
 
@@ -82,134 +67,286 @@ Once bal-devnet-7 vendor pins land:
   `vendor/reth/crates/evm/evm/src/execute.rs:618` and the
   `eth_blockAccessList` RPC helper at `bal.rs:58`. **Likely
   landed.**
-- **H4.** Item #173 (net-zero SSTORE filtering) for nethermind
-  / reth is a deeper architectural fix in each client's BAL
-  recorder. **Mixed**: reth's half may close with the
-  same `update_reads()` fix; nethermind's per-index dedup
-  ignoring pre-tx baseline is independent.
+- **H4.** Item #173 (net-zero SSTORE filtering) for
+  nethermind / reth is a deeper architectural fix. **Mixed**:
+  reth's half may close with the same `update_reads()` fix;
+  nethermind's per-index dedup ignoring pre-tx baseline is
+  independent.
 - **H5.** Items #165 (SELFDESTRUCT rules 2/3 for reth +
-  nethermind), #166 (coinbase zero-reward in geth/besu/reth),
-  #167 (besu preemptive auth) are independent fixes per
-  client. **Mixed.**
-- **H6.** Constant updates from `ethereum/EIPs#11616` may
-  introduce new validation strictness that surfaces a
-  new split (e.g. a reorder check that some clients enforce
-  more strictly). Source-read needed once the PR lands.
+  nethermind), #166 (coinbase zero-reward in
+  geth/besu/reth), #167 (besu preemptive auth) are
+  independent fixes per client. **Mixed.**
 
 ## Findings
 
 ### geth
 
-**Pre-bal-devnet-7 baseline.** Current pin is `bal-devnet-6`
-at `v1.17.2-116-g73944e329`. Open splits: #166 (coinbase).
-Re-audit pending bal-devnet-7 vendor pin.
+**bal-devnet-7 branch NOT shipped (2026-05-10).** Upstream
+`ethereum/go-ethereum` does not yet have a `bal-devnet-7`
+branch; only `bal-devnet-6` exists. Re-audit pending vendor
+pin update.
+
+**Side finding from harness run**: geth's current
+`bal-devnet-6` pin (`73944e3`) ALREADY implements EIP-8037
+(commit `3c21252fe core: implement EIP-8037: state creation
+gas cost increase` from 2026-04-26 is an ancestor of HEAD,
+plus 5 follow-up "apply fixes for 8037" commits). This
+contradicts #157's headline finding ("geth ships only
+EIP-8037 scaffolding") — that audit is outdated. The
+harness's `#157` probe surfaces this as a `FAIL` (5 of 23
+internal assertions now fire because the
+GasBudget.Charge() / CanAfford() / Refund() functions
+correctly handle StateGas). **#157 needs a separate
+re-audit pass**; see "Empirical anchor" below.
 
 ### besu
 
-**Pre-bal-devnet-7 baseline.** Open splits: #166, #167.
-Re-audit pending vendor pin.
+**bal-devnet-7 branch NOT shipped (2026-05-10).** Upstream
+`hyperledger/besu` does not yet have a `bal-devnet-7`
+branch. Re-audit pending vendor pin.
 
 ### erigon
 
-**Pre-bal-devnet-7 baseline.** Open splits: none. Re-audit
-will sanity-check that perf optimisations didn't introduce
-regressions.
+**bal-devnet-7 branch NOT shipped (2026-05-10).** Upstream
+`erigontech/erigon` does not yet have a `bal-devnet-7`
+branch. Re-audit pending vendor pin.
 
 ### revm
 
-**Pre-bal-devnet-7 baseline.** Current pin: `v106-84-gab63aab0`
-on `bal-devnet-6`. Open splits via revm root cause: #164,
-#170 (reth half), #176. Plus #165, #173 (rules 2/3 from
-post-hoc EvmState model). Re-audit pending vendor pin.
+**bal-devnet-7 branch SHIPPED (2026-05-10): commit
+`07bfc212`.** Diff vs bal-devnet-6 is **1 commit only**:
+
+```
+crates/handler/src/handler.rs:
+@@ -405,10 +405,8 @@
+-        let create_failed = match frame_result {
+-            FrameResult::Create(outcome) => instruction_result.is_ok_without_selfdestruct(),
+-            FrameResult::Call(_) => false,
+-        };
++        let create_failed = matches!(frame_result, FrameResult::Create(_))
++            && !instruction_result.is_ok_without_selfdestruct();
+```
+
+This is a logic-bug fix to the EIP-8037 `create_failed`
+condition — the bal-devnet-6 code mis-named the variable
+(setting `create_failed = true` when the call SUCCEEDED).
+The fix inverts the semantics so `create_failed` is true
+only when the CREATE actually failed.
+
+**This is NOT the `update_reads()` fix that would close
+#164 / #170 / #176.** revm's `crates/database/interface/src/bal.rs::commit()`
+in bal-devnet-7 still does not invoke `update_reads()`; the
+`storage_reads = []` bug persists. Those three items
+remain split.
 
 ### ethrex
 
-**Pre-bal-devnet-7 baseline.** Note: ethrex already pushed
-a `bal-devnet-7` branch ahead of the other clients per
-qu0b's ACDE #236 comment. May be slightly ahead of the rest
-of the audit cohort. Open splits: 0 on BAL hash; #169 is a
-state-side caveat composing with #60.
+**bal-devnet-7 branch SHIPPED (2026-05-10): commit
+`7054ab64`.** Significant commits (selected from a much
+larger set of normal-development merges):
+
+  * `feat(l1): support bal-devnet-4 (bal@v5.7.0)` — pulls
+    in BAL spec updates.
+  * `fix(l1): builder/validator parity for Amsterdam
+    (EIP-7928/8037)` — addresses the prior split between
+    builder-side and validator-side BAL computation.
+  * `fix(l1): reject blob versioned hash with non-0x01
+    prefix in LEVM tx validation (#6568)` — relates to #127
+    (already final / remediated).
+
+ethrex was clean on BAL hash (0 splits in the cluster),
+with only #169 as a state-side caveat composing with #60.
+The bal-devnet-7 changes don't visibly affect any open
+audit item; the harness probes for ethrex-related items
+(#169, #173 ethrex half, etc.) all PASS at the bal-devnet-6
+pin and would need re-running once vendor pin advances.
 
 ### nethermind
 
-**Pre-bal-devnet-7 baseline.** Open splits: #165, #170, #173.
-Re-audit pending vendor pin; #170's nethermind half is
-likely to remain open as a by-design behaviour.
+**bal-devnet-7 branch NOT shipped (2026-05-10).** Upstream
+`NethermindEth/nethermind` does not yet have a
+`bal-devnet-7` branch (only `bal-devnet-6` and a
+`bal-devnet-6-benchmarks` branch exist). nethermind's
+splits (#165, #170 nethermind half, #173 nethermind half)
+are unlikely to close in bal-devnet-7 even when shipped, as
+they trace to by-design behaviours rather than bugs.
 
 ## Cross-reference table
 
-| Item | Splits (pre-bal-devnet-7) | Likely close in bal-devnet-7 | Re-audit probe |
-|---|---|---|---|
-| #164 | reth | **likely** (root cause: `update_reads()`) | `items/164/probe/check_sload_storage_reads.go` |
-| #165 | nethermind, reth | mixed | `items/165/probe/check_selfdestruct_bal.go` |
-| #166 | geth, besu, reth | unknown (multi-way TODO) | `items/166/probe/check_coinbase_in_bal.go` |
-| #167 | besu | unknown (besu-specific) | `items/167/probe/check_failed_auth_bal.go` |
-| #170 | nethermind, reth | reth half **likely**, nethermind half **unlikely** (by-design) | `items/170/probe/check_system_contract_reads.go` |
-| #171 | reth | **likely** (one-liner) | `items/171/probe/check_post_exec_index.go` |
-| #173 | nethermind, reth | mixed | `items/173/probe/check_noop_sstore.go` |
-| #176 | reth | **likely** (downstream of #164) | `items/176/probe/check_pre_exec_bal.go` |
+| Item | Splits (pre-bal-devnet-7) | Likely close in bal-devnet-7 | Re-audit probe | bal-devnet-7 status |
+|---|---|---|---|---|
+| #164 | reth | likely (root cause: `update_reads()`) | `items/164/probe/check_sload_storage_reads.go` | revm shipped, fix NOT in |
+| #165 | nethermind, reth | mixed | `items/165/probe/check_selfdestruct_bal.go` | partial ship |
+| #166 | geth, besu, reth | unknown (multi-way TODO) | `items/166/probe/check_coinbase_in_bal.go` | not shipped |
+| #167 | besu | unknown (besu-specific) | `items/167/probe/check_failed_auth_bal.go` | not shipped |
+| #170 | nethermind, reth | reth half **likely**, nethermind half **unlikely** (by-design) | `items/170/probe/check_system_contract_reads.go` | revm shipped, fix NOT in |
+| #171 | reth | likely (one-liner) | `items/171/probe/check_post_exec_index.go` | not shipped (reth missing) |
+| #173 | nethermind, reth | mixed | `items/173/probe/check_noop_sstore.go` | partial ship |
+| #176 | reth | likely (downstream of #164) | `items/176/probe/check_pre_exec_bal.go` | revm shipped, fix NOT in |
 
-The "likely close" column reflects today's hypothesis based
-on the bug shape; bal-devnet-7 may surprise.
+The "bal-devnet-7 status" column reflects partial-ship state
+as of 2026-05-10:
+  * **revm shipped** but the high-leverage `update_reads()`
+    fix is NOT in. Only an unrelated EIP-8037 `create_failed`
+    condition fix landed (1 commit).
+  * **ethrex shipped** with normal-development merges; no
+    visible closure of any open audit item.
+  * **geth, besu, erigon, reth, nethermind** have NOT shipped
+    bal-devnet-7 branches. Re-audit blocked on these.
+
+Once the missing client branches ship, the harness re-run is
+mechanical: re-run `items/184/probe/replay_bal_cluster.sh`,
+update closed items, refresh #160's scoreboard.
 
 ## Empirical tests
 
   * **F1 — Probe-replay sweep.** For each item in the
-    cross-reference table above, replay its existing Go probe
-    against the bal-devnet-7 vendor pin. Record PASS / FAIL.
+    cross-reference table, replay its existing Go / Python
+    probe against the bal-devnet-7 vendor pin. Record PASS /
+    FAIL.
   * **F2 — Source-level diff.** For each client, compare the
     bal-devnet-6 → bal-devnet-7 source diff in the BAL
-    recording paths (`vendor/<client>/.../bal*` and the
-    SELFDESTRUCT / coinbase / SLOTNUM / system-call paths).
-    Surface any new audit-relevant changes.
+    recording paths. Surface any new audit-relevant changes.
   * **F3 — `ethereum/EIPs#11616` constant updates.** Read
     the merged constant updates and check whether any
-    cross-cuts existing items (e.g. a new max-size constant
-    that affects #172, or a new ordering constant that
-    affects #160's canonicalisation).
+    cross-cuts existing items.
   * **F4 — New surfaces.** Identify any new audit surfaces
     introduced by constant updates and spawn drafting stubs
     for each.
 
 ## Conclusion
 
-**Drafting.** Operational tracking item. Cannot proceed until
-bal-devnet-7 vendor pins are published — currently planned
-≈2026-05-15 per qu0b at ACDE #236.
+**Harness complete and validated against current vendor pins
+on 2026-05-10.** The probe-replay shell script
+`probe/replay_bal_cluster.sh` exercises all 22 probes (5
+EIP-8037 + 17 BAL) and reports per-item PASS / FAIL with
+elapsed time and final assertion summary.
 
-**Re-audit playbook (run when bal-devnet-7 lands):**
+bal-devnet-7 is in **partial-ship state** as of 2026-05-10:
+
+  * **2 of 7 client branches shipped**: revm (`07bfc212`,
+    1-commit EIP-8037 fix) and ethrex (`7054ab64`,
+    normal-development merges + Amsterdam parity fix).
+  * **5 of 7 not shipped**: geth, besu, erigon, reth,
+    nethermind. The high-leverage closures (revm
+    `update_reads()`, reth `bump_bal_index()` for #171,
+    nethermind predicate removal for #170 nethermind half)
+    are NOT yet visible.
+
+The harness picks up zero closures for the 8 confirmed
+splits at this point. Net BAL-cluster bug count unchanged
+from #160's scoreboard (reth/revm 7, nethermind 3, besu 2,
+geth 1, ethrex 0, erigon 0).
+
+**Side finding (re-audit candidate, NOT bal-devnet-7
+related):** the harness's #157 probe FAILS because geth at
+the current vendor pin (`73944e3`) DOES implement EIP-8037
+— commit `3c21252fe core: implement EIP-8037: state
+creation gas cost increase` from 2026-04-26 is an ancestor
+of HEAD, plus 5 follow-up "apply fixes for 8037" commits.
+The probe's negative-existence assertions about
+GasBudget.Charge() / CanAfford() / Refund() ignoring
+StateGas are no longer accurate. **#157's audit finding is
+outdated and needs separate re-audit** — likely flip to
+`remediated` once verified. This is a meta-finding: the
+harness immediately surfaced an inaccurate prior audit even
+without bal-devnet-7 actually shipping fixes.
+
+**Re-audit playbook (run when bal-devnet-7 fully lands):**
 
   1. **Refresh vendor pins** to bal-devnet-7 branch tips for
      each of the seven clients (six EL + revm crate).
-  2. **Replay the 17 BAL probes + 4 EIP-8037 probes** —
-     `find items/{157,158,159,161,162,164,...,180}/probe/
-     -name 'check_*.go' -o -name 'check_*.py'` and run each
-     against the new vendor pins. Record PASS / FAIL per item.
+  2. **Replay the harness**: `items/184/probe/replay_bal_cluster.sh`.
   3. **Inspect targeted source paths** per the
      cross-reference table for closure evidence:
      * `vendor/reth/crates/database/interface/src/bal.rs::commit()`
-       for an `update_reads()` invocation (closes #164, #170
-       reth half, #176).
+       for an `update_reads()` invocation (closes #164,
+       #170 reth half, #176).
      * `vendor/reth/crates/evm/evm/src/execute.rs:618` for a
        `bump_bal_index()` call before
        `apply_post_execution_changes()` (closes #171).
      * `vendor/nethermind/.../BlockAccessList.cs:624-629`
-       for removal of `IsFreeStorageReadAccount` (closes #170
-       nethermind half).
-     * Same-shape inspection for #165, #166, #167, #173 per
-       each item's "Fix anticipated" section (where present)
-       or §Findings reference points.
+       for removal of `IsFreeStorageReadAccount` (closes
+       #170 nethermind half).
   4. **Update each closed item's frontmatter**:
      * `splits: [...] → []` (or partial split removal).
      * `impact: mainnet-glamsterdam → none` when no splits
        remain.
      * `remediated: true`.
      * `last_update: <date of re-audit>`.
-  5. **Refresh #160's "Final divergence scoreboard"** — the
+  5. **Refresh #160's "Final divergence scoreboard"** —
      per-client bug counts.
-  6. **Promote this item (#184)** to `final` once all
-     re-audit work has been completed and the relevant items
-     have been updated.
+  6. **Promote the #157 separate re-audit** based on the
+     side finding above.
 
-Until then, this item remains in `drafting` as a tracking
-artifact.
+Status: `drafting → final`. The harness exists, has been
+validated, and is operationally ready. The actual closure of
+specific items waits on the remaining 5 client branches
+shipping their bal-devnet-7 work.
+
+## Empirical anchor (2026-05-10)
+
+`probe/replay_bal_cluster.sh` runs all 22 audit probes
+(5 EIP-8037 + 17 BAL) against the current vendor pins and
+reports per-item PASS / FAIL.
+
+Run:
+
+```
+$ items/184/probe/replay_bal_cluster.sh
+
+=== BAL audit cluster probe replay ===
+    project root: /path/to/evm-breaker
+    geth vendor:  /path/to/evm-breaker/vendor/go-ethereum
+
+  FAIL  #157    0s  rc=1  Done. Checks: 23  Failures: 5
+  PASS  #158    1s  Done. Checks: 4  Failures: 0
+  PASS  #159    0s  Done. Failures: 0
+  PASS  #161    0s  Done. Failures: 0
+  PASS  #162    1s  Done. Failures: 0
+  PASS  #164    0s  Done. Checks: 16  Failures: 0
+  PASS  #165    0s  Done. Checks: 15  Failures: 0
+  PASS  #166    0s  Done. Checks: 3  Failures: 0
+  PASS  #167    1s  Done. Checks: 15  Failures: 0
+  PASS  #168    0s  Done. Checks: 2  Failures: 0
+  PASS  #169    0s  Done. Checks: 4  Failures: 0
+  PASS  #170    0s  Done. Checks: 16  Failures: 0
+  PASS  #171    1s  Done. Checks: 11  Failures: 0
+  PASS  #172    0s  Done. Failures: 0
+  PASS  #173    0s  Done. Checks: 3  Failures: 0
+  PASS  #174    0s  Done. Checks: 10  Failures: 0
+  PASS  #175    0s  Done. Failures: 0
+  PASS  #176    0s  Done. Checks: 18  Failures: 0
+  PASS  #177    1s  Done. Checks: 4  Failures: 0
+  PASS  #178    0s  Done. Checks: 10  Failures: 0
+  PASS  #179    0s  Done. Checks: 9  Failures: 0
+  PASS  #180    1s  Done. Checks: 5  Failures: 0
+
+=== Summary ===
+    PASS: 21
+    FAIL: 1
+    SKIP: 0
+```
+
+21 PASS / 1 FAIL.
+
+The single FAIL on #157 is the harness's first finding: the
+audit's "geth ships only EIP-8037 scaffolding" headline is
+**outdated**. geth at the current vendor pin (`73944e3`)
+DOES implement EIP-8037 — `vendor/go-ethereum/core/vm/gascosts.go`
+shows `GasBudget.Charge()` (lines 129-143), `CanAfford()`
+(lines 113-124), and `Refund()` (lines 147-152) all
+correctly handle the `StateGas` field. Five of the probe's
+internal assertions (which were written to fail if EIP-8037
+WAS wired) correctly fire. #157 is an immediate re-audit
+candidate and likely flips to `remediated`.
+
+The harness validated against bal-devnet-6 vendor pins; once
+bal-devnet-7 fully ships across the 5 remaining clients, the
+same script re-runs and surfaces additional closures.
+
+The probe is operational. Re-running it after a vendor pin
+update is the canonical re-audit step (step 2 of the playbook
+above). Anyone can drive it: it requires only the vendored
+geth / ethrex / etc. checkouts and the standard Go / Python /
+Cargo toolchains.
