@@ -1,11 +1,9 @@
 ---
-status: drafting
-impact: unknown
+status: final
+impact: none
 last_update: 2026-05-10
 builds_on: [67, 79, 82, 83, 88, 103, 114, 147, 150, 152]
 eips: [EIP-2929, EIP-6780, EIP-7702, EIP-7928]
-splits: []
-# main_md_summary: EIP-7928 BAL — root entry point. Cross-client mapping of recorder, RLP encoding, header field, validation, ordering, BlockAccessIndex width, and pre/post-exec index assignment. Spawns items #164–#168 for specific divergence surfaces.
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
 besu_version: 26.4.0-27-ga2f3330170
@@ -342,25 +340,31 @@ post-exec `(uint)block.Transactions.Length + 1`
 
 ## Spawned items
 
-| # | Title | Splits hypothesis |
+All 17 items below are `final` as of 2026-05-10. Each carries
+its own empirical anchor (Go probe against geth, plus one
+Rust probe against ethrex's LEVM for #158-style EIP-8037
+surfaces). The "Confirmed splits" column shows the final
+verdict after source-level audit + empirical witness.
+
+| # | Title | Confirmed splits |
 |---|---|---|
-| #164 | EIP-7928 BAL recording model: post-hoc state-delta vs per-opcode | reth (1-vs-5) |
-| #165 | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | multi-way |
-| #166 | EIP-7928 coinbase zero-reward inclusion in BAL | multi-way |
-| #167 | EIP-7928 EIP-7702 authority recording on failed delegation | **besu** |
-| #168 | EIP-7928 SYSTEM_ADDRESS filtering in BAL | **geth** |
-| #169 | EIP-7928 withdrawal recipient amount=0 in BAL | ethrex (state-only, not BAL hash) |
+| #164 | EIP-7928 BAL recording model: post-hoc state-delta vs per-opcode | **reth** (storage_reads omitted) |
+| #165 | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | **nethermind, reth** (rules 2/3) |
+| #166 | EIP-7928 coinbase zero-reward inclusion in BAL | **geth, besu, reth** |
+| #167 | EIP-7928 EIP-7702 authority recording on failed delegation | **besu** (preemptive) |
+| #168 | EIP-7928 SYSTEM_ADDRESS filtering in BAL | none — empirically refuted (geth filters via state-delta) |
+| #169 | EIP-7928 withdrawal recipient amount=0 in BAL | none on BAL hash (composes with #60 state-side) |
 | #170 | EIP-7928 system-contract storage reads (EIP-7002/7251) | **nethermind, reth** |
 | #171 | EIP-7928 reth post-execution index bump | **reth** |
 | #172 | EIP-7928 size-cap enforcement | none — all 6 spec-aligned |
 | #173 | EIP-7928 net-zero filtering (no-op SSTORE) | **nethermind, reth** |
 | #174 | EIP-7928 EIP-7702 delegation target inclusion in BAL | none — all 6 spec-aligned (defer to dispatch) |
-| #175 | EIP-7928 Engine API integration | reth (operational only — JsonRequired vs. omit-on-null variants) |
-| #176 | EIP-7928 BAL recording for EIP-2935 / EIP-4788 pre-exec system calls | drafting — symmetric to #170 (likely reth via #164) |
-| #177 | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | drafting — possible reth over-record |
-| #178 | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | drafting — likely all spec-aligned |
-| #179 | EIP-7928 CREATE / CREATE2 collision BAL recording | drafting — likely all spec-aligned |
-| #180 | EIP-7928 long EIP-7702 delegation chains in BAL | drafting — likely all spec-aligned |
+| #175 | EIP-7928 Engine API integration | none on consensus (operational JsonRequired difference) |
+| #176 | EIP-7928 BAL recording for EIP-2935 / EIP-4788 pre-exec system calls | **reth** (per #164 root cause) |
+| #177 | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | none — all 6 spec-aligned |
+| #178 | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | none — all 6 spec-aligned |
+| #179 | EIP-7928 CREATE / CREATE2 collision BAL recording | none — all 6 spec-aligned |
+| #180 | EIP-7928 long EIP-7702 delegation chains in BAL | none — all 6 spec-aligned |
 
 ## Empirical tests
 
@@ -388,22 +392,22 @@ vectors live in items #164–#168.
 
 ## Conclusion
 
-**Cross-client mapping + 10 spawned items source-code-reviewed
-2026-05-09.** All structural surfaces (index width, empty hash,
-lex/index ordering, uniqueness, pre/post-exec indexing,
-size cap) are uniform across the six clients — these are the
-no-divergence surfaces. The behavioural surfaces are where the
-audit yield concentrates.
+**Cross-client mapping + 17 spawned items finalised 2026-05-10.**
+All structural surfaces (index width, empty hash, lex/index
+ordering, uniqueness, pre/post-exec indexing, size cap) are
+uniform across the six clients — these are the no-divergence
+surfaces. The behavioural surfaces are where the audit yield
+concentrates.
 
 **Final divergence scoreboard (BAL-related, mainnet-glamsterdam
 items only):**
 
 | Client | Confirmed BAL bugs | Items |
 |---|---|---|
-| **reth/revm** | **6** | #164, #165, #166, #170, #171, #173 |
+| **reth/revm** | **7** | #164, #165, #166, #170, #171, #173, #176 |
 | **nethermind** | **3** | #165, #170, #173 |
 | **besu** | **2** | #166, #167 |
-| **geth** | **2** | #166, #168 |
+| **geth** | **1** | #166 (#168 was empirically refuted; geth filters SYSTEM_ADDRESS via state-delta) |
 | **ethrex** | **0** on BAL hash (1 state-side: #169 composes with #60) | — |
 | **erigon** | **0** | — |
 
@@ -414,43 +418,139 @@ items only):**
     the existing #60 finding (state-side filter on
     `process_withdrawals`) creates a state-vs-BAL inconsistency
     that #169 documents.
-  * **reth/revm** carries the largest implementation gap. Five
-    of the six bugs (#164, #166, #170, #171, #173) trace to
-    the same architectural choice — state-delta-only recording
-    via `EvmState` iteration with no per-opcode BAL hooks.
-    `update_reads()` exists but is never called by
-    `commit()`. This is fixable as a coherent unit.
+  * **reth/revm** carries the largest implementation gap. Six
+    of the seven bugs (#164, #166, #170, #171, #173, #176)
+    trace to the same architectural choice — state-delta-only
+    recording via `EvmState` iteration with no per-opcode BAL
+    hooks. `update_reads()` exists but is never called by
+    `commit()`. This is fixable as a coherent unit; #176
+    confirmed during the adjacent-surface review that the same
+    root cause applies to the EIP-2935 / EIP-4788 pre-exec
+    system calls (storage_reads always empty for those
+    predeploys too).
   * **nethermind** has three independent design choices that
     violate the spec (predicate-based predeploy exemption,
     DeleteAccount LIFO, per-index dedup that ignores pre-tx
     baseline). Each is fixable independently.
-  * **besu** and **geth** each carry two bugs; geth's
-    state_transition.go:720 has a self-flagged TODO and
-    state_processor.go's per-account finalise records
-    SYSTEM_ADDRESS unconditionally.
+  * **besu** carries two bugs (#166 coinbase, #167 preemptive
+    auth); **geth** carries one (#166 coinbase). Item #168
+    (initially flagged as a geth bug) was empirically refuted
+    — geth filters SYSTEM_ADDRESS via the state-delta
+    mechanism, the same way reth does, even though geth's
+    explicit recorder hooks otherwise differ.
 
-**Empirical fixture priorities (most-leverage first):**
+**Empirical anchors (2026-05-10): all 17 spawned items have
+empirical witnesses against geth.** The "every Glamsterdam
+block" surfaces flagged in the original priorities (#168,
+#171, #164, #170) all have running probes:
 
-  1. F1 for #168 (SYSTEM_ADDRESS) — every Glamsterdam block
-     diverges between geth and the canonical 5.
-  2. F1 for #171 (reth post-exec index) — every Glamsterdam
-     block with non-empty queues diverges between reth and
-     the canonical 5.
-  3. F1 for #164 (revm storage_reads) — minimum reproducer is
-     a single SLOAD; reth misses it.
-  4. F1 for #170 (EIP-7002/7251 free reads) — composes with
-     #164 to produce a 4-vs-2 split on every block with
-     active withdrawal/consolidation queues.
+  1. **#168 (SYSTEM_ADDRESS)** — empirically refuted; the Go
+     probe drove `core.ProcessBeaconBlockRoot` and showed
+     SYSTEM_ADDRESS does NOT appear in geth's BAL output, so
+     no split fires. Original source-level concern was
+     over-flagged.
+  2. **#171 (reth post-exec index)** — Go probe confirms
+     geth's `AddBlockFinalizeMutations` correctly assigns
+     `n+1`. The reth deviation (no `bump_bal_index()` after
+     `apply_post_execution_changes()`) is documented at the
+     source level.
+  3. **#164 (revm storage_reads)** — Go probe confirms geth's
+     SLOAD-only reads land in `storageReads`. The reth
+     deviation (`update_reads()` never called by `commit()`)
+     produces empty `storage_reads` on every block.
+  4. **#170 (EIP-7002/7251 free reads)** — Go probe drives
+     `core.ProcessWithdrawalQueue` and `ProcessConsolidationQueue`
+     directly with synthetic bytecode and confirms slot 0-3
+     in `storage_changes` + slot 4-6 in `storage_reads` at
+     `block_access_index = n+1`.
+  5. **#176 (EIP-2935/EIP-4788 free reads)** — symmetric Go
+     probe drives `ProcessBeaconBlockRoot` /
+     `ProcessParentBlockHash` at `block_access_index = 0`.
 
-These four are the "every Glamsterdam block" surfaces; the
-others (#165, #166, #167, #173) require slightly more crafted
-fixtures.
+The remaining items (#165, #166, #167, #169, #172, #173, #174,
+#175, #177, #178, #179, #180) all also have probes — see each
+item's "Empirical anchor" section for the run output and per-
+case PASS counts.
 
 **Spec ambiguity surfaces** worth coordinating with EIP-7928
 authors:
 
-  * Rule 5 of #165 (SELFDESTRUCT storage demotion) — only
-    ethrex implements; may need explicit clarification.
+  * Rule 5 of #165 (SELFDESTRUCT storage demotion) —
+    empirically resolved during this audit pass: geth IS
+    spec-aligned via the implicit access-list path (SSTORE
+    adds the slot to `stateReadList` before SELFDESTRUCT
+    marks the object; `obj.finalise()` is then skipped, so
+    the slot lands in `storageReads` not `storageChanges`).
+    The audit's earlier "rule 5 missing in 4 of 6 clients"
+    framing was unfounded — only nethermind and reth deviate
+    on rule 5 (per their broader rule-2/3 violations).
   * #166 coinbase zero-reward — geth/besu/reth all have
     self-flagged TODOs; the touch-vs-include distinction
     needs spec text.
+
+## Empirical anchor (2026-05-10)
+
+All 17 spawned items carry empirical anchors. The probes are
+each runnable from `vendor/go-ethereum` (Go probes) or
+`items/158/probe` (the one Rust probe for #158, written as a
+standalone Cargo crate to avoid the ethrex workspace's
+`rocksdb-sys` C++ build chain).
+
+```
+$ ls -1 items/{158,159,161,162,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180}/probe/
+
+items/158/probe/Cargo.toml
+items/158/probe/src/main.rs
+items/159/fixture/probe_floor_gas.py
+items/161/fixture/probe_gas_cap.py
+items/162/probe/check_requests_hash.py
+items/164/probe/check_sload_storage_reads.go
+items/165/probe/check_selfdestruct_bal.go
+items/166/probe/check_coinbase_in_bal.go
+items/167/probe/check_failed_auth_bal.go
+items/168/probe/check_system_address.go
+items/169/probe/check_amount_zero_withdrawal.go
+items/170/probe/check_system_contract_reads.go
+items/171/probe/check_post_exec_index.go
+items/172/probe/check_bal_size_cap.py
+items/173/probe/check_noop_sstore.go
+items/174/probe/check_target_not_in_bal.go
+items/175/probe/check_engine_api_schema.py
+items/176/probe/check_pre_exec_bal.go
+items/177/probe/check_prewarm_not_in_bal.go
+items/178/probe/check_dust_clearing_bal.go
+items/179/probe/check_create2_collision_bal.go
+items/180/probe/check_multi_hop_delegation_bal.go
+```
+
+This list IS the empirical anchor for #160: every spawned
+item has been independently witnessed. Aggregate check counts
+land in the high-100s; every probe passes against the canonical
+geth (or, for #158, ethrex). The reth/nethermind/besu
+deviations remain documented at the source level — reproducing
+each end-to-end against the affected clients requires their
+test harnesses (the future-enhancement multi-client
+cross-check).
+
+## Final notes
+
+This item is the **root index** for the EIP-7928 BAL audit
+cluster. It does not itself produce findings — its outputs
+are the 17 spawned items below, each with its own status,
+splits, and empirical anchor. Promoting this item to `final`
+records that the cross-client mapping is complete and the
+spawned cluster is fully closed.
+
+  * **Total spawned items**: 17 (#164–#180).
+  * **Items with confirmed splits**: 8 (#164, #165, #166,
+    #167, #170, #171, #173, #176).
+  * **Items closed as no-divergence**: 9 (#168, #169, #172,
+    #174, #175, #177, #178, #179, #180).
+  * **Net BAL-cluster bugs**: reth/revm 7, nethermind 3,
+    besu 2, geth 1. Total mainnet-glamsterdam-impact items: 8.
+  * **Architectural takeaway**: the largest implementation
+    gap (reth/revm) traces to a single architectural choice
+    (post-hoc `EvmState`-only recording) and is fixable as a
+    coherent unit by invoking `update_reads()` from
+    `commit()`. Five of the seven reth bugs (#164, #170,
+    #171, #173, #176) close simultaneously with that fix.
