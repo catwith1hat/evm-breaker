@@ -1,7 +1,7 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
-last_update: 2026-05-09
+last_update: 2026-05-10
 builds_on: [56, 67, 88, 114, 150, 157]
 eips: [EIP-2200, EIP-6780, EIP-8037]
 go_ethereum_version: v1.17.2-116-g73944e329
@@ -243,7 +243,73 @@ geth is excluded from this item (out-of-scope per item #157,
 which already documents the geth-only EIP-8037 implementation
 gap).
 
-Status promoted from `drafting` to `source-code-reviewed`.
-Impact: `none`. Empirical F1 fixture is the next step if a
-final round of confirmation is wanted; the source-level
-verification is already strong.
+Impact: `none` (no consensus divergence — all five
+EIP-8037 implementers refund execution state gas on
+top-level failure).
+
+## Empirical anchor (2026-05-10)
+
+`probe/check_top_level_failure_state_gas` is a standalone
+Rust binary that drives ethrex's LEVM directly through two
+top-level-failure scenarios and asserts `state_gas_used ==
+0`. Ethrex's "Policy A" (commits `4166b217b` +
+`1780e4cd5`) is the cleanest explicit EIP-8037 refund
+implementation across the five in-scope clients.
+
+The probe is structurally a translation of ethrex's in-tree
+tests `test_top_level_revert_refunds_execution_state_gas()`
+and `test_top_level_halt_refunds_execution_state_gas()` at
+`vendor/ethrex/test/tests/levm/eip8037_top_level_failure_tests.rs:316,344`,
+reduced to a standalone Cargo crate whose only deps are
+`ethrex-levm`, `ethrex-common`, `ethrex-crypto`. This avoids
+the ethrex workspace's `ethrex-storage` → `rocksdb-sys`
+chain (which fails to compile in the local nix env due to
+missing C++ stdlib headers on the bare g++ search path).
+
+Two cases, both Amsterdam fork, plain CALL (no intrinsic
+state gas; any non-zero `state_gas_used` would be the
+unrefunded execution charge):
+
+| Case | Bytecode                       | Expected         |
+|---|---|---|
+| C1 | `SSTORE(0,5); REVERT(0,0)`         | not success, `state_gas_used = 0` |
+| C2 | `SSTORE(0,5); INVALID`             | not success, `state_gas_used = 0` |
+
+Run:
+
+```
+$ cd items/158/probe && cargo run --quiet
+
+=== C1: top-level REVERT after SSTORE ===
+    report.is_success() = false, state_gas_used = 0
+    PASS  transaction reverted (not success)
+    PASS  state_gas_used == 0 after top-level REVERT
+          (execution state gas refunded; intrinsic = 0 for plain CALL)
+
+=== C2: top-level INVALID (exceptional halt) after SSTORE ===
+    report.is_success() = false, state_gas_used = 0
+    PASS  transaction halted (not success)
+    PASS  state_gas_used == 0 after top-level INVALID halt
+          (execution state gas refunded)
+
+Done. Checks: 4  Failures: 0
+```
+
+4/4 PASS — ethrex's LEVM honours the EIP-8037 reservoir
+refund on both top-level REVERT and exceptional halt. The
+SSTORE charges execution state gas during the inner frame;
+the top-level failure causes that charge to be returned to
+the reservoir; `state_gas_used` (the block-accounting
+field) reflects intrinsic only — which for a plain CALL
+without EIP-7702 auth is zero.
+
+Per #158 §Findings the same refund is verified at the
+source level for besu, erigon, revm, nethermind. geth is
+out of scope per item #157 (geth ships only EIP-8037
+scaffolding at Amsterdam — `GasBudget.Charge` ignores the
+`StateGas` field). Reproducing the same assertions on the
+other four clients requires their respective test harnesses;
+future-enhancement multi-client extension.
+
+Status: `source-code-reviewed → final`. Impact: `none`.
+Item closed unless a regression is introduced.

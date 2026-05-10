@@ -1,0 +1,23 @@
+[package]
+name = "eip8037-top-level-failure-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "check_top_level_failure_state_gas"
+path = "src/main.rs"
+
+# Standalone workspace to avoid pulling in ethrex's full workspace
+# dependency tree (which forces rocksdb-sys compilation under the
+# `ethrex-storage` workspace dependency, and rocksdb-sys's C++ build
+# fails in the local nix environment due to missing stdlib.h on the
+# bare g++ search path).
+[workspace]
+
+[dependencies]
+ethrex-common  = { path = "../../../vendor/ethrex/crates/common", default-features = false }
+ethrex-crypto  = { path = "../../../vendor/ethrex/crates/common/crypto", default-features = false }
+ethrex-levm    = { path = "../../../vendor/ethrex/crates/vm/levm" }
+bytes          = "1"
+rustc-hash     = "2"
