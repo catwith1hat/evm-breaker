@@ -87,16 +87,17 @@ branch; only `bal-devnet-6` exists. Re-audit pending vendor
 pin update.
 
 **Side finding from harness run (resolved 2026-05-10)**:
-geth's current `bal-devnet-6` pin (`73944e3`) ALREADY
-implements EIP-8037 (commit `3c21252fe core: implement
-EIP-8037: state creation gas cost increase` from 2026-04-26
-is an ancestor of HEAD, plus 5 follow-up "apply fixes for
-8037" commits). This contradicted #157's prior headline
-finding ("geth ships only EIP-8037 scaffolding"). #157 was
-**re-audited and flipped to `remediated`** on 2026-05-10
-in the same session. The probe was rewritten as a
-positive-existence audit (`check_eip8037_wired.go`) and
-now passes 23/23 against the same vendor pin.
+geth on bal-devnet-6 always had EIP-8037 wired (commit
+`3c21252fe core: implement EIP-8037: state creation gas
+cost increase` from 2026-04-26 is on `bal-devnet-6`, not
+on `master`). #157's original audit was checked against
+vendor pin `efd6cdcff` which was on geth's `master`
+branch — the wrong branch. The "geth ships only
+scaffolding" finding was a wrong-branch artifact. #157 was
+**retracted** on 2026-05-10 (impact: custom-chain → none;
+splits removed). The probe was rewritten as a positive-
+existence audit (`check_eip8037_wired.go`) that passes
+23/23 against the current pin (`73944e3`, on bal-devnet-6).
 
 ### besu
 
@@ -239,19 +240,19 @@ geth 1, ethrex 0, erigon 0).
 
 **Side finding (resolved 2026-05-10, NOT bal-devnet-7
 related):** the harness's #157 probe FAILED on first run
-because geth at the current vendor pin (`73944e3`) DOES
-implement EIP-8037 — commit `3c21252fe core: implement
-EIP-8037: state creation gas cost increase` from 2026-04-26
-is an ancestor of HEAD, plus 5 follow-up "apply fixes for
-8037" commits. The probe's negative-existence assertions
-about `GasBudget.Charge() / CanAfford() / Refund()`
-ignoring `StateGas` were inaccurate. **#157 was
-re-audited and flipped to `remediated`** in the same
-session: the probe was rewritten as a positive-existence
-audit (`check_eip8037_wired.go`) that passes 23/23 against
-the same vendor pin. This is a meta-finding: the harness
-surfaced an inaccurate prior audit even without bal-devnet-7
-actually shipping fixes.
+because geth on `bal-devnet-6` ALREADY had EIP-8037 fully
+wired. The original 2026-05-08 audit had used pin
+`efd6cdcff` — which was on geth's `master` branch, where
+EIP-8037 hadn't been merged yet. The audit target should
+have been `bal-devnet-6` (where commit `3c21252fe core:
+implement EIP-8037: state creation gas cost increase`
+from 2026-04-26 lives). Wrong-branch error, not an actual
+divergence. **#157 was retracted** in the same session:
+impact `custom-chain → none`, splits `[geth] → []`. The
+probe was rewritten as a positive-existence audit
+(`check_eip8037_wired.go`) that passes 23/23. This is a
+meta-finding: the harness surfaced an audit-method error
+even without bal-devnet-7 actually shipping fixes.
 
 **Re-audit playbook (run when bal-devnet-7 fully lands):**
 

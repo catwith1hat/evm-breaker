@@ -407,7 +407,7 @@ items only):**
 | **reth/revm** | **7** | #164, #165, #166, #170, #171, #173, #176 |
 | **nethermind** | **3** | #165, #170, #173 |
 | **besu** | **2** | #166, #167 |
-| **geth** | **1** | #166 (#168 empirically refuted: geth filters SYSTEM_ADDRESS via state-delta. #157 re-audited 2026-05-10 and flipped to remediated: geth has implemented EIP-8037 fully since commit `3c21252fe` 2026-04-26) |
+| **geth** | **1** | #166 (#168 empirically refuted: geth filters SYSTEM_ADDRESS via state-delta. #157 retracted 2026-05-10 — original audit was on the wrong vendor branch (master vs bal-devnet-6); geth on bal-devnet-6 always had EIP-8037 wired) |
 | **ethrex** | **0** on BAL hash (1 state-side: #169 composes with #60) | — |
 | **erigon** | **0** | — |
 

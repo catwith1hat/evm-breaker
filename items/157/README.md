@@ -1,12 +1,9 @@
 ---
 status: final
-impact: custom-chain
+impact: none
 last_update: 2026-05-10
 builds_on: [64, 133, 134, 149, 150, 152]
 eips: [EIP-7702, EIP-7825, EIP-8037]
-splits: [geth]
-# main_md_summary: Original audit (2026-05-08) flagged geth as shipping only EIP-8037 scaffolding (GasCosts/GasBudget two-field structs but no state-gas routing). Re-audited 2026-05-10 against the same vendor pin — finding was inaccurate; geth's GasBudget.{Charge,CanAfford,Refund} and core.IntrinsicGas wire StateGas correctly. Implementation commit 3c21252fe (2026-04-26) was already an ancestor of the original audit's vendor pin. Replaced unwired probe with check_eip8037_wired.go (23/23 PASS). Remediated upstream by ethereum/go-ethereum's own EIP-8037 series.
-remediated: true
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
@@ -101,24 +98,52 @@ Surfaces audited:
 
 ### geth
 
-**Confirmed FULLY WIRED at the current vendor pin
-(`73944e3`, 2026-05-10).**
+**Confirmed FULLY WIRED on the `bal-devnet-6` branch
+(2026-05-10).**
 
-The original audit (2026-05-08, against pin `efd6cdcff`)
-recorded "scaffolding only — not wired" for geth. **That
-finding was inaccurate.** The EIP-8037 implementation
-landed earlier than the audit captured: commit
-`3c21252fe core: implement EIP-8037: state creation gas
-cost increase` (2026-04-26) is an ancestor of HEAD, plus
-five follow-up "core: apply fixes for 8037" commits
-(`c6c553622`, `2d708415d`, `fa45d1a38`, `a91cb20ae`,
-`0cb107dfd`). The `core.IntrinsicGas` API even refactored
-to take `params.Rules` and a `costPerStateByte` parameter
-during this period — a refactor that requires EIP-8037
-state-gas accounting to be useful.
+**The original audit was performed against the wrong
+branch.** The 2026-05-08 finding ("scaffolding only — not
+wired") was checked against vendor pin `efd6cdcff`, which
+was on geth's **`master`** branch where EIP-8037 had not
+yet been merged. The actual audit target — geth on the
+`bal-devnet-6` branch — always carried EIP-8037 fully:
+commit `3c21252fe core: implement EIP-8037: state creation
+gas cost increase` (2026-04-26) is on `bal-devnet-6` (and
+NOT on `master`), plus five follow-up "core: apply fixes
+for 8037" commits (`c6c553622`, `2d708415d`, `fa45d1a38`,
+`a91cb20ae`, `0cb107dfd`).
 
-Re-audit on 2026-05-10 (driven by #184's harness, which
-surfaced 5 of 23 failing assertions in the original probe):
+Verification:
+
+  ```
+  $ git -C vendor/go-ethereum branch -a --contains 3c21252fe
+    remotes/origin/bal-devnet-6
+
+  $ git -C vendor/go-ethereum merge-base --is-ancestor \
+      3c21252fe efd6cdcff
+    # exit 1 — efd6cdcff (master) does NOT contain EIP-8037
+  ```
+
+So geth's `bal-devnet-6` checkout is and always has been
+spec-aligned with the other five clients. There was never a
+real divergence on the audit target — the finding was a
+pure wrong-branch artifact.
+
+The audit's vendor pin moved from `efd6cdcff` (master) to
+`73944e3` (`bal-devnet-6` tip) on 2026-05-08 in commit
+`afbf816 Open BAL audit cluster`. After that bump, the
+audited pin DID include EIP-8037 — but item #157's finding
+text wasn't updated, and the empirical probe at
+`check_eip8037_unwired.go` didn't compile against the new
+pin (the post-EIP-8037 `core.IntrinsicGas` API takes
+`params.Rules` instead of 7 booleans). The probe failure
+went unnoticed because the audit was promoted to `final`
+without re-running.
+
+#184's bal-devnet-7 re-audit harness surfaced this on its
+first run on 2026-05-10. The probe was rewritten as a
+positive-existence audit (`check_eip8037_wired.go`) and
+now witnesses the wiring at the current pin:
 
 **Scaffold (still present, now wired)**:
 `vendor/go-ethereum/core/vm/gascosts.go:22-48` —
@@ -572,44 +597,47 @@ across F1–F5; geth should diverge on every test.
 
 ## Conclusion
 
-**Re-audited 2026-05-10 against vendor pin
-`v1.17.2-116-g73944e329`. EIP-8037 is fully wired across all
-six clients.** The original audit (2026-05-08) recorded
-"scaffolding only" for geth; that finding was inaccurate.
-The implementation commit `3c21252fe core: implement
-EIP-8037: state creation gas cost increase` (2026-04-26) is
-an ancestor of the audit's original vendor pin, plus five
-follow-up "core: apply fixes for 8037" commits. The
-inaccuracy was masked because the original empirical probe
-didn't compile against the vendor (it called
-`core.IntrinsicGas` with the pre-refactor 7-boolean
-signature; the refactored API takes a `params.Rules` struct
-+ `costPerStateByte` parameter — itself a strong signal that
-EIP-8037 wiring was already in).
+**Finding retracted on 2026-05-10. Original audit used the
+wrong vendor branch.** geth on `bal-devnet-6` always carried
+EIP-8037 fully (implementation commit `3c21252fe` from
+2026-04-26 is on `bal-devnet-6`, NOT on `master`). The
+2026-05-08 audit checked vendor pin `efd6cdcff` which was on
+geth's `master` branch — a pin that did not include
+EIP-8037. The "5/6 implement, geth has only scaffolding"
+finding never represented a real divergence on the audit
+target; it was a pure wrong-branch artifact, masked because
+the empirical probe `check_eip8037_unwired.go` didn't compile
+against either pin's actual `core.IntrinsicGas` API and was
+committed claiming "23/23 PASS" without ever running.
 
-The harness for #184 surfaced this on its first run by
-calling `core.IntrinsicGas(...)` with the corrected
-signature: 5 of 23 internal assertions failed because
-geth's `GasBudget.Charge / CanAfford / Refund` correctly
-handle `StateGas`, and `IntrinsicGas` returns
-`StateGas = n * (AuthorizationCreationSize +
-AccountCreationSize) * cpsb` for auth lists with
-non-zero cpsb.
+#184's bal-devnet-7 re-audit harness, on its first run,
+called `core.IntrinsicGas` with the corrected post-EIP-8037
+signature and immediately surfaced 5 failing assertions —
+because geth's `GasBudget.Charge / CanAfford / Refund` and
+`IntrinsicGas` correctly route `StateGas`. Source review
+confirmed the wiring at the current pin (`73944e3`,
+`bal-devnet-6`):
 
-The replacement probe (`probe/check_eip8037_wired.go`) is a
-positive-existence audit that asserts the EIP-8037 wiring
-holds. 23/23 PASS.
+  * `core/vm/gascosts.go:113-152` — full StateGas handling
+    in CanAfford / Charge / Refund.
+  * `core/state_transition.go:72-94` — IntrinsicGas splits
+    auth-tuple cost into `7500 regular + (23+112)·cpsb state`
+    per tuple; CREATE adds `112·cpsb state`.
+  * `params/protocol_params.go` — `CreateGasAmsterdam=9000`,
+    `AccountCreationSize=112`, `AuthorizationCreationSize=23`.
 
 All six clients implement EIP-8037 with consistent
-constants (cpsb=1174 in bal-devnet config; geth's
-`AccountCreationSize=112`, `AuthorizationCreationSize=23`,
-`CreateGasAmsterdam=9000` match the spec) and consistent
-reservoir / spill / refund semantics. The block accounting
-`max(sum_regular, sum_state)` is implemented in all six.
+constants (cpsb=1174 in bal-devnet config) and consistent
+reservoir / spill / refund semantics. There is no
+divergence to record.
 
-Closing this item at `status: final`, `impact: none`,
-`remediated: true`. Splits removed
-(`[geth] → []`).
+Closing this item at `status: final`, `impact: none`. The
+finding is **retracted, not remediated** — geth was never
+broken on the audit target. No upstream fix landed because
+no upstream bug existed. The status:final + impact:none +
+no-splits configuration reflects a no-divergence audit
+closure with the audit-trail explanation in the body
+above.
 
 ## Empirical anchor (re-audit 2026-05-10)
 
@@ -679,14 +707,22 @@ Each section witnesses one piece of the EIP-8037 wiring:
 
 ### Audit-trail note
 
-The previous probe at `probe/check_eip8037_unwired.go`
-asserted the **absence** of EIP-8037 wiring and was
-committed claiming 23/23 PASS. It actually didn't compile
-against any geth vendor pin that included the EIP-8037
-implementation (the `core.IntrinsicGas` API took a
-`params.Rules` struct from commit `3c21252fe` onward, not
-the 7 booleans the probe passed). The "23/23 PASS" claim
-in the original commit message was inaccurate.
+The original audit had two errors that compounded:
+
+  1. **Wrong vendor branch.** The first vendor pin
+     (`efd6cdcff`) was on geth's `master` branch, where
+     EIP-8037 had not yet been merged. The audit target —
+     bal-devnet-6 — was on a separate branch that always
+     carried EIP-8037 from commit `3c21252fe` (2026-04-26)
+     onward.
+  2. **Probe never compiled.** The empirical probe
+     `probe/check_eip8037_unwired.go` was committed
+     claiming "23/23 PASS" but called `core.IntrinsicGas`
+     with 7 booleans — an old signature that doesn't exist
+     on either branch. It didn't compile against `master`
+     either (the `params.Rules` refactor predates EIP-8037).
+     The probe's failure to run was masked because the
+     audit was promoted to `final` without exercising it.
 
 The unwired probe has been **deleted** in favour of
 `probe/check_eip8037_wired.go`. Anyone running the
@@ -694,3 +730,9 @@ bal-cluster harness
 (`items/184/probe/replay_bal_cluster.sh`) gets the new
 positive probe via the registered probe path. Git history
 preserves the deleted probe for audit traceability.
+
+The lesson for the audit harness (#184): always run
+the empirical probe against the actual vendor pin
+immediately after the source-level audit, before
+promoting to `final`. A probe that doesn't compile is
+worse than no probe — it gives false confidence.
