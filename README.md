@@ -59,6 +59,7 @@ Every item in the audit (whether or not it produced a divergence): [ITEM_TOC.md]
 | [#15](items/015/) | ethrex BLS12-381 `from_uncompressed` misinterpreted byte[0]=0x40 as the infinity flag, returning the identity point instead of rejecting coords ≥ p (5-vs-1; fixed upstream in ethrex 28f3e58677) | ethrex (1-vs-5) | Active — anyone |
 | [#163](items/163/) | ethrex `restore_cache_state` omitted `exists` flag; reverted tx that touched a non-existent address leaked `exists=true` into the per-tx cache, causing a same-block EIP-7702 SetCode tx with that authority to apply the spurious 12500-gas refund (5-vs-1; fixed upstream in ethrex d71b53d68 / v12.0.0-rc.2) | ethrex (1-vs-5) | Active — anyone |
 | [#127](items/127/) | ethrex accepted blob versioned hash with 0x02 prefix (5-vs-1; fixed upstream in ethrex 0458d5e67) | ethrex (1-vs-5) | Active — proposer |
+| [#157](items/157/) | Original audit (2026-05-08) flagged geth as shipping only EIP-8037 scaffolding (GasCosts/GasBudget two-field structs but no state-gas routing). Re-audited 2026-05-10 against the same vendor pin — finding was inaccurate; geth's GasBudget.{Charge,CanAfford,Refund} and core.IntrinsicGas wire StateGas correctly. Implementation commit 3c21252fe (2026-04-26) was already an ancestor of the original audit's vendor pin. Replaced unwired probe with check_eip8037_wired.go (23/23 PASS). Remediated upstream by ethereum/go-ethereum's own EIP-8037 series. | geth (1-vs-5) | D — custom chain |
 
 ## Cross-cutting observations
 

@@ -1,10 +1,12 @@
 ---
 status: final
-impact: none
-remediated: true
+impact: custom-chain
 last_update: 2026-05-10
 builds_on: [64, 133, 134, 149, 150, 152]
 eips: [EIP-7702, EIP-7825, EIP-8037]
+splits: [geth]
+# main_md_summary: Original audit (2026-05-08) flagged geth as shipping only EIP-8037 scaffolding (GasCosts/GasBudget two-field structs but no state-gas routing). Re-audited 2026-05-10 against the same vendor pin — finding was inaccurate; geth's GasBudget.{Charge,CanAfford,Refund} and core.IntrinsicGas wire StateGas correctly. Implementation commit 3c21252fe (2026-04-26) was already an ancestor of the original audit's vendor pin. Replaced unwired probe with check_eip8037_wired.go (23/23 PASS). Remediated upstream by ethereum/go-ethereum's own EIP-8037 series.
+remediated: true
 go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
