@@ -16,7 +16,7 @@ Every item in the audit (whether or not it produced a divergence): [ITEM_TOC.md]
 
 ---
 
-## Active findings (as of 2026-05-09)
+## Active findings (as of 2026-05-10)
 
 | # | Finding | Split | Mainnet reach |
 |---|---|---|---|

@@ -164,7 +164,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#155](items/155/) | EOF activation versus EIP-7702 designator namespace | final |
 | [#156](items/156/) | EIP-7951 P-256 verify precompile edge cases | final |
 | [#157](items/157/) | EIP-8037 state-gas implementation completeness at Amsterdam | final |
-| [#158](items/158/) | EIP-8037 top-level revert state-gas accounting | source-code-reviewed |
+| [#158](items/158/) | EIP-8037 top-level revert state-gas accounting | final |
 | [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | final |
 | [#160](items/160/) | EIP-7928 Block Access List — root mapping & canonicalization audit | drafting |
 | [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | final |
