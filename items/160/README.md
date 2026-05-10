@@ -1,7 +1,7 @@
 ---
 status: drafting
 impact: unknown
-last_update: 2026-05-09
+last_update: 2026-05-10
 builds_on: [67, 79, 82, 83, 88, 103, 114, 147, 150, 152]
 eips: [EIP-2929, EIP-6780, EIP-7702, EIP-7928]
 splits: []
@@ -356,6 +356,11 @@ post-exec `(uint)block.Transactions.Length + 1`
 | #173 | EIP-7928 net-zero filtering (no-op SSTORE) | **nethermind, reth** |
 | #174 | EIP-7928 EIP-7702 delegation target inclusion in BAL | none — all 6 spec-aligned (defer to dispatch) |
 | #175 | EIP-7928 Engine API integration | reth (operational only — JsonRequired vs. omit-on-null variants) |
+| #176 | EIP-7928 BAL recording for EIP-2935 / EIP-4788 pre-exec system calls | drafting — symmetric to #170 (likely reth via #164) |
+| #177 | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | drafting — possible reth over-record |
+| #178 | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | drafting — likely all spec-aligned |
+| #179 | EIP-7928 CREATE / CREATE2 collision BAL recording | drafting — likely all spec-aligned |
+| #180 | EIP-7928 long EIP-7702 delegation chains in BAL | drafting — likely all spec-aligned |
 
 ## Empirical tests
 
