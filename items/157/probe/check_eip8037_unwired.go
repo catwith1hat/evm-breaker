@@ -154,8 +154,27 @@ func main() {
 		// canonical entry point; it adds `len(auth) * params.CallNewAccountGas`
 		// (= 25000 per tuple) to the regular total and returns StateGas = 0.
 		authList := []types.SetCodeAuthorization{{}, {}}
+		// IntrinsicGas signature changed to take params.Rules
+		// post-EIP-8037 implementation. Build a Rules with the
+		// flags previously passed as 4 booleans
+		// (homestead/EIP2028/Istanbul/Shanghai equivalents).
+		rules := params.Rules{
+			IsHomestead:      true,
+			IsEIP155:         true,
+			IsEIP158:         true,
+			IsByzantium:      true,
+			IsConstantinople: true,
+			IsPetersburg:     true,
+			IsIstanbul:       true,
+			IsBerlin:         true,
+			IsLondon:         true,
+			IsMerge:          true,
+			IsShanghai:       true,
+			IsCancun:         true,
+			IsPrague:         true,
+		}
 		costs, err := core.IntrinsicGas(nil, nil, authList,
-			false, true, true, true)
+			false, rules, 0)
 		check(fmt.Sprintf("IntrinsicGas returns no error (got %v)", err), err == nil)
 		check(fmt.Sprintf("RegularGas = TxGas (21000) + 2*25000 = 71000 (got %d)",
 			costs.RegularGas),
