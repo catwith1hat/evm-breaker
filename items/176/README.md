@@ -316,3 +316,37 @@ multi-client cross-check.
 
 Status: `source-code-reviewed → final`. Splits unchanged
 (`[reth]`). Impact unchanged (`mainnet-glamsterdam`).
+
+## Fix anticipated (bal-devnet-7)
+
+This item is a downstream instance of #164's root cause —
+revm's `update_reads()` at `bal/account.rs:353` exists but is
+never invoked by `BalState::commit()`. Fixing #164 closes
+this item simultaneously (and #170's reth half).
+
+bal-devnet-7 — planned ≈2026-05-15 per qu0b at ACDE #236
+(`ethereum/pm#2033`) — is described as "the last EL-only
+devnet" and will pull bal-devnet-6 fixes plus constant
+updates from `ethereum/EIPs#11616`. The reth fix is a strong
+candidate to land there. See #164's "Fix anticipated"
+section for the canonical re-audit recipe.
+
+**Re-audit specific to #176** (run after bal-devnet-7 vendor
+pin lands):
+
+  1. Update `vendor/reth` and `vendor/revm` to the
+     `bal-devnet-7` branch tips.
+  2. Re-run `probe/check_pre_exec_bal.go` against geth and
+     confirm it still passes (sanity check on the canonical
+     reference).
+  3. Run a reth-side equivalent witness — drive
+     `bal-devnet-7` reth's pre-exec system-call path on the
+     EIP-2935 / EIP-4788 predeploys; confirm storage_reads
+     now contains the SLOAD'd slots.
+  4. If yes, flip frontmatter:
+     * `splits: [reth] → []`.
+     * `impact: mainnet-glamsterdam → none`.
+     * `remediated: true`.
+
+Until that vendor refresh, this item remains in its current
+final state with the documented split.

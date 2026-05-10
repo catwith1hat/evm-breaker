@@ -1,7 +1,7 @@
 ---
 status: final
 impact: mainnet-glamsterdam
-last_update: 2026-05-09
+last_update: 2026-05-10
 builds_on: [160]
 eips: [EIP-2929, EIP-7928]
 splits: [reth]
@@ -399,3 +399,49 @@ multi-client cross-check.
 
 Status: `source-code-reviewed → final`. Splits unchanged
 (`[reth]`). Impact unchanged (`mainnet-glamsterdam`).
+
+## Fix anticipated (bal-devnet-7)
+
+This is the **root-cause item** for a three-item cluster:
+fixing #164 simultaneously closes #170 and #176 because all
+three trace to the same revm bug — `update_reads()` at
+`vendor/revm/crates/state/src/bal/account.rs:353` exists but
+is never invoked by `BalState::commit()` at
+`vendor/revm/crates/database/interface/src/bal.rs:198-212`.
+
+The fix is a single addition in `commit()` (or in the
+`update_account` flow inside it) — invoking `update_reads()`
+with the per-account read set tracked by the journal /
+EIP-2929 access-list machinery.
+
+bal-devnet-7 — planned ≈2026-05-15 per qu0b at ACDE #236
+(`ethereum/pm#2033`) — is described as "the last EL-only
+devnet" and will pull bal-devnet-6 fixes plus constant
+updates from `ethereum/EIPs#11616`. The fix for this item
+is a strong candidate to land there.
+
+**Re-audit recipe** (run after bal-devnet-7 vendor pin lands):
+
+  1. Update `vendor/reth` and `vendor/revm` to the
+     `bal-devnet-7` branch tips.
+  2. Inspect `crates/database/interface/src/bal.rs::commit()`
+     — does it now call `update_reads()` (or equivalent) on
+     each account?
+  3. If yes:
+     * flip frontmatter on #164, #170, #176:
+       - `splits: [reth] → []` (or `[nethermind]` only on
+         #170, since nethermind has an independent bug —
+         see below).
+       - `impact: mainnet-glamsterdam → none` (when no
+         splits remain).
+       - `remediated: true`.
+     * Re-run all three probes with the new vendor pin to
+       confirm the closure empirically.
+
+Note: #170 has a second deviation (nethermind's
+`IsFreeStorageReadAccount` predicate exemption) that does
+NOT close with the reth fix. #170 stays at `splits:
+[nethermind]` until nethermind also removes the predicate.
+
+Until that vendor refresh, this item remains in its current
+final state with the documented split.

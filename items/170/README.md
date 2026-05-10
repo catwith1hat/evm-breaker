@@ -1,7 +1,7 @@
 ---
 status: final
 impact: mainnet-glamsterdam
-last_update: 2026-05-09
+last_update: 2026-05-10
 builds_on: [59, 86, 90, 160, 164]
 eips: [EIP-2935, EIP-4788, EIP-7002, EIP-7251, EIP-7928]
 splits: [nethermind, reth]
@@ -336,3 +336,49 @@ client; future-enhancement multi-client cross-check.
 
 Status: `source-code-reviewed → final`. Splits unchanged
 (`[nethermind, reth]`). Impact unchanged (`mainnet-glamsterdam`).
+
+## Fix anticipated (bal-devnet-7) — partial
+
+This item has **two independent deviations**, with different
+fix paths:
+
+  * **reth/revm half** — instance of #164's root cause
+    (`update_reads()` at `bal/account.rs:353` never invoked
+    by `commit()`). Likely to close with the bal-devnet-7
+    refresh; see #164's "Fix anticipated" section for the
+    re-audit recipe.
+  * **nethermind half** — independent bug. The
+    `IsFreeStorageReadAccount` predicate at
+    `BlockAccessList.cs:624-629` is by-design behaviour —
+    nethermind explicitly suppresses slot-4+ reads on the
+    EIP-7002 / EIP-7251 predeploys as a "free reads" gas
+    optimisation. Removing this predicate is a one-liner
+    upstream change, but it's not a known target of any
+    bal-devnet-7 fix.
+
+bal-devnet-7 (planned ≈2026-05-15 per qu0b at ACDE #236)
+will likely close the reth half but leave the nethermind
+half open.
+
+**Re-audit recipe** (run after bal-devnet-7 vendor pin
+lands):
+
+  1. Update `vendor/reth`, `vendor/revm`, `vendor/nethermind`
+     to the `bal-devnet-7` branch tips (whichever land).
+  2. Re-run `probe/check_system_contract_reads.go` against
+     geth and confirm it still passes (sanity).
+  3. Inspect `vendor/reth/crates/database/interface/src/bal.rs::commit()`
+     — does it now call `update_reads()`? If yes, the reth
+     half closes.
+  4. Inspect `vendor/nethermind/src/Nethermind/Nethermind.Core/BlockAccessLists/BlockAccessList.cs:624-629`
+     — is `IsFreeStorageReadAccount` still hardcoded? If yes,
+     the nethermind half is still open.
+  5. Update frontmatter accordingly:
+     * Reth-only-fix path: `splits: [nethermind, reth] →
+       [nethermind]`.
+     * Both-fixed path: `splits: [nethermind, reth] → []`,
+       `impact: mainnet-glamsterdam → none`,
+       `remediated: true`.
+
+Until that vendor refresh, this item remains in its current
+final state with both splits documented.
