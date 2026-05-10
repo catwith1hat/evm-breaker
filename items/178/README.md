@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-10
 builds_on: [160, 165]
@@ -203,6 +203,61 @@ Both produce the same observable: the touched-empty account
 appears in `AccountChanges` with all-empty change sets per
 EIP-7928. No 5-vs-1 split.
 
-Empirical confirmation via F1 / F2 would be useful as a
-forward-looking regression check but is not required to close
-the item — source is dispositive.
+## Empirical anchor (2026-05-10)
+
+`probe/check_dust_clearing_bal.go` drives geth via
+`core.ApplyTransactionWithEVM` with two scenarios that touch an
+empty account E (zero balance, zero nonce, no code, no storage)
+without modifying it.
+
+Two cases:
+
+| Case | Bytecode                                       | Touch mechanism |
+|---|---|---|
+| C1 | `PUSH1 0…0; PUSH20 E; GAS; CALL; POP; STOP`        | Zero-value CALL to E |
+| C2 | `PUSH20 E; EXTCODESIZE; POP; STOP`                | EXTCODESIZE on E |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/178/probe/check_dust_clearing_bal.go
+
+=== C1: zero-value CALL to empty E ===
+…BAL contains 0x…beef as bare `{"address": "0x…beef"}`
+  with NO change set fields…
+    PASS  E in BAL (touched via zero-value CALL)
+    PASS  E has NO balanceChanges
+    PASS  E has NO nonceChanges
+    PASS  E has NO codeChanges/code field
+    PASS  E has NO storageChanges
+    PASS  E has NO storageReads
+
+=== C2: EXTCODESIZE on empty E ===
+…same shape — E in BAL with bare address only…
+    PASS  E in BAL (touched via EXTCODESIZE)
+    PASS  E has NO balanceChanges
+    PASS  E has NO nonceChanges
+    PASS  E has NO codeChanges/code field
+
+Done. Checks: 10  Failures: 0
+```
+
+10/10 PASS — the touched-empty account E lands in BAL with
+empty change set in both scenarios, surviving the EIP-161
+deletion that strips it from the post-tx state.
+
+Mechanism: `state/statedb.go:601`
+`stateReadList.AddAccount(E)` fires synchronously inside
+`getStateObject(E)` during the CALL / EXTCODESIZE opcode
+handler — BEFORE the EIP-161 deletion at `Finalise()` lines
+873-889 runs. The read-list survives the deletion because
+they're separate data structures.
+
+Per #178 §Findings, all six clients implement equivalent
+ordering; revm uses a different mechanism (post-hoc
+`EvmState` iteration before the database-layer deletion) but
+arrives at the same observable.
+
+Status: `source-code-reviewed → final`. Impact: `none`
+unchanged. Item closed unless a regression is introduced.

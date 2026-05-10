@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-10
 builds_on: [160, 167, 174]
@@ -227,6 +227,65 @@ target inclusion in BAL: #174 covers single-hop creation
 #180 confirms the dispatch-time one-hop limit (only first hop
 in BAL, not deeper hops).
 
-Empirical confirmation via F1 / F3 would be useful as a
-forward-looking regression check but is not required to close
-the item — source is dispositive.
+## Empirical anchor (2026-05-10)
+
+`probe/check_multi_hop_delegation_bal.go` drives geth through a
+multi-hop delegation scenario: authority A is set up via
+EIP-7702 to delegate to B; B is a contract whose bytecode is
+itself a delegation designator (`0xef0100<C>`). A user-tx then
+CALLs A.
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/180/probe/check_multi_hop_delegation_bal.go
+
+Setup:
+  A (authority)                   = 0x001d3f1e…
+  B (contract w/ delegation-shaped bytecode) = 0x…000B
+  C (target of B's bytecode)      = 0x…000C
+
+  B's bytecode: ef0100…000C  (= AddressToDelegation(C))
+
+    PASS  post-auth: A's code is a delegation designator
+    PASS  post-auth: B's code is a delegation designator
+                     pointing to C
+
+=== BAL after CALL to A (delegated to B; B-code points at C) ===
+[
+    { "address": "0x…01" (coinbase) },
+    { "address": "0x…000b" (B — delegation target) },
+    { "address": "0x001d3f1e…" (A — authority, call target) },
+    { "address": "0x65d08a…" (sender) }
+]
+
+    PASS  A (authority, call target) IS in BAL
+    PASS  B (delegation target, code source) IS in BAL
+    PASS  C (B's bytecode pattern) is NOT in BAL
+          (spec: one-hop only — C is just a byte pattern in B's code)
+
+Done. Checks: 5  Failures: 0
+```
+
+5/5 PASS — A and B both appear in the BAL; C does NOT appear
+anywhere. The CALL to A resolves to B (one hop), the EVM
+attempts to execute B's bytecode `0xef0100<C>`, which fails
+with an invalid opcode at the first byte (`0xef`). C is never
+loaded as an execution target.
+
+Mechanism: `core/vm/evm.go:701-711` `resolveCode()` carries
+the explicit comment "Note we only follow one level of
+delegation." The CALL family invokes `resolveCode(addr)` once
+per CALL; the returned code is NOT re-parsed for a second
+delegation level. C is just a byte pattern inside B's code.
+
+Per #180 §Findings, all six clients enforce one-hop only via
+either explicit (geth/ethrex/erigon/nethermind) or implicit
+(besu/revm) mechanisms.
+
+Composes with #174's single-hop dispatch witness for the
+complete picture of EIP-7702 target inclusion in BAL.
+
+Status: `source-code-reviewed → final`. Impact: `none`
+unchanged. Item closed unless a regression is introduced.

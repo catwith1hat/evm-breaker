@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-10
 builds_on: [160, 164]
@@ -215,5 +215,54 @@ in the BAL recorder — uses two completely separate fields
 (`warm_addresses` vs. `EvmState`), so the prewarming path
 cannot leak into the BAL.
 
-The empirical fixtures (F1-F4) would be confirmation rather
-than verification; source review is conclusive.
+## Empirical anchor (2026-05-10)
+
+`probe/check_prewarm_not_in_bal.go` drives geth via
+`core.ApplyTransactionWithEVM` with a type-2 (DynamicFee) tx
+whose `accessList = [(B, [0x42])]` and bytecode is `STOP`. The
+prewarm path runs at tx start; the bytecode then does nothing,
+so neither B nor slot 0x42 is touched during execution.
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/177/probe/check_prewarm_not_in_bal.go
+
+Setup:
+  sender         = 0x65D08a056c…
+  target         = 0x…c0de (bytecode = STOP)
+  prewarmed addr = 0x…beef
+  prewarmed slot = 0x42
+
+=== Tx with prewarmed access list, bytecode = STOP ===
+[
+    { "address": "0x…01" (coinbase) },
+    { "address": "0x…c0de" (target, no change set) },
+    { "address": "0x65d08a…" (sender, balance + nonce changes) }
+]
+
+    PASS  prewarmed addr (B) NOT in BAL
+          (spec: warm-only entries don't enter BAL)
+    PASS  prewarmed slot (0x42) NOT in any storageReads
+          (spec: warm-only slots don't enter BAL)
+    PASS  target (call recipient) IS in BAL
+    PASS  sender IS in BAL with nonce + balance changes
+
+Done. Checks: 4  Failures: 0
+```
+
+4/4 PASS — the BAL contains exactly:
+  * `coinbase` (block reward),
+  * `target` (call recipient — entered via the call dispatch),
+  * `sender` (nonce + balance from tx accounting).
+
+The prewarmed `B` and slot `0x42` do NOT appear, confirming
+geth's architectural separation between `s.accessList` (the
+EIP-2929 warm/cold tracker) and `s.stateReadList` (the EIP-7928
+BAL recorder). Per #177 §Findings, all six clients implement
+the same separation; the empirical witness on geth is the
+canonical anchor.
+
+Status: `source-code-reviewed → final`. Impact: `none`
+unchanged. Item closed unless a regression is introduced.

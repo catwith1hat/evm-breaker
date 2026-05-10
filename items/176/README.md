@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: mainnet-glamsterdam
 last_update: 2026-05-10
 builds_on: [160, 164, 170]
@@ -243,3 +243,76 @@ that lands, this item closes simultaneously with #164 and
 
 F1 is the minimum reproducer; F3 is the multi-client
 cross-check.
+
+## Empirical anchor (2026-05-10)
+
+`probe/check_pre_exec_bal.go` drives geth's
+`core.ProcessBeaconBlockRoot` (EIP-4788) and
+`core.ProcessParentBlockHash` (EIP-2935) directly with synthetic
+bytecode at the predeploy addresses (same shape as #170's probe).
+
+Two cases:
+
+| Case | System call                            | Expected geth BAL |
+|---|---|---|
+| C1 | `core.ProcessBeaconBlockRoot` (EIP-4788)   | predeploy in BAL; slots 0/1/2/3 in storage_changes; slots 4/5/6 in storage_reads; all `txIndex: 0` |
+| C2 | `core.ProcessParentBlockHash` (EIP-2935)   | same shape |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/176/probe/check_pre_exec_bal.go
+
+=== C1: ProcessBeaconBlockRoot (EIP-4788) ===
+[
+    {
+        "address": "0x000f3df6d732807ef1319fb7b8bb8522d0beac02",
+        "storageChanges": [
+            { "slot": "0x0", "accesses": [{"txIndex": 0, …}] },
+            { "slot": "0x1", "accesses": [{"txIndex": 0, …}] },
+            { "slot": "0x2", "accesses": [{"txIndex": 0, …}] },
+            { "slot": "0x3", "accesses": [{"txIndex": 0, …}] }
+        ],
+        "storageReads": [ "0x4", "0x5", "0x6" ]
+    }
+]
+    PASS  EIP-4788 predeploy in BAL
+    PASS  storageChanges contains slot 0
+    PASS  storageChanges contains slot 1
+    PASS  storageChanges contains slot 2
+    PASS  storageChanges contains slot 3
+    PASS  storageReads contains slot 4
+    PASS  storageReads contains slot 5
+    PASS  storageReads contains slot 6
+    PASS  storageChanges accesses tagged with txIndex 0
+          (pre-exec via AddBlockInitMutations)
+
+=== C2: ProcessParentBlockHash (EIP-2935) ===
+…same shape, EIP-2935 predeploy address…
+    PASS  EIP-2935 predeploy in BAL
+    PASS  storageChanges contains slot 0..3
+    PASS  storageReads contains slot 4..6
+    PASS  storageChanges accesses tagged with txIndex 0
+
+Done. Checks: 18  Failures: 0
+```
+
+18/18 PASS — geth's pre-exec system-call path correctly:
+
+  * Records the predeploy address in BAL.
+  * Routes SSTOREs through the recorder hook → `storage_changes`.
+  * Routes SLOADs through the recorder hook → `storage_reads`.
+  * Tags every entry with `block_access_index = 0` via
+    `AddBlockInitMutations`.
+
+This is the symmetric witness to item #170 (post-exec
+EIP-7002/7251, which used `txIndex: 1` for `n=0` preceding txs).
+
+The 5-vs-1 reth deviation (per the broader item #164 root cause)
+is documented at the source level. Reproducing it end-to-end
+against reth requires the reth test harness; future-enhancement
+multi-client cross-check.
+
+Status: `source-code-reviewed → final`. Splits unchanged
+(`[reth]`). Impact unchanged (`mainnet-glamsterdam`).

@@ -1,5 +1,5 @@
 ---
-status: source-code-reviewed
+status: final
 impact: none
 last_update: 2026-05-10
 builds_on: [160, 165]
@@ -215,5 +215,70 @@ check, journaling the access into `EvmState`. The post-hoc BAL
 recorder picks it up via the empty-`BalWrites` mechanism that
 #164 already confirmed works at the account level.
 
-Empirical fixtures (F1-F4) would be confirmation rather than
-verification; source review is conclusive.
+## Empirical anchor (2026-05-10)
+
+`probe/check_create2_collision_bal.go` drives geth via
+`core.ApplyTransactionWithEVM` with two scenarios:
+
+| Case | Setup | Expected |
+|---|---|---|
+| C1 | Pre-existing code at `T = CREATE2(caller, salt, init)` | T in BAL with empty change set; T's existing code preserved |
+| C2 | No pre-existing code at T (negative control) | T in BAL with `code` and `nonceChanges` fields |
+
+Run:
+
+```
+$ cd vendor/go-ethereum && go run \
+    ../../items/179/probe/check_create2_collision_bal.go
+
+Setup:
+  caller    = 0x…c0de (issues CREATE2)
+  salt      = 0x000…0dead
+  predicted = 0xd8e2f1f4…  (CREATE2(caller, salt, init_code))
+
+=== C1: CREATE2 collision (predicted target has pre-existing code) ===
+    pre-state: predicted address has 5 bytes of code
+…BAL contains predicted address with bare body only:
+  { "address": "0xd8e2f1f4…" }
+…
+    PASS  predicted target T in BAL
+          (spec: collision-check read should surface T)
+    PASS  T has NO new codeChanges (init code never ran)
+    PASS  T has NO new nonceChanges from the failed CREATE2
+    PASS  T has NO storageChanges (init never executed SSTORE)
+    PASS  T has NO balanceChanges (no value transfer succeeded)
+    PASS  post-state: predicted address still has its original
+          code (5 bytes pre, 5 bytes post)
+
+=== C2: successful CREATE2 (negative control, no pre-existing code) ===
+…BAL contains the new contract with code + nonceChanges…
+    PASS  newly-created contract IN BAL
+    PASS  newly-created contract HAS code field
+          (successful deploy emits codeChanges)
+    PASS  newly-created contract HAS nonceChanges
+          (EIP-161 starts new contract at nonce=1)
+
+Done. Checks: 9  Failures: 0
+```
+
+9/9 PASS:
+
+  * **C1 (collision)**: T appears in BAL with empty change set —
+    the access-list path captured the collision-check load. T's
+    pre-existing code is unchanged in state (init code never
+    ran). No leaked storage / balance / nonce changes.
+  * **C2 (success)**: T appears in BAL with `code` and
+    `nonceChanges` — confirms the negative control: the same
+    BAL recording machinery emits non-empty change sets when
+    the CREATE2 succeeds.
+
+Mechanism: at `core/vm/evm.go:554` the target is unconditionally
+added to the access list BEFORE the collision check at lines
+561-573. The access-list path populates the BAL read-list
+synchronously.
+
+Per #179 §Findings, all six clients route the collision-check
+load through equivalent access-list / journal-touch paths.
+
+Status: `source-code-reviewed → final`. Impact: `none`
+unchanged. Item closed unless a regression is introduced.
