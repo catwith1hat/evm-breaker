@@ -189,4 +189,4 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#180](items/180/) | EIP-7928 long EIP-7702 delegation chains in BAL | final |
 | [#181](items/181/) | EIP-7843 SLOTNUM opcode (0x4b) | final |
 | [#182](items/182/) | EIP-8024 DUPN / SWAPN / EXCHANGE opcodes | final |
-| [#183](items/183/) | EIP-8246 remove SELFDESTRUCT burn | drafting |
+| [#183](items/183/) | EIP-8246 remove SELFDESTRUCT burn | final |
