@@ -182,8 +182,8 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | final |
 | [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | final |
 | [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | final |
-| [#176](items/176/) | EIP-7928 BAL recording for EIP-2935 and EIP-4788 pre-exec system calls | source-code-reviewed |
-| [#177](items/177/) | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | source-code-reviewed |
-| [#178](items/178/) | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | source-code-reviewed |
-| [#179](items/179/) | EIP-7928 CREATE / CREATE2 collision BAL recording | source-code-reviewed |
-| [#180](items/180/) | EIP-7928 long EIP-7702 delegation chains in BAL | source-code-reviewed |
+| [#176](items/176/) | EIP-7928 BAL recording for EIP-2935 and EIP-4788 pre-exec system calls | final |
+| [#177](items/177/) | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | final |
+| [#178](items/178/) | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | final |
+| [#179](items/179/) | EIP-7928 CREATE / CREATE2 collision BAL recording | final |
+| [#180](items/180/) | EIP-7928 long EIP-7702 delegation chains in BAL | final |
