@@ -86,18 +86,17 @@ Once bal-devnet-7 vendor pins land:
 branch; only `bal-devnet-6` exists. Re-audit pending vendor
 pin update.
 
-**Side finding from harness run**: geth's current
-`bal-devnet-6` pin (`73944e3`) ALREADY implements EIP-8037
-(commit `3c21252fe core: implement EIP-8037: state creation
-gas cost increase` from 2026-04-26 is an ancestor of HEAD,
-plus 5 follow-up "apply fixes for 8037" commits). This
-contradicts #157's headline finding ("geth ships only
-EIP-8037 scaffolding") — that audit is outdated. The
-harness's `#157` probe surfaces this as a `FAIL` (5 of 23
-internal assertions now fire because the
-GasBudget.Charge() / CanAfford() / Refund() functions
-correctly handle StateGas). **#157 needs a separate
-re-audit pass**; see "Empirical anchor" below.
+**Side finding from harness run (resolved 2026-05-10)**:
+geth's current `bal-devnet-6` pin (`73944e3`) ALREADY
+implements EIP-8037 (commit `3c21252fe core: implement
+EIP-8037: state creation gas cost increase` from 2026-04-26
+is an ancestor of HEAD, plus 5 follow-up "apply fixes for
+8037" commits). This contradicted #157's prior headline
+finding ("geth ships only EIP-8037 scaffolding"). #157 was
+**re-audited and flipped to `remediated`** on 2026-05-10
+in the same session. The probe was rewritten as a
+positive-existence audit (`check_eip8037_wired.go`) and
+now passes 23/23 against the same vendor pin.
 
 ### besu
 
@@ -238,19 +237,21 @@ splits at this point. Net BAL-cluster bug count unchanged
 from #160's scoreboard (reth/revm 7, nethermind 3, besu 2,
 geth 1, ethrex 0, erigon 0).
 
-**Side finding (re-audit candidate, NOT bal-devnet-7
-related):** the harness's #157 probe FAILS because geth at
-the current vendor pin (`73944e3`) DOES implement EIP-8037
-— commit `3c21252fe core: implement EIP-8037: state
-creation gas cost increase` from 2026-04-26 is an ancestor
-of HEAD, plus 5 follow-up "apply fixes for 8037" commits.
-The probe's negative-existence assertions about
-GasBudget.Charge() / CanAfford() / Refund() ignoring
-StateGas are no longer accurate. **#157's audit finding is
-outdated and needs separate re-audit** — likely flip to
-`remediated` once verified. This is a meta-finding: the
-harness immediately surfaced an inaccurate prior audit even
-without bal-devnet-7 actually shipping fixes.
+**Side finding (resolved 2026-05-10, NOT bal-devnet-7
+related):** the harness's #157 probe FAILED on first run
+because geth at the current vendor pin (`73944e3`) DOES
+implement EIP-8037 — commit `3c21252fe core: implement
+EIP-8037: state creation gas cost increase` from 2026-04-26
+is an ancestor of HEAD, plus 5 follow-up "apply fixes for
+8037" commits. The probe's negative-existence assertions
+about `GasBudget.Charge() / CanAfford() / Refund()`
+ignoring `StateGas` were inaccurate. **#157 was
+re-audited and flipped to `remediated`** in the same
+session: the probe was rewritten as a positive-existence
+audit (`check_eip8037_wired.go`) that passes 23/23 against
+the same vendor pin. This is a meta-finding: the harness
+surfaced an inaccurate prior audit even without bal-devnet-7
+actually shipping fixes.
 
 **Re-audit playbook (run when bal-devnet-7 fully lands):**
 
@@ -290,7 +291,7 @@ shipping their bal-devnet-7 work.
 (5 EIP-8037 + 17 BAL) against the current vendor pins and
 reports per-item PASS / FAIL.
 
-Run:
+Run (after the #157 re-audit on 2026-05-10):
 
 ```
 $ items/184/probe/replay_bal_cluster.sh
@@ -299,7 +300,7 @@ $ items/184/probe/replay_bal_cluster.sh
     project root: /path/to/evm-breaker
     geth vendor:  /path/to/evm-breaker/vendor/go-ethereum
 
-  FAIL  #157    0s  rc=1  Done. Checks: 23  Failures: 5
+  PASS  #157    0s  Done. Checks: 23  Failures: 0
   PASS  #158    1s  Done. Checks: 4  Failures: 0
   PASS  #159    0s  Done. Failures: 0
   PASS  #161    0s  Done. Failures: 0
@@ -323,23 +324,25 @@ $ items/184/probe/replay_bal_cluster.sh
   PASS  #180    1s  Done. Checks: 5  Failures: 0
 
 === Summary ===
-    PASS: 21
-    FAIL: 1
+    PASS: 22
+    FAIL: 0
     SKIP: 0
 ```
 
-21 PASS / 1 FAIL.
+22 PASS / 0 FAIL.
 
-The single FAIL on #157 is the harness's first finding: the
-audit's "geth ships only EIP-8037 scaffolding" headline is
-**outdated**. geth at the current vendor pin (`73944e3`)
-DOES implement EIP-8037 — `vendor/go-ethereum/core/vm/gascosts.go`
-shows `GasBudget.Charge()` (lines 129-143), `CanAfford()`
-(lines 113-124), and `Refund()` (lines 147-152) all
-correctly handle the `StateGas` field. Five of the probe's
-internal assertions (which were written to fail if EIP-8037
-WAS wired) correctly fire. #157 is an immediate re-audit
-candidate and likely flips to `remediated`.
+The first run on 2026-05-10 surfaced 1 FAIL on #157 — the
+audit's "geth ships only EIP-8037 scaffolding" headline was
+**outdated** because geth at the current vendor pin
+(`73944e3`) DOES implement EIP-8037. The fix was a
+same-session re-audit: the probe was rewritten as a
+positive-existence audit (`check_eip8037_wired.go`),
+geth's wiring was confirmed source-level
+(`vendor/go-ethereum/core/vm/gascosts.go`,
+`core/state_transition.go:72-94`), and #157 was flipped to
+`remediated` with `splits: [geth] → []` and `impact:
+custom-chain → none`. The harness now reads 22/22 PASS
+against the same vendor pin.
 
 The harness validated against bal-devnet-6 vendor pins; once
 bal-devnet-7 fully ships across the 5 remaining clients, the

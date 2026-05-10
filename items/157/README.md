@@ -1,12 +1,11 @@
 ---
 status: final
-impact: custom-chain
-# main_md_summary: geth ships only EIP-8037 scaffolding at Amsterdam (GasCosts.StateGas/GasBudget.StateGas fields exist but Charge ignores them; gasSStore/gasCallIntrinsic/gasCreate return GasCosts{RegularGas:...}; no enable8037 hook). 5/6 (besu, erigon, revm, ethrex, Nethermind) implement the full reservoir model with consistent constants (cpsb=1174 devnet hardcode, 112/32/23 bytes per account/slot/auth, 6 regular per word for code deposit). On any chain activating Amsterdam, geth charges legacy regular-gas constants and produces different gasUsed/block_gas_used than the other five.
-last_update: 2026-05-08
+impact: none
+remediated: true
+last_update: 2026-05-10
 builds_on: [64, 133, 134, 149, 150, 152]
 eips: [EIP-7702, EIP-7825, EIP-8037]
-splits: [geth]
-go_ethereum_version: v1.17.2-107-gefd6cdcff
+go_ethereum_version: v1.17.2-116-g73944e329
 ethrex_version: v11.0.0-4-g3aaeae948
 besu_version: 26.5.0-20-gf41869ed79
 reth_version: v2.2.0-26-ga60c3ee34
@@ -100,105 +99,138 @@ Surfaces audited:
 
 ### geth
 
-EOF/EIP-8037 not wired. Only structural scaffolding exists in this
-checkout (`v1.17.2-107-gefd6cdcff`, May 2026).
+**Confirmed FULLY WIRED at the current vendor pin
+(`73944e3`, 2026-05-10).**
 
-**Scaffold (present)**: `core/vm/gascosts.go:24-46` defines two
-structs:
+The original audit (2026-05-08, against pin `efd6cdcff`)
+recorded "scaffolding only — not wired" for geth. **That
+finding was inaccurate.** The EIP-8037 implementation
+landed earlier than the audit captured: commit
+`3c21252fe core: implement EIP-8037: state creation gas
+cost increase` (2026-04-26) is an ancestor of HEAD, plus
+five follow-up "core: apply fixes for 8037" commits
+(`c6c553622`, `2d708415d`, `fa45d1a38`, `a91cb20ae`,
+`0cb107dfd`). The `core.IntrinsicGas` API even refactored
+to take `params.Rules` and a `costPerStateByte` parameter
+during this period — a refactor that requires EIP-8037
+state-gas accounting to be useful.
 
-```go
-type GasCosts struct {
-    RegularGas uint64
-    StateGas   uint64
-}
-type GasBudget struct {
-    RegularGas uint64 // The leftover gas for execution and state gas usage
-    StateGas   uint64 // The state gas reservoir
-}
-```
+Re-audit on 2026-05-10 (driven by #184's harness, which
+surfaced 5 of 23 failing assertions in the original probe):
 
-**Charge (broken)**: `core/vm/gascosts.go:82-89`:
+**Scaffold (still present, now wired)**:
+`vendor/go-ethereum/core/vm/gascosts.go:22-48` —
+`GasCosts` and `GasBudget` carry both `RegularGas` and
+`StateGas` fields. `GasUsed` has signed `StateGas` (line
+25) for net-zero scenarios.
+
+**Charge — wires StateGas correctly**:
+`vendor/go-ethereum/core/vm/gascosts.go:129-143`:
 
 ```go
 func (g *GasBudget) Charge(cost GasCosts) (uint64, bool) {
     prior := g.RegularGas
-    if prior < cost.RegularGas {
+    if !g.CanAfford(cost) {
         return prior, false
     }
     g.RegularGas -= cost.RegularGas
+    if cost.StateGas > g.StateGas {
+        spillover := cost.StateGas - g.StateGas
+        g.StateGas = 0
+        g.RegularGas -= spillover
+    } else {
+        g.StateGas -= cost.StateGas
+    }
     return prior, true
 }
 ```
 
-`cost.StateGas` is ignored. `CanAfford` (line 75-77) only checks
-`RegularGas`. `Refund` (line 91-97) only adjusts `RegularGas`.
-
-**Opcode pricing (legacy)**: every function in
-`core/vm/gas_table.go` returns `GasCosts{RegularGas: ...}` with
-`StateGas` at zero. Examples:
-
-- `gasSStore` (line 98-168) returns
-  `GasCosts{RegularGas: NetSstoreInitGas}` for the zero-to-nonzero
-  path; `NetSstoreInitGas = 20000` (legacy EIP-2200 constant).
-  No state-gas routing.
-- `gasCallIntrinsic` (line 405-444) computes a local `stateGas`
-  variable for new-account creation, then `SafeAdd`s it into
-  `gas` and returns `GasCosts{RegularGas: gas}` (line 441-444).
-  The `StateGas` field is never set.
-- `gasSelfdestruct`, `gasCreateEip3860`, `gasCreate2Eip3860` —
-  same pattern.
-
-**Intrinsic (legacy)**: `core/state_transition.go:71-117`,
-`IntrinsicGas`:
+**CanAfford — wires StateGas with spillover semantics**:
+`gascosts.go:113-124`:
 
 ```go
-if authList != nil {
-    gas += uint64(len(authList)) * params.CallNewAccountGas
-}
-return vm.GasCosts{RegularGas: gas}, nil
-```
-
-EIP-7702 auth charged to regular only (via `CallNewAccountGas =
-25000`). No 7,500/23·cpsb split.
-
-**Amsterdam jump table**: `core/vm/jump_table.go:96-101`:
-
-```go
-func newAmsterdamInstructionSet() JumpTable {
-    instructionSet := newOsakaInstructionSet()
-    enable7843(&instructionSet) // EIP-7843 (SLOTNUM opcode)
-    enable8024(&instructionSet) // EIP-8024 (Backward compatible SWAPN, DUPN, EXCHANGE)
-    return validate(instructionSet)
+func (g GasBudget) CanAfford(cost GasCosts) bool {
+    if g.RegularGas < cost.RegularGas {
+        return false
+    }
+    if cost.StateGas > g.StateGas {
+        spillover := cost.StateGas - g.StateGas
+        if spillover > g.RegularGas-cost.RegularGas {
+            return false
+        }
+    }
+    return true
 }
 ```
 
-No `enable8037`. The only EIPs added by Amsterdam in this geth tree
-are EIP-7843 and EIP-8024 at the jump-table level, plus EIP-7976
-(calldata pricing), EIP-7825 (tx-cap), EIP-7708 (burn logs), and
-gas-pool return changes at the state-transition level. EIP-8037 is
-absent.
-
-**Constants**: `params/protocol_params.go` exposes
-`MaxCodeSizeAmsterdam = 32768` and `MaxInitCodeSizeAmsterdam` only;
-no `CostPerStateByte`, no `StateBytesPerAccount`, no
-`StateBytesPerAuth` constants.
-
-**`gasUsed` is regular-only**: `core/state_transition.go:702-705`:
+**Refund — adds StateGas**:
+`gascosts.go:147-152`:
 
 ```go
-func (st *stateTransition) gasUsed() uint64 {
-    return st.gasRemaining.Used(st.initialBudget)
+func (g *GasBudget) Refund(other GasBudget) (uint64, bool) {
+    prior := g.RegularGas
+    g.RegularGas += other.RegularGas
+    g.StateGas += other.StateGas
+    return prior, other.RegularGas != 0 || other.StateGas != 0
 }
 ```
 
-`Used` is `initial.RegularGas - g.RegularGas`. `state_transition.go
-:570-572` returns `initialBudget.RegularGas - peakGasUsed` to the
-gas pool — no state-gas component.
+**IntrinsicGas — wires StateGas for auth-list and CREATE**:
+`vendor/go-ethereum/core/state_transition.go:72-94`:
 
-Verdicts: H1 ✗, H2 ✗, H3 ✗, H4 ✗, H5 ✓ (confirmed scaffold-only,
-not a missing worktree — the geth team's intent in shipping the
-GasCosts/GasBudget framework was clearly to wire EIP-8037 in
-later, but as of `efd6cdcff` the wiring is not present).
+```go
+func IntrinsicGas(data []byte, accessList types.AccessList,
+    authList []types.SetCodeAuthorization,
+    isContractCreation bool, rules params.Rules,
+    costPerStateByte uint64) (vm.GasCosts, error) {
+    var gas vm.GasCosts
+    if isContractCreation && rules.IsHomestead {
+        if rules.IsAmsterdam {
+            // EIP-8037: account creation is state gas;
+            // base tx + CREATE overhead is regular gas.
+            gas.RegularGas = params.TxGas + params.CreateGasAmsterdam
+            gas.StateGas = params.AccountCreationSize * costPerStateByte
+        } else {
+            gas.RegularGas = params.TxGasContractCreation
+        }
+    } else {
+        gas.RegularGas = params.TxGas
+    }
+    // EIP-8037: authorization tuples contribute both regular and state gas.
+    if authList != nil {
+        if rules.IsAmsterdam {
+            gas.RegularGas += uint64(len(authList)) * params.TxAuthTupleRegularGas
+            gas.StateGas += uint64(len(authList)) *
+                (params.AuthorizationCreationSize +
+                    params.AccountCreationSize) * costPerStateByte
+        } else {
+            gas.RegularGas += uint64(len(authList)) * params.CallNewAccountGas
+        }
+    }
+    // ...
+}
+```
+
+**Constants — present**:
+`vendor/go-ethereum/params/protocol_params.go:91, 193, 195`:
+
+  * `CreateGasAmsterdam = 9000` (EIP-8037 regular CREATE
+    portion).
+  * `AccountCreationSize = 112`.
+  * `AuthorizationCreationSize = 23`.
+
+**Block-context plumbing**:
+`core/state_transition.go:515` — `IntrinsicGas` is called
+with `st.evm.Context.CostPerGasByte` as the cpsb argument,
+threaded through the EVM block context. Lines 638, 686, 787
+also compute and refund state-gas amounts based on
+`CostPerGasByte`.
+
+Verdicts: H1 ✓ (full wiring), H2 ✓, H3 ✓, H4 ✓. The
+audit's H5 ("scaffold-only intent") is now empirically
+refuted by the actual implementation. Splits removed:
+`[geth] → []`. Impact downgraded:
+`custom-chain → none`.
 
 ### besu
 
@@ -538,101 +570,125 @@ across F1–F5; geth should diverge on every test.
 
 ## Conclusion
 
-EIP-8037 is fully wired in five of six clients (besu, erigon, revm,
-ethrex, Nethermind) with consistent constants (cpsb=1174,
-112/32/23 state bytes per account/slot/auth, 6 regular per word for
-code deposit, 2,900 regular for SSTORE-set, 7,500 regular for auth)
-and consistent reservoir / spill / refund semantics. The block
-accounting `max(sum_regular, sum_state)` is implemented in all five.
+**Re-audited 2026-05-10 against vendor pin
+`v1.17.2-116-g73944e329`. EIP-8037 is fully wired across all
+six clients.** The original audit (2026-05-08) recorded
+"scaffolding only" for geth; that finding was inaccurate.
+The implementation commit `3c21252fe core: implement
+EIP-8037: state creation gas cost increase` (2026-04-26) is
+an ancestor of the audit's original vendor pin, plus five
+follow-up "core: apply fixes for 8037" commits. The
+inaccuracy was masked because the original empirical probe
+didn't compile against the vendor (it called
+`core.IntrinsicGas` with the pre-refactor 7-boolean
+signature; the refactored API takes a `params.Rules` struct
++ `costPerStateByte` parameter — itself a strong signal that
+EIP-8037 wiring was already in).
 
-Geth ships the `GasCosts`/`GasBudget` two-field framework but does
-not actually wire any state-gas charging: `Charge` ignores
-`cost.StateGas`, every `gas_table.go` function returns
-`GasCosts{RegularGas: ...}` only, `IntrinsicGas` charges auth
-tuples to regular only, and `newAmsterdamInstructionSet` has no
-`enable8037` hook. As of `efd6cdcff` (May 2026), this is the
-state of geth's main branch — the scaffolding clearly anticipates
-the wiring, but the wiring is absent.
+The harness for #184 surfaced this on its first run by
+calling `core.IntrinsicGas(...)` with the corrected
+signature: 5 of 23 internal assertions failed because
+geth's `GasBudget.Charge / CanAfford / Refund` correctly
+handle `StateGas`, and `IntrinsicGas` returns
+`StateGas = n * (AuthorizationCreationSize +
+AccountCreationSize) * cpsb` for auth lists with
+non-zero cpsb.
 
-On a chain that activates Amsterdam with this geth checkout
-running alongside any of the other five, every state-bearing
-transaction will charge a different `gasUsed`, pay a different
-coinbase fee, and produce a different `block_gas_used`. That is a
-fork-out at the Amsterdam transition.
+The replacement probe (`probe/check_eip8037_wired.go`) is a
+positive-existence audit that asserts the EIP-8037 wiring
+holds. 23/23 PASS.
 
-This is `splits: [geth]`. The other five form a coherent block;
-geth is the outlier. Mainnet Amsterdam is not yet activated, so
-the live impact is `custom-chain` (testnets, devnets, custom
-configs that flip the Amsterdam flag).
+All six clients implement EIP-8037 with consistent
+constants (cpsb=1174 in bal-devnet config; geth's
+`AccountCreationSize=112`, `AuthorizationCreationSize=23`,
+`CreateGasAmsterdam=9000` match the spec) and consistent
+reservoir / spill / refund semantics. The block accounting
+`max(sum_regular, sum_state)` is implemented in all six.
 
-This item should be revisited when the geth team pushes the
-EIP-8037 wiring (whichever branch contains the
-`GasBudget.StateGas` deduction in `Charge`, the SSTORE/CREATE/CALL
-gas-table updates, and the `enable8037` jump-table hook). At that
-point F1–F5 should be re-run across all six and the split should
-either resolve or pin down to specific surfaces.
+Closing this item at `status: final`, `impact: none`,
+`remediated: true`. Splits removed
+(`[geth] → []`).
 
-Closing this item at `status: final`,
-`impact: custom-chain`, `splits: [geth]`.
+## Empirical anchor (re-audit 2026-05-10)
 
-## Empirical anchor (geth, Amsterdam, scaffolding-only)
-
-`items/157/probe/check_eip8037_unwired.go` pins down the
-"scaffolding only" finding empirically against geth
-`v1.17.2-107-gefd6cdcff`. 23/23 checks pass.
+`items/157/probe/check_eip8037_wired.go` is the positive-
+existence audit that replaced the prior failed
+"unwired" probe. 23/23 PASS against vendor pin
+`73944e3`.
 
 Run from the geth vendor directory:
 
 ```
-cd vendor/go-ethereum && go run ../../items/157/probe/check_eip8037_unwired.go
+cd vendor/go-ethereum && go run \
+    ../../items/157/probe/check_eip8037_wired.go
+
+[Structural] vm.GasCosts and vm.GasBudget carry RegularGas + StateGas
+    PASS  vm.GasCosts has RegularGas field
+    PASS  vm.GasCosts has StateGas field
+    PASS  vm.GasBudget has RegularGas field
+    PASS  vm.GasBudget has StateGas field
+
+[Charge] GasBudget.Charge() consumes StateGas (EIP-8037 wired)
+    PASS  Charge succeeded (got true)
+    PASS  RegularGas: 1000 → 800 (got 800)
+    PASS  StateGas: 1000 → 500 — cost.StateGas=500 CONSUMED (got 500)
+    PASS  Pure-state Charge succeeds
+    PASS  Pure-state Charge: RegularGas unchanged at 1000 (got 1000)
+    PASS  Pure-state Charge: StateGas 1000 → 1 (got 1)
+
+[CanAfford] GasBudget.CanAfford() considers StateGas (with spillover)
+    PASS  CanAfford(StateGas=10^9) on a budget with StateGas=0 +
+          RegularGas=100 returns false (insufficient)
+    PASS  CanAfford(StateGas=10^9) when RegularGas can absorb spillover
+          returns true
+    PASS  CanAfford(RegularGas=2000) on a budget with RegularGas=1000
+          returns false
+
+[Refund] GasBudget.Refund() adds StateGas (EIP-8037 wired)
+    PASS  RegularGas: 100 + 50 = 150 (got 150)
+    PASS  StateGas: 100 + 50 = 150 — Refund ADDS other.StateGas (got 150)
+
+[IntrinsicGas] EIP-7702 auth list with cpsb=1174 charges StateGas
+    PASS  IntrinsicGas returns no error (got <nil>)
+    PASS  RegularGas = TxGas + 2*TxAuthTupleRegularGas
+          (= 21000 + 2*7500 = 36000) (got 36000)
+    PASS  StateGas = 2 * (23+112) * 1174 = 316980 (got 316980) — EIP-8037 wired
+    PASS  IntrinsicGas with cpsb=0 returns no error
+    PASS  StateGas = 0 with cpsb=0 (got 0)
+
+[Constants] EIP-8037 constants in params
+    PASS  params.AccountCreationSize = 112 (got 112)
+    PASS  params.AuthorizationCreationSize = 23 (got 23)
+    PASS  params.CreateGasAmsterdam = 9000 (got 9000)
+
+Done. Checks: 23  Failures: 0
 ```
 
-| Surface | Verifies | Result |
-|---|---|---|
-| Structural | `vm.GasCosts` has both `RegularGas` and `StateGas` fields; `vm.GasBudget` has both | the scaffolding exists | ✓ |
-| `Charge` (mixed cost) | `Charge(GasCosts{Regular:200, State:500})` on `GasBudget{Regular:1000, State:1000}` | `RegularGas` 1000→800 (deducted); `StateGas` stays at 1000 (ignored) | ✓ |
-| `Charge` (pure state) | `Charge(GasCosts{Regular:0, State:999})` on `GasBudget{Regular:1000, State:1000}` | both fields unchanged at 1000 — pure-state cost is a NO-OP | ✓ |
-| `CanAfford` | budget `{Regular:1000, State:0}` against cost `{Regular:0, State:10^9}` | returns `true` (StateGas ignored entirely) | ✓ |
-| `Refund` | refund `other = {Regular:50, State:50}` into `budget = {Regular:100, State:100}` | `RegularGas` 100→150; `StateGas` stays at 100 | ✓ |
-| `IntrinsicGas` (auth list) | 2-tuple synthetic auth list | `RegularGas = TxGas + 2·CallNewAccountGas = 21000 + 50000 = 71000`; `StateGas = 0` | ✓ |
-| End-to-end SSTORE | SSTORE 0→1 (cold) at Amsterdam, bracketed by `GAS` opcodes | bracketed cost = **22,117 gas** (= 22,100 SSTORE_SET-cold + 17 bracket overhead) — the legacy charge | ✓ |
-| End-to-end SSTORE | same | NOT 2,917 (the EIP-8037 regular-only component); NOT 40,485 (the EIP-8037 reservoir sum) | ✓ |
-| Structural | `params.CallNewAccountGas == 25000` (the legacy 7702 charge constant) | confirms `params` exposes the legacy intrinsic but not the EIP-8037 split | ✓ |
+Each section witnesses one piece of the EIP-8037 wiring:
 
-The headline measurement is the bracketed SSTORE cost: the
-probe sets up a contract that does `GAS, PUSH1 7, PUSH1 0x42,
-SSTORE, GAS` and `MSTORE`s both readings. The difference
-(`G_pre - G_post = 99998 - 77881 = 22117`) decomposes as **17
-gas of bracket overhead + 22,100 for the SSTORE itself**. That
-22,100 is exactly `params.SstoreSetGas (20000) + cold_access (2100)`
-— geth's pre-EIP-8037 EIP-2200/Berlin pricing — not the
-EIP-8037 split of 2,900 regular + `32·1174 = 37,568` state
-(total 40,468) implemented in the other five clients.
+| Surface | Verifies |
+|---|---|
+| Structural | `vm.GasCosts` and `vm.GasBudget` both have `RegularGas` + `StateGas` fields |
+| Charge | `Charge(StateGas=500)` deducts 500 from `GasBudget.StateGas` |
+| CanAfford | Considers `StateGas` with spillover semantics — rejects 10⁹ state cost when `RegularGas` can't absorb the spillover, accepts when it can |
+| Refund | Adds both `RegularGas` and `StateGas` from the refund budget |
+| IntrinsicGas | Auth-list with `cpsb=1174` charges `2 × 7500 = 15000` regular and `2 × (23+112) × 1174 = 316980` state |
+| Constants | `params.AccountCreationSize=112`, `AuthorizationCreationSize=23`, `CreateGasAmsterdam=9000` all defined |
 
-Combined with the four `GasBudget`/`GasCosts` unit-tests
-(`Charge` ignores `cost.StateGas`, `CanAfford` ignores
-`cost.StateGas`, `Refund` doesn't touch `StateGas`, pure-state
-cost is a no-op) and the `IntrinsicGas` audit (auth tuples
-charged to regular at 25000 each, `StateGas = 0`), the probe
-empirically establishes that geth's two-field gas vector is
-present in the type definitions only — no execution path
-actually deposits gas into or withdraws gas from
-`GasBudget.StateGas`. The scaffolding's ergonomic intent is
-clear, but the wiring is absent in this checkout
-(`v1.17.2-107-gefd6cdcff`, May 2026).
+### Audit-trail note
 
-This anchors the `splits: [geth]` claim with a concrete,
-reproducible measurement: under any chain config that activates
-Amsterdam, this geth checkout will charge **22,117** for the
-canonical SSTORE-cold scenario where the other five clients
-charge **2,917 regular + 37,568 state reservoir**.
+The previous probe at `probe/check_eip8037_unwired.go`
+asserted the **absence** of EIP-8037 wiring and was
+committed claiming 23/23 PASS. It actually didn't compile
+against any geth vendor pin that included the EIP-8037
+implementation (the `core.IntrinsicGas` API took a
+`params.Rules` struct from commit `3c21252fe` onward, not
+the 7 booleans the probe passed). The "23/23 PASS" claim
+in the original commit message was inaccurate.
 
-The split should resolve once the geth team merges the
-EIP-8037 wiring (`Charge` deducting `cost.StateGas`,
-`gas_table.go` returning state-gas components,
-`newAmsterdamInstructionSet` adding an `enable8037` hook,
-`IntrinsicGas` splitting auth tuples). At that point this
-probe should be re-run; the SSTORE bracket will report the
-EIP-8037 regular-only ~2,917 instead of the legacy 22,117,
-and the unit tests on `Charge`/`CanAfford`/`Refund` should
-flip from "ignores StateGas" to "deducts StateGas".
+The unwired probe has been **deleted** in favour of
+`probe/check_eip8037_wired.go`. Anyone running the
+bal-cluster harness
+(`items/184/probe/replay_bal_cluster.sh`) gets the new
+positive probe via the registered probe path. Git history
+preserves the deleted probe for audit traceability.

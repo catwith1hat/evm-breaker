@@ -28,7 +28,7 @@ GETH_VENDOR="$PROJECT_ROOT/vendor/go-ethereum"
 # the audit cluster: EIP-8037 (157, 158, 159, 161, 162) then BAL
 # (164–180).
 declare -a PROBES=(
-    "157|go|items/157/probe/check_eip8037_unwired.go"
+    "157|go|items/157/probe/check_eip8037_wired.go"
     "158|cargo|items/158/probe"
     "159|py-from-vendor|items/159/fixture/probe_floor_gas.py"
     "161|py-from-vendor|items/161/fixture/probe_gas_cap.py"
