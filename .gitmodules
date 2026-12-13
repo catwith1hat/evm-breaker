@@ -19,6 +19,9 @@
 [submodule "reth"]
 	path = vendor/reth
 	url = https://github.com/paradigmxyz/reth
+[submodule "evm2"]
+	path = vendor/evm2
+	url = https://github.com/alloy-rs/evm2
 [submodule "EIPs"]
 	path = vendor/EIPs
 	url = https://github.com/ethereum/EIPs.git
