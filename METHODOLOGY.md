@@ -14,8 +14,8 @@ human-in-the-loop pacing.
 
 Before any prompt fires, the working tree must contain:
 
-- All six client trees as siblings of this file: `vendor/revm/`, `vendor/go-ethereum/`, `vendor/erigon/`,
-  `vendor/besu/`, `vendor/nethermind/`, `vendor/ethrex/` (reth optional — revm covers the EVM core).
+- All six client trees as siblings of this file: `vendor/evm2/` (and `vendor/reth/`, replacing legacy `vendor/revm/`), `vendor/go-ethereum/`, `vendor/erigon/`,
+  `vendor/besu/`, `vendor/nethermind/`, `vendor/ethrex/`.
 - `WORKLOG.md` as the single index of items, with a `### Prioritization` section
   listing speculative items as `S<area>.<n>` (e.g. `S5.2`).
 - `AGENTS.md` describing status vocabulary, reachability classes, F-vector format,
@@ -124,7 +124,7 @@ secondary sources (blog posts, summaries, EIP text alone). Always read source.
 ### 3.3 Cross-reference table
 
 After per-client findings, summarize as a markdown table with columns =
-`Hypothesis | revm | geth | erigon | besu | nethermind | ethrex`. A glance at the
+`Hypothesis | evm2 | geth | erigon | besu | nethermind | ethrex`. A glance at the
 table should reveal which surfaces agreed and which dissented.
 
 ### 3.4 Fuzzing vectors
@@ -171,7 +171,7 @@ the divergence surface in plain language. Quote the spec where relevant.>
 
 <Summary statement: which hypotheses satisfied, which exposed divergence.>
 
-### revm
+### evm2
 <file:line + quoted code + observation>
 
 ### go-ethereum
@@ -184,7 +184,7 @@ the divergence surface in plain language. Quote the spec where relevant.>
 
 ## Cross-reference table
 
-| Hypothesis | revm | geth | erigon | besu | nethermind | ethrex |
+| Hypothesis | evm2 | geth | erigon | besu | nethermind | ethrex |
 |---|---|---|---|---|---|---|
 | H1 ... | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | ... | | | | | | |

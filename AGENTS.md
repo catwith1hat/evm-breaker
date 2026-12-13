@@ -9,7 +9,7 @@ Clients audited:
 * besu — `./vendor/besu`
 * nethermind — `./vendor/nethermind`
 * ethrex (LEVM) — `./vendor/ethrex`
-* reth / revm — `./vendor/reth`, `./vendor/revm`
+* reth / evm2 — `./vendor/reth`, `./vendor/evm2` (`reth` replaced `./vendor/revm` with `alloy-rs/evm2`; `./vendor/revm` is retained for historical reference)
 
 Reference material checked into the tree:
 
@@ -46,19 +46,22 @@ For each surface, read the corresponding code in **all six** clients and compare
      `builds_on` (list of item numbers), `eips` (list of `EIP-<n>`),
      `splits` (list of clients — required iff `impact != none`),
      `go_ethereum_version`, `ethrex_version`, `besu_version`, `reth_version`,
-     `erigon_version`, `nethermind_version`. Versions are sourced verbatim
-     from `driver/get_versions.sh`, which encodes per-client quirks
-     (erigon's build-time injection, ethrex's hotfix-branch tags,
-     nethermind's `Directory.Build.props`) that `git describe` mishandles.
+     `evm2_version` (required for items with `last_update >= 2026-12-13` or
+     using `### evm2`; omitted on legacy pre-evm2 items), `erigon_version`,
+     `nethermind_version`. Versions are sourced verbatim from
+     `driver/get_versions.sh`, which encodes per-client quirks (erigon/reth/
+     ethrex/revm release-branch tags, nethermind's `Directory.Build.props`)
+     that `git describe` mishandles.
   2. **H1**: `# <designation>: <description>`.
   3. **H2 ladder, in order**: `## Summary` → `## Question` → `## Hypotheses`
      → `## Findings` → `## Cross-reference table` → `## Empirical tests` →
      `## Mainnet reachability` (only when `impact` is `mainnet-*`; omitted
      otherwise) → `## Conclusion`.
   4. Under `## Findings`, **H3 client subsections in order**: `### geth`,
-     `### besu`, `### erigon`, `### revm`, `### ethrex`, `### nethermind`.
-     Short codebase names only — no filenames or other parenthetical detail
-     in the heading itself.
+     `### besu`, `### erigon`, `### evm2` (legacy items with
+     `last_update < 2026-12-13` may use `### revm`), `### ethrex`,
+     `### nethermind`. Short codebase names only — no filenames or other
+     parenthetical detail in the heading itself.
 - `WORKLOG.md` stub — one block per item: status + 1-line finding + line-refs + F-vector count, linking to the item README.
 
 An item is never inlined in `WORKLOG.md`. Depth goes in `items/NNN[suffix]/README.md`.
@@ -99,11 +102,13 @@ together replace the old terminal verdicts.
   Subsumes the old class-C consensus-path cases.
 - `mainnet-everyone` — mainnet-reachable by any tx sender. Subsumes the
   old class-A and class-B cases.
+- `mainnet-glamsterdam` — mainnet-reachable on canonical traffic once
+  Glamsterdam activates.
 
-When `impact ∈ {mainnet-proposer, mainnet-everyone}`, the README must
-include a `## Mainnet reachability` section justifying the classification;
-when not, the heading must be omitted entirely (presubmit enforces both
-directions).
+When `impact ∈ {mainnet-proposer, mainnet-everyone, mainnet-glamsterdam}`,
+the README must include a `## Mainnet reachability` section justifying the
+classification; when not, the heading must be omitted entirely (presubmit
+enforces both directions).
 
 When `impact != none`, the front matter must also include a YAML-comment
 line `# main_md_summary: <text>` containing a one-line summary of the
@@ -113,17 +118,18 @@ metadata-table renderer skips it; the presubmit parses it directly.
 Forbidden when `impact: none`.
 
 When `impact != none`, the front matter must include a `splits:` list
-naming the **clients** (use `reth`, not the codebase name `revm`) that
-would follow a divergent path away from correct mainnet behaviour. They
-don't all have to follow the same divergent path — just split off. So
-`splits: [besu, reth]` describes a 2-vs-4 split; `splits: [erigon]` is
-1-vs-5. Valid entries: `geth`, `besu`, `erigon`, `reth`, `ethrex`,
-`nethermind`. The field must be omitted when `impact: none`; for
-`impact: unknown` an empty list `[]` is acceptable when the splitters
-aren't yet identified. (Note that this is the only place where `reth`
-rather than `revm` is used: H3 client subsections under `## Findings`
-use `revm` because the EVM-level divergence lives in revm; `splits:`
-talks consensus, which is at the client level.)
+naming the **clients** (use `reth`, not the codebase name `evm2` or legacy
+`revm`) that would follow a divergent path away from correct mainnet
+behaviour. They don't all have to follow the same divergent path — just
+split off. So `splits: [besu, reth]` describes a 2-vs-4 split;
+`splits: [erigon]` is 1-vs-5. Valid entries: `geth`, `besu`, `erigon`,
+`reth`, `ethrex`, `nethermind`. The field must be omitted when
+`impact: none`; for `impact: unknown` an empty list `[]` is acceptable when
+the splitters aren't yet identified. (Note that this is the only place where
+`reth` rather than `evm2` is used: H3 client subsections under `## Findings`
+use `evm2` — or `revm` on pre-2026-12-13 items — because the EVM-level logic
+lives in `vendor/evm2`; `splits:` talks consensus, which is at the client
+level.)
 
 An optional `remediated: true` flag in the front matter marks an item
 whose divergence has been fixed upstream and the audit's role is closed.

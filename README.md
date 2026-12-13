@@ -2,7 +2,7 @@
 
 An autonomous audit of the Ethereum execution layer across six production clients at the Fusaka (Osaka + Fulu) hard fork, driven entirely by a large language model.
 
-**Clients audited:** geth · erigon · besu · nethermind · ethrex · revm/reth
+**Clients audited:** geth · erigon · besu · nethermind · ethrex · evm2/reth (formerly revm/reth)
 
 ---
 

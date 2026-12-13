@@ -39,6 +39,9 @@
 #       ethrex_version:
 #       besu_version:
 #       reth_version:
+#       evm2_version:                        required when last_update >= 2026-12-13
+#                                            or when ## Findings uses ### evm2;
+#                                            optional/omitted on legacy pre-evm2 items.
 #       erigon_version:
 #       nethermind_version:
 #   then ---
@@ -56,7 +59,7 @@
 #       ### geth
 #       ### besu
 #       ### erigon
-#       ### revm
+#       ### evm2                  (legacy items with last_update < 2026-12-13 may use ### revm)
 #       ### ethrex
 #       ### nethermind
 
@@ -144,7 +147,19 @@ required_h2_base=(
 reachability_heading="## Mainnet reachability"
 mainnet_impacts="mainnet-proposer mainnet-everyone mainnet-glamsterdam"
 
-required_h3=(
+# Date cutoff from which items must use evm2 (reth replaced revm with alloy-rs/evm2).
+evm2_cutoff_date="2026-12-13"
+
+required_h3_evm2=(
+    "### geth"
+    "### besu"
+    "### erigon"
+    "### evm2"
+    "### ethrex"
+    "### nethermind"
+)
+
+required_h3_legacy=(
     "### geth"
     "### besu"
     "### erigon"
@@ -222,9 +237,9 @@ check_item() {
         fi
     fi
 
-    # Track parsed impact value so we can decide whether the
-    # ## Mainnet reachability section is required.
+    # Track parsed impact and last_update values for conditional checks.
     local impact_value=""
+    local last_update_value=""
 
     if (( fm_close >= 0 )); then
         local field
@@ -248,6 +263,8 @@ check_item() {
             fi
             if [[ "$field" == "impact:" ]]; then
                 impact_value="$value"
+            elif [[ "$field" == "last_update:" ]]; then
+                last_update_value="$value"
             fi
             # Enum check.
             local allowed="${enum_values[$field]-}"
@@ -356,6 +373,31 @@ check_item() {
         done
     fi
 
+    # `evm2_version:` — required when last_update >= $evm2_cutoff_date or when
+    # ## Findings uses `### evm2`; optional/omitted on legacy pre-evm2 items.
+    local evm2_version_present=0 evm2_version_value=""
+    if (( fm_close >= 0 )); then
+        local i
+        for ((i=1; i<fm_close; i++)); do
+            if [[ "${lines[$i]}" == "evm2_version:"* ]]; then
+                evm2_version_present=1
+                if [[ "${lines[$i]}" =~ ^[^:]+:[[:space:]]*(.*)$ ]]; then
+                    evm2_version_value="${BASH_REMATCH[1]}"
+                    evm2_version_value="${evm2_version_value%"${evm2_version_value##*[![:space:]]}"}"
+                fi
+                break
+            fi
+        done
+    fi
+    local requires_evm2=0
+    if [[ -n "$last_update_value" && ! "$last_update_value" < "$evm2_cutoff_date" ]]; then
+        requires_evm2=1
+    fi
+    if (( evm2_version_present )) && [[ -z "$evm2_version_value" ]]; then
+        echo "$label: 'evm2_version:' must have a non-empty version string" >&2
+        rc=1
+    fi
+
     # Build the required H2 sequence based on impact.
     local -a required_h2
     local needs_reachability=0 a
@@ -409,9 +451,50 @@ check_item() {
                 findings_end=$i; break
             fi
         done
+
+        local has_evm2_h3=0 has_revm_h3=0 j
+        for ((j=findings_start+1; j<findings_end; j++)); do
+            if [[ "${lines[$j]}" == "### evm2" ]]; then has_evm2_h3=1; fi
+            if [[ "${lines[$j]}" == "### revm" ]]; then has_revm_h3=1; fi
+        done
+
+        if (( has_evm2_h3 && has_revm_h3 )); then
+            echo "$label: ## Findings cannot contain both '### evm2' and '### revm'" >&2
+            rc=1
+        fi
+
+        local use_evm2=0
+        if (( requires_evm2 || evm2_version_present || has_evm2_h3 )); then
+            use_evm2=1
+        fi
+
+        if (( use_evm2 && ! evm2_version_present )); then
+            if (( requires_evm2 )); then
+                echo "$label: front matter missing field 'evm2_version:' (required for last_update >= $evm2_cutoff_date)" >&2
+            else
+                echo "$label: front matter missing field 'evm2_version:' (required when using '### evm2')" >&2
+            fi
+            rc=1
+        fi
+        if (( use_evm2 && has_revm_h3 && ! has_evm2_h3 )); then
+            if (( requires_evm2 )); then
+                echo "$label: ## Findings uses legacy '### revm' but last_update >= $evm2_cutoff_date requires '### evm2'" >&2
+            else
+                echo "$label: ## Findings uses legacy '### revm' but 'evm2_version:' is set (use '### evm2')" >&2
+            fi
+            rc=1
+        fi
+
+        local -a required_h3
+        if (( use_evm2 )); then
+            required_h3=("${required_h3_evm2[@]}")
+        else
+            required_h3=("${required_h3_legacy[@]}")
+        fi
+
         local h3_from=$(( findings_start + 1 ))
         for h in "${required_h3[@]}"; do
-            local pos=-1 j
+            local pos=-1
             for ((j=h3_from; j<findings_end; j++)); do
                 if [[ "${lines[$j]}" == "$h" ]]; then
                     pos=$j; break
@@ -424,6 +507,9 @@ check_item() {
                 h3_from=$(( pos + 1 ))
             fi
         done
+    elif (( requires_evm2 && ! evm2_version_present )); then
+        echo "$label: front matter missing field 'evm2_version:' (required for last_update >= $evm2_cutoff_date)" >&2
+        rc=1
     fi
 
     return $rc

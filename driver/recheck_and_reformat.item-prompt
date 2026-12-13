@@ -1,12 +1,12 @@
 Recheck item ${ITEM}. Note that
 * We have updated the client code in the checked out directories.
-* Consider that we are now targeting the Fusaka fork (Fulu on the CL, Osaka on the EL)
+* Consider that we are targeting Prague, Fusaka (Osaka EL / Fulu CL), and Glamsterdam (Amsterdam EL / Gloas CL) surfaces
 * When analyzing code, add those code snippets and directly mention the backing file. If this is not already present.
 * For the `*_version` front-matter fields, run `driver/get_versions.sh` from
   the repo root and copy the version string it prints for each client
   verbatim — do not derive versions from `git describe` or any other
   source. The script handles the per-client quirks (build-time injection,
-  release tags on hotfix branches, props files) that ad-hoc commands miss.
+  release tags on hotfix/release branches, props files) that ad-hoc commands miss.
 
 Also update the item header to almost match the following layout. The
 front-matter block goes at the very top of the file (Jekyll-style); GitHub
@@ -16,7 +16,7 @@ underline that swallows the front matter.
 
 ---
 status: <drafting|hypotheses-formed|source-code-reviewed|fuzzed|final>
-impact: <unknown|none|contained|synthetic-state|custom-chain|mainnet-proposer|mainnet-everyone>
+impact: <unknown|none|contained|synthetic-state|custom-chain|mainnet-proposer|mainnet-everyone|mainnet-glamsterdam>
 last_update: <YYYY-MM-DD>
 builds_on: [<item-number>, <item-number>, ...]
 eips: [EIP-<number>, EIP-<number>, ...]
@@ -27,6 +27,7 @@ go_ethereum_version: <version_tag>
 ethrex_version: <version_tag>
 besu_version: <version_tag>
 reth_version: <version_tag>
+evm2_version: <version_tag>
 erigon_version: <version_tag>
 nethermind_version: <version_tag>
 ---
@@ -47,7 +48,7 @@ nethermind_version: <version_tag>
 ### geth
 ### besu
 ### erigon
-### revm
+### evm2
 ### ethrex
 ### nethermind
 
@@ -58,7 +59,7 @@ nethermind_version: <version_tag>
 <suggested empirical tests, or when we actually carried out tests put the results>
 
 ## Mainnet reachability
-<only include this section when impact is mainnet-proposer or mainnet-everyone — describe who can exploit this and how>
+<only include this section when impact is mainnet-proposer, mainnet-everyone, or mainnet-glamsterdam — describe who can exploit this and how>
 
 ## Conclusion
 <conclusions and suggestions for next steps>
@@ -71,7 +72,9 @@ Notes on the front matter:
   upstream guard; `custom-chain` = exists but only triggerable on a custom
   chain configuration, or on mainnet only at thresholds unreachable given
   realistic capital; `mainnet-proposer` = mainnet-reachable by a block
-  proposer; `mainnet-everyone` = mainnet-reachable by any tx sender.
+  proposer; `mainnet-everyone` = mainnet-reachable by any tx sender;
+  `mainnet-glamsterdam` = mainnet-reachable on canonical traffic once
+  Glamsterdam activates.
 * `builds_on` lists item numbers this audit assumes findings from. Use `[]`
   if none.
 * `eips` lists the relevant EIP numbers (e.g. `[EIP-4844, EIP-7702]`). Use
@@ -85,18 +88,19 @@ Notes on the front matter:
 * `remediated` is an optional flag; set to `true` (the only allowed value)
   when the divergence has been fixed upstream and the audit's role on this
   item is closed. Omit otherwise.
-* `splits` lists the clients (not codebases — use `reth` rather than `revm`)
-  that would follow a divergent path away from correct mainnet behaviour.
-  They don't all have to follow the same divergent path — just split off.
-  Required when `impact != none` (use `[]` if `impact: unknown` and you
-  don't know yet); the field must be omitted when `impact: none`. Valid
+* `splits` lists the clients (not codebases — use `reth` rather than `evm2`
+  or legacy `revm`) that would follow a divergent path away from correct
+  mainnet behaviour. They don't all have to follow the same divergent path —
+  just split off. Required when `impact != none` (use `[]` if `impact: unknown`
+  and you don't know yet); the field must be omitted when `impact: none`. Valid
   entries: `geth`, `besu`, `erigon`, `reth`, `ethrex`, `nethermind`.
   E.g. `[besu, reth]` describes a 2-vs-4 split; `[erigon]` is 1-vs-5.
 * `## Mainnet reachability` is only present when `impact` is one of the
   `mainnet-*` values; omit the heading entirely otherwise.
 * H3 client headings under `## Findings` use the short codebase names:
-  `geth`, `besu`, `erigon`, `revm`, `ethrex`, `nethermind`. No file names
-  or other parenthetical detail in the heading itself — put those in the
-  body of the section.
+  `geth`, `besu`, `erigon`, `evm2`, `ethrex`, `nethermind` (legacy items
+  with `last_update < 2026-12-13` used `revm`). No file names or other
+  parenthetical detail in the heading itself — put those in the body of the
+  section.
 
 git commit when done.
