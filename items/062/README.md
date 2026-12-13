@@ -1,404 +1,268 @@
 ---
-status: final
+status: source-code-reviewed
 impact: custom-chain
-last_update: 2026-05-07
+last_update: 2026-12-13
 builds_on: [52]
-eips: [EIP-684, EIP-7610, EIP-3541, EIP-3860, EIP-170, EIP-6780, EIP-2929, EIP-7702]
-splits: [geth, reth]
-# main_md_summary: revm/reth missing EIP-7610 storage-root collision check in CREATE
-go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v11.0.0-4-g3aaeae948
-besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee34
-erigon_version: v3.4.0-646-g2d73b3dcd5
-nethermind_version: 1.38.0-unstable-g1ce5d3101f
+eips: [EIP-684, EIP-7610, EIP-3541, EIP-3860, EIP-170, EIP-6780, EIP-2929, EIP-7702, EIP-7954, EIP-8253]
+splits: [ethrex, geth, reth]
+# main_md_summary: EIP-7610 retirement flip: ethrex still rejects storage-only CREATE, while geth inherits and evm2/reth leaks pre-existing storage at commit
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
-# 62: CREATE / CREATE2 contract-creation pipeline at Prague/Osaka — EIP-7610 split
+# 62: CREATE / CREATE2 contract-creation pipeline — EIP-7610 retirement flip
 
 ## Summary
 
-Six-client audit of the contract-creation pipeline at Prague (CREATE /
-CREATE2 opcodes and tx-to-nil initiated creations). Fourteen surfaces
-(depth check, balance, nonce bump, address derivation, EIP-2929
-prewarm, **EIP-684/EIP-7610 collision check**, snapshot, EIP-158
-nonce=1, value transfer, **EIP-6780** mark-created, initcode exec,
-**EIP-3541** `0xEF` reject, **EIP-170**/**EIP-3860** size caps,
-code-deposit gas) audited; thirteen are unanimous. **One D-class
-consensus deviation** persists: **revm/reth do not implement the
-EIP-7610 storage-root condition** of the EIP-684 collision check
-(`crates/context/src/journal/inner.rs:529` only tests
-`code_hash != KECCAK_EMPTY || nonce != 0`). go-ethereum's check is a
-hardcoded allowlist of 28 historical mainnet addresses
-(`core/vm/eip7610.go`) — agrees with the cluster on canonical mainnet,
-but co-diverges with revm/reth on every other chain. erigon, besu,
-nethermind, and ethrex implement the full three-condition check
-generically. Mainnet-unreachable under Keccak-256 preimage resistance;
-**reproduced live as a consensus fork** on a kurtosis devnet
-(erigon ↔ reth split). Status `fuzzed`. `impact: custom-chain`. Osaka
-inherits the Prague creation pipeline unchanged.
+Six-client re-audit of the contract-creation pipeline (`CREATE`, `CREATE2`, and tx-to-nil creation) across Prague, Osaka, and Amsterdam/Glamsterdam surfaces at the 2026-12-13 pins. In the prior 2026-05-07 audit, EIP-7610 (reject creation when the destination has non-empty storage) was enforced generically by besu, erigon, nethermind, and ethrex, via a 28-address mainnet-only allowlist in geth (`core/vm/eip7610.go`), and omitted by legacy revm/reth (`splits: [geth, reth]`).
+
+Since then, upstream EELS retroactively dropped EIP-7610 for all forks (`ethereum/execution-specs#3417`; see also EIP-8253 Draft, proposing a one-time irregular nonce bump on the 28 historical pre-Spurious-Dragon mainnet accounts instead of a permanent runtime storage check). **Five clients (`geth`, `besu`, `erigon`, `evm2`/`reth`, `nethermind`) removed the EIP-7610 storage check** and now enforce only EIP-684 (`nonce != 0 || code != empty`). This produces an **EIP-7610 retirement flip** plus a secondary **storage-clearing split**, yielding a **four-way divergence** on a storage-only target `{nonce = 0, code = ∅, storage != ∅}`:
+
+1. **Collision flip (5-vs-1):** **`ethrex`** still enforces `self.has_storage` in `LevmAccount::create_would_collide()` (`crates/vm/levm/src/account.rs:528-530`) on both tx-to-nil and opcode `CREATE`/`CREATE2`, rejecting deployments that all five other clients allow.
+2. **Pre-existing storage handling among the 5 allowing clients (3-vs-1-vs-1):**
+   - **`besu`, `erigon`, `nethermind`** wipe pre-existing storage before initcode (`SLOAD` returns `0`), restore it on initcode revert, and clear the persistent storage trie on commit.
+   - **`geth`** *(live-verified via Go probe)* **does not clear storage** on `StateDB.CreateContract`: initcode `SLOAD` sees the pre-existing non-zero value (`0xdeadbeef`) and committed post-state retains it.
+   - **`evm2`/`reth`** hides pre-existing storage during initcode and same-block transactions via `AccountFlags::DISCARDS_STORAGE`, **but** commits `AccountStatus::InMemoryChange` (`was_destroyed() == false` → `wipe_storage = false`), leaving untouched pre-existing DB slots unwiped at block commit.
+
+All other creation-pipeline surfaces (depth, balance, creator nonce bump, address derivation, EIP-2929 prewarm, EIP-158 `nonce = 1`, EIP-6780 mark-created, EIP-3541 `0xEF` rejection, EIP-170/3860/7954 size caps, EIP-7702 raw-code-hash collision) remain aligned across all six clients. `impact: custom-chain` (mainnet-unreachable under Keccak-256 preimage resistance for the 28 closed pre-EIP-161 accounts; directly forkable on custom chains/devnets/shadow forks with storage-only genesis allocations).
 
 ## Question
 
-For a CREATE or CREATE2 (or tx-to-nil contract-creation) at the
-Fusaka EL fork target, do all six clients agree on:
+At the 2026-12-13 client pins (Prague/Osaka live, Amsterdam/Glamsterdam scaffolded), do all six clients agree on:
 
-  1. Depth, balance, nonce-bump, address-derivation, snapshot, value
-     transfer, initcode execution, code-deposit gas?
-  2. **EIP-684/EIP-7610 collision** — does every client fire the
-     `ContractAddressCollision` exceptional halt when the target
-     address has any of `nonce ≠ 0`, `code ≠ ∅`, **or storage_root ≠ ∅**?
-  3. EIP-2929 prewarm of the new address (must survive collision
-     rollback)?
-  4. EIP-158 nonce=1 initialization (Spurious Dragon)?
-  5. EIP-6780 mark-created for same-tx SELFDESTRUCT semantics?
-  6. EIP-3541 `0xEF`-prefix deployed-bytecode rejection?
-  7. EIP-170 deployed-code size cap = `0x6000`?
-  8. EIP-3860 initcode size cap = `0xC000`?
-  9. Osaka introduces no change to the Prague creation pipeline?
+1. **EIP-684 / EIP-7610 collision predicate:** Does every client check only `nonce != 0 || code != empty` (EIP-684), or does any client still reject `storage != empty` (EIP-7610)?
+2. **Pre-existing storage wipe & revert safety:** Among clients allowing creation onto `{nonce = 0, code = ∅, storage != ∅}`, does initcode `SLOAD` return `0`, does a reverting initcode restore pre-existing storage, and does a succeeding creation wipe pre-existing storage in the committed trie?
+3. **Core creation invariants:** Depth (`1024`), balance check, irreversible creator nonce bump, `CREATE`/`CREATE2` address derivation, EIP-2929 prewarm surviving collision, EIP-158 `nonce = 1`, EIP-6780 same-tx `SELFDESTRUCT` marker, EIP-3541 `0xEF` rejection, and EIP-7702 delegation collision via raw stored code hash.
+4. **Code and initcode size limits:** EIP-170 (`0x6000`) / EIP-3860 (`0xC000`) through Osaka, raised under Amsterdam/EIP-7954 to `0x10000` / `0x20000`.
 
 ## Hypotheses
 
-- **H1.** All six clients implement depth/balance/nonce/address/snap/
-  value/initcode/code-deposit identically.
-- **H2.** EIP-684/EIP-7610: erigon, besu, nethermind, ethrex implement
-  the three-condition check `(nonce ≠ 0 ∨ code ≠ ∅ ∨ storage ≠ ∅)`
-  generically; geth implements a hardcoded mainnet-only allowlist of
-  28 historical pre-Spurious-Dragon addresses; revm/reth implement
-  only the two-condition `(nonce ≠ 0 ∨ code ≠ ∅)` check, missing
-  EIP-7610 entirely.
-- **H3.** EIP-2929 prewarm fires before the collision check and
-  survives collision rollback in every client.
-- **H4–H8.** EIP-158, EIP-6780, EIP-3541, EIP-170, EIP-3860 enforced
-  uniformly across all six.
-- **H9.** Osaka inherits the Prague creation pipeline unchanged.
+- **H1 (EIP-7610 retirement flip).** `geth`, `besu`, `erigon`, `evm2`/`reth`, and `nethermind` enforce only EIP-684 (`nonce != 0 || code != empty`), while `ethrex` still enforces EIP-7610 (`has_storage`) across tx-to-nil and `CREATE`/`CREATE2` (canonical and TCO dispatch).
+- **H2 (Initcode storage visibility & revert restoration).** All five allowing clients clear pre-existing storage before initcode (`SLOAD == 0`) and restore it if initcode reverts. *(Refuted for `geth`.)*
+- **H3 (Committed storage-trie wipe).** On successful deployment onto a storage-only account, all five allowing clients wipe pre-existing slots from the committed trie (`storageRoot == EmptyRootHash` when no new slots are written). *(Refuted for `geth` and `evm2`/`reth`.)*
+- **H4 (Core pipeline & EIP-7702).** Depth, balance, nonce bump, EIP-2929 prewarm, EIP-158 `nonce = 1`, EIP-6780 mark-created, EIP-3541 `0xEF` rejection, and EIP-7702 raw-code-hash collision agree across all six clients.
+- **H5 (Size limits — EIP-170/3860/7954).** All six enforce `0x6000` / `0xC000` through Osaka and `0x10000` / `0x20000` under Amsterdam (EIP-7954).
 
 ## Findings
 
 ### geth
 
-EIP-7610 collision check at `core/vm/evm.go:527–535`:
+**EIP-7610 removed (H1 ✓), but NO storage wipe on creation (H2 ✗, H3 ✗).** `vendor/go-ethereum/core/vm/eip7610.go` has been deleted. `vendor/go-ethereum/core/vm/evm.go:593-623` checks only nonce and raw code hash (non-delegation-resolved, so EIP-7702 designators still collide), then calls `CreateContract`:
 
 ```go
-// core/vm/evm.go:527–535
+// vendor/go-ethereum/core/vm/evm.go:597-623
 contractHash := evm.StateDB.GetCodeHash(address)
 if evm.StateDB.GetNonce(address) != 0 ||
-    (contractHash != (common.Hash{}) && contractHash != types.EmptyCodeHash) || // non-empty code
-    isEIP7610RejectedAccount(evm.ChainConfig().ChainID, address, evm.chainRules.IsEIP158) {
-    if evm.Config.Tracer != nil && evm.Config.Tracer.OnGasChange != nil {
-        evm.Config.Tracer.OnGasChange(gas.RegularGas, 0, tracing.GasChangeCallFailedExecution)
-    }
-    gas.Exhaust()
-    return nil, common.Address{}, gas, ErrContractAddressCollision
+    (contractHash != (common.Hash{}) && contractHash != types.EmptyCodeHash) {
+    halt := gas.ExitHalt()
+    return nil, common.Address{}, halt, ErrContractAddressCollision
+}
+snapshot := evm.StateDB.Snapshot()
+if !evm.StateDB.Exist(address) {
+    evm.StateDB.CreateAccount(address)
+}
+evm.StateDB.CreateContract(address)
+if evm.chainRules.IsEIP158 {
+    evm.StateDB.SetNonce(address, 1, tracing.NonceChangeNewContract)
 }
 ```
 
-`isEIP7610RejectedAccount` (`core/vm/eip7610.go:84–98`) is a
-hardcoded allowlist of 28 historical mainnet addresses keyed by chain
-ID:
+For a pre-existing storage-only account, `StateDB.Exist(address)` (`core/state/statedb.go:325-327`) is `true`, so `CreateAccount` is skipped. `StateDB.CreateContract(address)` (`core/state/statedb.go:731-737`) only sets `obj.newContract = true` (EIP-6780) and journals `createContractChange`. `stateObject.GetCommittedState` (`core/state/state_object.go:184-224`) only returns zero when `s.address` is in `s.db.stateObjectsDestruct`, never for `newContract`. Thus initcode `SLOAD` returns the pre-existing storage value and a succeeding deployment commits the old slots intact (verified live below). On initcode revert, `RevertToSnapshot` rolls back any `SSTORE` and preserves the pre-existing storage root.
 
-```go
-// core/vm/eip7610.go:84–98 (excerpted)
-func isEIP7610RejectedAccount(chainID *big.Int, addr common.Address, isEIP158 bool) bool {
-    // Short circuit for blocks prior to EIP-158.
-    if !isEIP158 {
-        return false
-    }
-    // Unknown chains fall through as a nil set; the second lookup then
-    // returns the zero value (false), treating the chain as empty.
-    _, exist := eip7610AccountSets[chainID.Uint64()][addr]
-    return exist
-}
-```
-
-The allowlist (`core/vm/eip7610.go:30–60`) covers the 28
-pre-Spurious-Dragon mainnet accounts that have
-`{nonce=0, code=∅, storage≠∅}`. **For chain IDs other than mainnet
-(=1)**, `isEIP7610RejectedAccount` always returns false → geth's
-collision check degenerates to revm/reth's two-condition check on
-non-mainnet chains.
-
-H1, H3–H9 ✓. H2: partial — implements EIP-7610 only on canonical
-mainnet, co-diverges with revm/reth on every other chain.
-
-Other surfaces in geth:
-
-  * Depth at `core/vm/evm.go:422`; balance at `:425`; nonce bump at
-    `:432` (irreversible on subsequent fail); address derivation via
-    `crypto.CreateAddress` / `CreateAddress2` (`:549, 560`).
-  * EIP-2929 prewarm `evm.go:446–450` (explicit comment that warm
-    marking survives collision).
-  * EIP-158 nonce=1 at `:479–481`.
-  * EIP-6780 mark-created via `StateDB.CreateContract` at `:477`.
-  * EIP-3541 reject `0xEF`-prefix at `:527–530`.
-  * EIP-170 / EIP-3860 size caps at `:523` (`params.MaxCodeSize =
-    0x6000`, `params.MaxInitCodeSize = 0xC000`).
-  * Code-deposit gas at `:505` (`200 · len(code)`).
+Corroborating skips: `vendor/go-ethereum/tests/state_test.go:61-64` and `tests/block_test.go:70-73` skip `RevertInCreateInInit`, `InitCollisionParis`, `dynamicAccountOverwriteEmpty_Paris`, and `create2collisionStorageParis`. H4/H5 ✓: EIP-2929 prewarm before snapshot (`evm.go:590-592`), EIP-3541 (`:660`), EIP-7954 `MaxCodeSizeAmsterdam = 65536` (`params/protocol_params.go:165`; `core/vm/common.go:29-52`).
 
 ### besu
 
-`evm/src/main/java/org/hyperledger/besu/evm/processor/ContractCreationProcessor.java:121–155`
-implements the three-condition check generically:
+**EIP-7610 removed; full revertible storage wipe (H1 ✓, H2 ✓, H3 ✓).** `vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/processor/ContractCreationProcessor.java:121-124, 168-170`:
 
 ```java
-// ContractCreationProcessor.java:121–125 (excerpted)
+// ContractCreationProcessor.java:121-124, 168-170
 private static boolean accountExists(final Account account) {
-  // The account exists if it has sent a transaction
-  // or already has its code initialized.
-  return account.getNonce() != 0 || !account.getCode().isEmpty() || !account.isStorageEmpty();
+  // EIP-684: a sent transaction or deployed code blocks creation; storage alone does not
+  return account.getNonce() != 0 || account.hasCode();
 }
+// ... inside start() else branch:
+contract.setNonce(initialContractNonce);
+contract.clearStorage();
+frame.setState(MessageFrame.State.CODE_EXECUTING);
 ```
 
-`!account.isStorageEmpty()` is the EIP-7610 storage condition. H2 ✓
-generic, all chains.
+- **Initcode:** `SLOAD` and `getOriginalStorageValue` return `UInt256.ZERO` (`JournaledAccount.java:287-303`, `JournalAccountV2.java:256, 312-324`).
+- **Revert:** `JournaledAccount.undo` restores `storageWasCleared.undo(mark)` (`JournaledAccount.java:400`) and `TransactionJournalV2.undoTo` restores `storageEpoch` and `storageCleared` (`TransactionJournalV2.java:270-275`), recovering pre-existing slots.
+- **Commit:** `PathBasedWorldStateUpdateAccumulator.commitUpdatedAccount` adds `updatedAddress` to `storageToClear` (`:639-643`); `DefaultStateRootCommitter` starts from `Hash.EMPTY_TRIE_HASH` and clears Bonsai storage (`:246-256, 272-285`).
 
-H1, H3–H9 ✓ via:
-  * `MaxCodeSizeRule` / `PrefixCodeRule` in `contractValidationRules`
-    list.
-  * `frame.addCreate(contractAddress)` for EIP-6780.
-  * `initialContractNonce = 1` for EIP-158.
-  * EIP-2929 prewarm via `frame.addCreate` warm-set.
+Corroborating comment: `GeneralStateReferenceTestTools.java:116-124` cites `ethereum/execution-specs#3417` dropping EIP-7610 retroactively for every fork and ignores `create2collisionStorageParis`, `InitCollisionParis`, `dynamicAccountOverwriteEmpty_Paris`, and `RevertInCreateInInit*`. H4/H5 ✓: `AbstractCreateOperation.java:79-149`, `EvmSpecVersion.java:108-110` (`MAX_CODE_SIZE_AMSTERDAM = 0x10000`).
 
 ### erigon
 
-`execution/vm/evm.go:550–554`:
+**EIP-7610 removed; full revertible storage wipe (H1 ✓, H2 ✓, H3 ✓).** `vendor/erigon/execution/vm/evm.go:687-701` dropped `HasStorage(address)`:
 
 ```go
-// execution/vm/evm.go:550–554 (excerpted)
-nonce, _ := evm.intraBlockState.GetNonce(address)
-codeHash, _ := evm.intraBlockState.GetCodeHash(address)
-hasStorage, _ := evm.intraBlockState.HasStorage(address)
-if nonce != 0 || (!codeHash.IsEmpty() && codeHash != accounts.EmptyCodeHash) || hasStorage {
-    return nil, common.Address{}, gas, ErrContractAddressCollision
+// vendor/erigon/execution/vm/evm.go:687-701
+func (evm *EVM) hasCreateCollision(address accounts.Address) (bool, error) {
+    if exists, err := evm.intraBlockState.Exist(address); err != nil || !exists {
+        return false, err
+    }
+    targetCodeHash, err := evm.intraBlockState.GetCodeHash(address)
+    // ...
+    targetNonce, err := evm.intraBlockState.GetNonce(address)
+    // ...
+    return targetNonce != 0 || !targetCodeHash.IsEmpty(), nil
 }
 ```
 
-Three-condition check generically, all chains. H2 ✓.
+After snapshotting (`evm.go:780`), Erigon calls `evm.intraBlockState.CreateAccount(address, true)` (`:783`) → `TransactionState.createAccount` (`execution/state/transaction_state.go:1915-2063`):
+- Snapshots prior writes into `kindResetObject` (`:1868-1880`), sets `CreateContract = true`, and bumps `incarnation = prevInc + 1` (`:2036-2037`).
+- **Initcode:** `originStorageDirect` (`read_paths.go:30-33`) and `readCore` (`:493-495`) return zero when `ownCreateContract(addr)` is true; `seedStorageOrigin` (`:821-823`) skips caching cold origins while `ownCreateContract` is set so revert cannot poison subsequent reads.
+- **Revert:** `kindResetObject` calls `restoreCreateFields` (`journal.go:321-326`, `versionedio.go:1466-1498`), dropping `CreateContract` and `Incarnation` writes and restoring pre-existing storage.
+- **Commit:** `transaction_state.go:2383-2387` calls `stateWriter.CreateContract(addr)` → `w.tx.DomainDelPrefix(kv.StorageDomain, addressValue[:], w.txNum)` (`execution/state/rw_v3.go:874-883`), permanently wiping prior storage.
 
-`execution/vm/evm.go:537–541` carries an explicit comment about
-EIP-7702: uses `GetCodeHash` (raw stored hash, not delegation-resolved)
-so a delegation designator is seen as non-empty code → triggers
-collision. H1, H3–H9 ✓. EIP-2929 prewarm at `:529–533`. Nonce=1 at
-`:573–576`.
+H4/H5 ✓: EIP-2929 prewarm (`evm.go:674-676`), EIP-161 `nonce = 1` (`:786-790`), EIP-3541 (`:832-834`), EIP-7954 `MaxCodeSizeAmsterdam = 64 * 1024` (`execution/protocol/params/protocol.go:155-156`; `common.go:84-115`).
 
-### revm
+### evm2
 
-**EIP-7610 storage-root check is missing.** `crates/context/src/journal/inner.rs:525–532`
-(item #45/52 referenced; collision lives in `create_account_checkpoint`):
+**EIP-7610 omitted (H1 ✓); in-VM & same-block wipe (H2 ✓), but NO persistent trie wipe at block commit (H3 ✗).** `reth` delegates execution to `alloy-rs/evm2` (`vendor/reth/crates/ethereum/evm/src/executor.rs`). In `vendor/evm2/crates/evm2/src/evm/state/mod.rs:802-835`:
 
 ```rust
-// revm/crates/context/src/journal/inner.rs:525–532 (excerpted, item #56 quoted earlier)
-// New account can be created if:
-// Bytecode is not empty.
-// Nonce is not zero
-// Account is not precompile.
-if target_acc.info.code_hash != KECCAK_EMPTY || target_acc.info.nonce != 0 {
-    self.checkpoint_revert(checkpoint);
-    return Err(TransferError::CreateCollision);
+// vendor/evm2/crates/evm2/src/evm/state/mod.rs:802-805, 834
+let mut target = self.account(address)?;
+if target.get().is_some_and(|account| account.nonce != 0 || !account.is_empty_code_hash()) {
+    return Ok(Err(InstrStop::CreateCollision));
 }
+// ...
+target.mark_created_discarding_storage();
 ```
 
-`AccountInfo` has no `storage_root` field, making the EIP-7610 check
-**structurally impossible** to implement without a data-model change.
-H2 ✗ for revm/reth.
+`mark_created_discarding_storage()` (`state/account.rs:224-227`) sets `AccountFlags::CREATED | AccountFlags::DISCARDS_STORAGE` while leaving `account.storage.wiped == false`:
+- **Initcode & same-block reads see `0`:** `StorageHandle::read_slot` (`state/storage.rs:226`) passes `storage.wiped || discards_storage` to `read_unloaded_slot`, returning `0`. `CacheDB::commit` (`db/cache.rs:165-173`) sets `wiped = overlay.wiped || entry.discards_storage()`, so subsequent same-block transactions also read `0`.
+- **Revert preserves committed DB:** `State::rollback` (`state/mod.rs:900-910`) restores `previous_flags` (clearing `DISCARDS_STORAGE`). Rollback intentionally does not evict slots loaded as `0` during initcode (`state/mod.rs:488-493, 1289-1314`), but since `original == current == 0`, `is_changed()` is `false` and the backing DB slot stays intact.
+- **Persistent commit leaks pre-existing storage (H3 ✗):** `AccountChanges::visit` (`state/stream.rs:80-82`) only emits `sink.storage_wipe(address)` when `storage.wiped` is true — never for `DISCARDS_STORAGE` (comment at `db/cache.rs:165-166`: *"without a storage wipe reaching the state stream"*). `BlockState::commit_account` (`block/state.rs:63, 104-105, 119`) computes `wiped = false` and `previous_status.on_created()` → `AccountStatus::InMemoryChange` (`account_status.rs:72-91`). Because `InMemoryChange.was_destroyed()` is `false` (`:48-50, 206`), `BundleState::to_plain_state` (`bundle_state.rs:587, 621`) emits `wipe_storage: false`. Downstream in `reth`, both `zero_destroyed_account_storage` (`vendor/reth/crates/trie/trie/src/hashed_cursor/mod.rs:98`) and DB commit (`vendor/reth/crates/storage/provider/src/providers/database/provider.rs:3006`) only wipe when `was_destroyed()` / `wipe_storage` is true. Untouched pre-existing slots therefore persist in `reth`'s state trie and reappear in the next block.
 
-Confirmation in revm/reth source: `reth/.github/scripts/hive/expected_failures.yaml`
-explicitly lists ~50 failing EIP-7610 state-test variants
-(`test_init_collision_*` across Cancun/Paris/Shanghai/Prague/Osaka)
-with the comment: *"Requires hash collision on create2 address to
-target already deployed accounts with storage. ~20-30 such accounts
-exist from before the state-clear EIP."*
-`revm/bins/revme/src/cmd/blockchaintest.rs:1073–1085` and
-`revm/bins/revme/src/cmd/statetest/runner.rs:67–73` skip
-`paris/eip7610_create_collision` fixtures and `RevertInCreateInInit*.json`,
-`dynamicAccountOverwriteEmpty*.json`, `create2collisionStorage.json`.
-
-H1, H3–H9 ✓ via:
-  * `frame.rs:274` depth check.
-  * `frame.rs:290` nonce bump (journalled).
-  * `frame.rs:297–300` address derivation via `Address::create` /
-    `Address::create2`.
-  * `frame.rs:308` `journal.load_account(created_address)` precedes
-    `create_account_checkpoint` (`inner.rs:519`) — warm marking
-    survives collision rollback.
-  * `inner.rs:541–544` Spurious-Dragon nonce=1.
-  * `inner.rs:535` `mark_created_locally` — EIP-6780.
-  * `frame.rs:548–555` London EIP-3541.
-  * `frame.rs:559` EIP-170 (revm `eip170::MAX_CODE_SIZE = 0x6000`).
-  * EIP-3860: `primitives/src/eip3860.rs:9–10` `MAX_INITCODE_SIZE = 2
-    × eip170::MAX_CODE_SIZE = 0xC000`.
-  * `frame.rs:567–578` Homestead OOG-on-deposit revert.
+Corroborating skips: `vendor/evm2/crates/eest/src/runner.rs:128-138` and `blockchaintest/runner.rs:143-153` ignore `eip7610_create_collision`, `create2collisionStorageParis.json`, etc. H4/H5 ✓: `evm/mod.rs:1695-1825`, `constants.rs:8-22` (`MAX_CODE_SIZE_AMSTERDAM = 0x10000`, `MAX_INITCODE_SIZE_AMSTERDAM = 0x20000`).
 
 ### ethrex
 
-`crates/vm/levm/src/account.rs:113–115`:
+**Lone 1-of-6 dissenter: EIP-7610 STILL ENFORCED (H1 ✗).** `vendor/ethrex/crates/vm/levm/src/account.rs:435-450, 493, 528-530` retains the three-condition EIP-7610 check:
 
 ```rust
-// crates/vm/levm/src/account.rs:113–115
+// vendor/ethrex/crates/vm/levm/src/account.rs:528-530
 pub fn create_would_collide(&self) -> bool {
     self.has_code() || self.has_nonce() || self.has_storage
 }
 ```
 
-Three-condition check. H2 ✓ generic, all chains.
+`has_storage` is derived from `state.storage_root != *EMPTY_TRIE_HASH` (`account.rs:493`), `!storage.is_empty()` for genesis (`:475`), and `UNMATERIALISED_STORAGE_ROOT` in `crates/blockchain/vm.rs:258, 363`. Every creation path calls `create_would_collide()`:
+- **Top-level tx-to-nil CREATE:** `execution_handlers.rs:152` in `handle_create_transaction()`, called from both `VM::execute` (`vm.rs:2695`) and `VM::execute_fresh` (`vm.rs:2839`). On `has_storage == true`, ethrex zeros `gas_remaining` and returns `TxResult::Revert(ExceptionalHalt::AddressAlreadyOccupied)`.
+- **Opcode `CREATE` (`0xF0`) and `CREATE2` (`0xF5`):** `opcode_handlers/system.rs:1385` in `generic_create()` (called by `OpCreateHandler` at `:992` and `OpCreate2Handler` at `:1028`). Both canonical and TCO dispatch use these handlers — `tco_dispatch.rs` omits inline `0xF0`/`0xF5` entries and falls back via `TcoExit::SlowOp` into `opcode_table` (`tco_dispatch.rs:5084-5094`, `opcodes.rs:560-561`). On `has_storage == true`, ethrex burns reserved child `gas_limit`, refunds Amsterdam `NEW_ACCOUNT` state gas (`:1389-1391`), and pushes `0` (`FAIL`) without running initcode.
 
-H1, H3–H9 ✓ via:
-  * `system.rs:751` depth check.
-  * `system.rs:752` nonce overflow check.
-  * `system.rs:762` `add_accessed_address` (EIP-2929) before collision
-    check at `:777`.
-  * `system.rs:770` nonce bump.
-  * `add_created_account` after `push_backup` for EIP-6780.
-  * Constants at `crates/vm/levm/src/constants.rs:30,36`:
-    `MAX_CODE_SIZE = 0x6000`, `MAX_INITCODE_SIZE = 0xC000`.
+Because ethrex halts before initcode, H2/H3 are never entered. H4/H5 ✓: EIP-2929 prewarm before collision (`system.rs:1333`), EIP-3541 (`execution_handlers.rs:217-219`), EIP-7954 `AMSTERDAM_MAX_CODE_SIZE = 0x10000` (`crates/common/constants.rs:95`, `levm/src/constants.rs:44-46`).
 
 ### nethermind
 
-`src/Nethermind/Nethermind.State/WorldState.cs:318` (paraphrased per
-the original audit; the predicate is
-`IsContract ∨ !Nonce.IsZero ∨ !IsStorageEmpty`):
+**EIP-7610 removed; full revertible storage wipe (H1 ✓, H2 ✓, H3 ✓).** `vendor/nethermind/src/Nethermind/Nethermind.State/WorldState.cs:485-491` (and `GuestWorldState.cs:380`) enforces only EIP-684:
 
 ```csharp
-// Nethermind.State/WorldState.cs:~318 (three-condition check)
-if (IsContract(address) || !GetNonce(address).IsZero || !IsStorageEmpty(address))
+// Nethermind.State/WorldState.cs:485-491
+public bool IsNonZeroAccount(Address address, out bool accountExists)
 {
-    // collision: throw / halt
+    DebugGuardInScope();
+    Account? account = _stateProvider.GetThroughCache(address);
+    accountExists = account is not null;
+    return account is not null && (account.IsContract || account.Nonce != 0);
 }
 ```
 
-Three-condition check. H2 ✓ generic, all chains.
+Both opcode creation (`EvmInstructions.Create.cs:300, 329, 357`) and tx-to-nil creation (`TransactionProcessor.cs:1592, 2028-2039`) check `IsNonZeroAccount` and, after `TakeSnapshot()`, call `ClearStorage(contractAddress)`:
+- **Initcode:** `PersistentStorageProvider.ClearStorage` (`PersistentStorageProvider.cs:868-913`) checks `HasStorageToClear` (`:927-941`, including `CurrentScope.Get(address)?.HasStorage`), calls `contractState.ClearRevertibly()` (`:907, 1356-1362`), marks `_toUpdateRoots[address] = true`, and journals a `StorageClearChange`; initcode `SLOAD` sees `0`.
+- **Revert:** `RestoreStorageClear` (`:949-988`) restores `BlockChange`, `WasCleared`, `_originalValues`, and `_toUpdateRoots`, recovering pre-existing slots.
+- **Commit:** `FlushToTree` → `ProcessStorageChanges` (`:1591-1596`) executes `storageWriteBatch.Clear()`, wiping the persistent storage trie.
 
-H1, H3–H9 ✓ via `EvmInstructions.Create.cs:198–215`:
-  * `:198–200` `ContractAddress.From` (CREATE/CREATE2 derivation).
-  * `:203–206` `WarmUp(newAddress)` before `TakeSnapshot()` at `:215`.
-  * `:209` nonce bump.
-  * `DeployCodeValidator` enforces EIP-170 (24576) + EIP-3541
-    (`0xEF` prefix).
+Corroborating exclusions: `Ethereum.Test.Base/FixtureExclusions.cs:18-39` excludes `create2collisionStorage*`, `InitCollisionParis`, `dynamicAccountOverwriteEmpty*`, `RevertInCreateInInit*`, and `eip7610_create_collision`. H4/H5 ✓: EIP-2929 `WarmUp` before snapshot (`EvmInstructions.Create.cs:297, 325`), `CodeDepositHandler.cs:32, 63`, EIP-7954 `MaxCodeSizeEip7954` (`Nethermind.Specs/Forks/25_Amsterdam.cs:21-22`).
 
 ## Cross-reference table
 
-| Aspect | geth | besu | erigon | revm | ethrex | nethermind |
-|---|---|---|---|---|---|---|
-| H1 depth/balance/nonce/derive/snap/transfer/init/deposit | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| H2 EIP-7610 (`storage ≠ ∅`) collision | △ mainnet-only allowlist (`eip7610.go`) | ✓ generic `!isStorageEmpty()` | ✓ generic `hasStorage` | ✗ **not implemented** (no `storage_root` field) | ✓ generic `has_storage` | ✓ generic `!IsStorageEmpty` |
-| H3 EIP-2929 prewarm survives collision | ✓ `evm.go:446–450` | ✓ via `frame.addCreate` | ✓ `evm.go:529–533` | ✓ `frame.rs:308` (`load_account` precedes checkpoint) | ✓ `system.rs:762` | ✓ `Create.cs:203–206` |
-| H4 EIP-158 nonce=1 | ✓ `evm.go:479–481` | ✓ `initialContractNonce = 1` | ✓ `evm.go:573–576` | ✓ `inner.rs:541–544` | ✓ EIP-158 gate | ✓ |
-| H5 EIP-6780 mark-created | ✓ `StateDB.CreateContract` | ✓ `frame.addCreate` | ✓ `CreateAccount(_, true)` | ✓ `mark_created_locally` | ✓ `add_created_account` | ✓ stack-tracked |
-| H6 EIP-3541 `0xEF` reject | ✓ | ✓ `PrefixCodeRule` | ✓ | ✓ `frame.rs:548–555` | ✓ | ✓ `DeployCodeValidator` |
-| H7 EIP-170 `MAX_CODE_SIZE = 0x6000` | ✓ `params.MaxCodeSize` | ✓ `MaxCodeSizeRule` | ✓ `params.MaxCodeSize` | ✓ `eip170::MAX_CODE_SIZE` | ✓ `constants.rs:30` | ✓ 24576 boundary |
-| H8 EIP-3860 `MAX_INITCODE_SIZE = 0xC000` | ✓ `params.MaxInitCodeSize` | ✓ | ✓ | ✓ `eip3860::MAX_INITCODE_SIZE` | ✓ `constants.rs:36` | ✓ |
-| H9 Osaka unchanged | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Client | H1: EIP-7610 retired (allow storage-only) | H2: Initcode `SLOAD == 0` & revert restores | H3: Commit wipes pre-existing trie storage | H4: Core pipeline & EIP-7702 | H5: EIP-170/3860/7954 caps |
+|---|---|---|---|---|---|
+| **geth** | ✓ EIP-684 only (`core/vm/evm.go:597-600`; `eip7610.go` removed) | ✗ **No wipe** — initcode `SLOAD` returns pre-existing slot (live-proven); revert preserves slot | ✗ **Inherits storage** — `CreateContract` only sets `newContract=true` (`statedb.go:731-737`) | ✓ | ✓ `0x6000`/`0xC000`, Amsterdam `0x10000`/`0x20000` |
+| **besu** | ✓ EIP-684 only (`ContractCreationProcessor.java:121-124`) | ✓ `contract.clearStorage()` (`:169`); `JournaledAccount`/`TransactionJournalV2` undo restores | ✓ `storageToClear` wipes Bonsai trie (`DefaultStateRootCommitter.java:246-285`) | ✓ | ✓ `EvmSpecVersion.java:108-110` |
+| **erigon** | ✓ EIP-684 only (`execution/vm/evm.go:687-701`) | ✓ `ownCreateContract` returns `0` (`read_paths.go:31-33`); `resetObjectChange` restores (`journal.go:321-326`) | ✓ `Writer.CreateContract` calls `DomainDelPrefix` (`rw_v3.go:874-883`) | ✓ | ✓ `protocol.go:155-156` |
+| **evm2** | ✓ EIP-684 only (`state/mod.rs:803-805`) | ✓ `DISCARDS_STORAGE` makes initcode & same-block `SLOAD` return `0` (`storage.rs:226`); revert keeps DB intact | ✗ **Leaks at commit** — `AccountStatus::InMemoryChange` has `was_destroyed()==false` → `wipe_storage=false` (`bundle_state.rs:621`) | ✓ | ✓ `constants.rs:8-22` |
+| **ethrex** | ✗ **Still enforces EIP-7610** (`has_storage` at `account.rs:528-530`, `execution_handlers.rs:152`, `system.rs:1385`) | N/A — halts before initcode (`AddressAlreadyOccupied` / push `0`, burns forwarded gas) | N/A — creation rejected, original storage untouched | ✓ | ✓ `common/constants.rs:95` |
+| **nethermind** | ✓ EIP-684 only (`WorldState.cs:485-491`) | ✓ `ClearStorage` (`Create.cs:357`, `TransactionProcessor.cs:2036`); `RestoreStorageClear` (`:949-988`) restores | ✓ `storageWriteBatch.Clear()` (`PersistentStorageProvider.cs:1591-1596`) | ✓ | ✓ `25_Amsterdam.cs:21-22` |
 
 ## Empirical tests
 
-The original audit reproduced the EIP-7610 split via the EF state-test
-fixture `GeneralStateTests/stCreate2/create2collisionStorageParis.json`:
+### Live Go probe against `vendor/go-ethereum` (2026-12-13)
 
-| Client | Runner | Result on Cancun+Prague (6 variants) |
-|---|---|---|
-| **revm** | `revme statetest` (built from this tree) | **FAIL** — `evmResult: "Success: Return"` (CREATE2 succeeded), `stateRoot` mismatch |
-| **go-ethereum** (current `efd6cdcff1`) | `evm statetest` | **FAIL** — fixture addresses not in allowlist; `isEIP7610RejectedAccount` returns false; same outcome as revme |
-| **erigon** | `evm statetest` (v3.5.0-dev / `2d73b3dcd5`) | PASS — generic `hasStorage` check fires on every chain |
-| **ethrex (levm)** | `ef_tests-state` in-tree runner | PASS (2/2) |
-| **ethrex re-run via revm** | same runner, `--revm` | **FAIL** (post-state-root mismatch — proof the divergence is in revm's collision predicate) |
-| besu / nethermind | source-level only (no pre-built runner in-tree) | code-path implies PASS |
+Text-only probe: [`items/062/probe/check_eip7610_removal.go`](probe/check_eip7610_removal.go). Executed live against `vendor/go-ethereum` (`v1.17.11-40-gd8087aba2`, Prague/Osaka, `ChainID=1`); the other five clients (`besu`, `erigon`, `evm2`/`reth`, `ethrex`, `nethermind`) are source-code-verified at the 2026-12-13 pins (full 6-client runtime differential execution is deferred).
 
-The `kurtosis_demo/` directory in this item ships scripts that
-reproduce the divergence as a **live consensus fork** on a two-client
-devnet (erigon + reth, Prague, 32/32 validator split):
-
-```
-erigon  code=0x     storage[1]=0x…01   (CREATE rejected, status=0x0, original storage preserved)
-reth    code=0x02   storage[1]=0x…01   (CREATE succeeded, 1-byte contract deployed)
-FORK — clients disagree on CREATE result (EIP-7610 storage-root check).
+```bash
+(cd vendor/go-ethereum && go run ../../items/062/probe/check_eip7610_removal.go)
 ```
 
-Twelve fuzzing vectors (F1–F12) catalogued in the original audit
-remain in the differential seed set. F1 (the EIP-7610 split) is the
-primary divergence.
-
-## Mainnet reachability section omitted
-
-`impact: custom-chain` — the 28 pre-Spurious-Dragon accounts that
-have `{storage ≠ ∅, nonce = 0, code = ∅}` all live at keccak-derived
-addresses. Hitting one with CREATE requires a `rlp(sender, nonce)`
-hash collision; hitting one with CREATE2 requires a
-`keccak(0xff || sender || salt || initcodehash)` collision. Both are
-cryptographically infeasible under Keccak-256 preimage resistance.
-**On canonical mainnet the divergence is unreachable in practice.**
-
-The divergence IS reachable on:
-
-  * Custom chains / alt-L1s / testnets / devnets whose genesis
-    pre-allocates `{storage ≠ ∅, nonce = 0, code = ∅}` at an address
-    that some tx later targets via CREATE/CREATE2.
-  * Any predeploy/system-contract address re-deployed via CREATE.
-  * EF state-test fixtures (the fixture corpus uses synthetic
-    addresses outside geth's allowlist).
-
-Same custom-chain reachability class as item #52.
-
-### Re-verification at current Fusaka tags (2026-05-07)
-
-All six citations re-checked at the current vendored versions:
-
-  * geth `core/vm/eip7610.go:65-96` `eip7610AccountSets` allowlist + use
-    site at `core/vm/evm.go:530-535` — **unchanged**.
-  * revm `crates/context/src/journal/inner.rs:529`
-    `code_hash != KECCAK_EMPTY || target_acc.info.nonce != 0` — **still
-    missing the storage-root check**.
-  * erigon `execution/vm/evm.go:562-567` `hasStorage` predicate — present.
-  * besu `ContractCreationProcessor.java:121-125` `!isStorageEmpty()` —
-    present.
-  * ethrex `crates/vm/levm/src/account.rs:113-115` `create_would_collide`
-    — `has_code() || has_nonce() || has_storage`.
-  * nethermind `WorldState` three-condition collision check — present.
-
-The state-test fixture in `fixture/eip7610_collision_renamed.json` was
-re-run at the current tags:
-
-```
-$ vendor/revm/target/release/revme \
-    statetest items/062/fixture/eip7610_collision_renamed.json
-Test name: "create2collisionStorageParis" failed:
-state root mismatch:
-  got      0x9e0c81a717e7c51d5b58a1046e1e926ae30eeb3ee61b6831cbcc03e69d49a610
-  expected 0xd8ab138e6f7b8e2d34df887867c338fd6907c09ab390c31665c9c164fd93de0f
+Recorded output (verbatim key lines):
+```text
+Case A1 (CREATE2, bal=10, succeeds): target=0x2f2fe11EE106Fe5753d4C0C792584A52070F4800
+  CREATE2 succeeded=true, nonce=1, code=0x00..00deadbeef
+  post-commit slots: slot0=0x...deadbeef slot1=0x...deadbeef storageRoot=0x9ef4ac359b520e85a8d396b77c852eac6ed95cf7352f66c731fcd6e47cc58e43
+Case A2 (CREATE2, bal=0, succeeds):  CREATE2 succeeded=true, nonce=1, code=0x00..00deadbeef, slot0=0x...deadbeef, slot1=0x...deadbeef
+Case B1 (CREATE2, bal=10, reverts):  target=0x6Cc4E2E014078C33b491327B548E06054417b345
+  CREATE2 succeeded=false, child revert data=0x00..00deadbeef
+  post-commit state: exists=true nonce=0 code=0x slot0=0x...deadbeef storageRoot=0x4ae3a24841e4183a9b6b03501362e471ce86eb0866055d8ddb2514d0b74818ca
+Case B2 (CREATE2, bal=0, reverts):   CREATE2 succeeded=false, child revert data=0x00..00deadbeef, exists=true slot0=0x...deadbeef
+Control C1 (nonce=1) / C2 (code=0x00): CREATE2 succeeded=false (EIP-684 still active)
+Case D (top-level evm.Create, bal=10): target=0x6295eE1B4F6dD65047762F924Ecd367c17eaBf8f
+  err=<nil>, deployedCode=0x00..00deadbeef, slot0=0x...deadbeef, slot1=0x...deadbeef, initcode saw pre-existing slot0? true
 ```
 
-```
-$ /tmp/geth-evm statetest items/062/fixture/eip7610_collision_renamed.json
-"name": "create2collisionStorageParis", "pass": false, "fork": "Prague",
-  "error": "post state root mismatch:
-            got  f80c59c964196be76ffed56b99247e463d54dd64002716f276216810aded685a
-            want ac1766cb9e07fa14fcd78bb5256a65b9753644d7cfbb47e610c761d7d1e1b28b"
-```
+This live execution proves that after removing `eip7610.go`, geth allows `CREATE2` and tx-to-nil `CREATE` onto storage-only accounts even on `ChainID=1`, **and** initcode `SLOAD(0)` returns the pre-existing `0xdeadbeef` (which persists post-commit rather than being wiped).
 
-Both splits reproduce: revm/reth fails because the collision check is
-missing the storage-root condition entirely; geth fails on Prague
-because the synthetic fixture address falls outside the 28-account
-mainnet allowlist. The other four clients (erigon, besu, nethermind,
-ethrex) implement the three-condition check generically and pass on
-every chain.
+**Historical baseline (2026-05-07):** Prior to EIP-7610 retirement, `items/062/kurtosis_demo/` reproduced a live erigon ↔ reth/revm fork, and `fixture/eip7610_collision_renamed.json` (`create2collisionStorageParis`) split revm and non-mainnet geth against erigon/besu/nethermind/ethrex. At the 2026-12-13 pins that fixture is retired upstream and skipped by geth, besu, evm2, and nethermind, while ethrex still enforces its pre-retirement expectation.
+
+### Executable fuzzing vectors
+
+#### F1 — Four-way split: `CREATE2` onto storage-only account reading `SLOAD(0)`
+- **Pre-state:** `origin = 0xa94f...bf0b` (`bal = 1e18`, `nonce = 0`); `factory = 0x1000...0001` (`nonce = 1`, calls `CREATE2(0, 0, 12, 0)` on initcode `0x5f54806001555f5260205ff3`, which runs `SLOAD(0)`, `SSTORE(1, v)`, and returns `v` as 32-byte code); `target = 0x2f2fe11EE106Fe5753d4C0C792584A52070F4800` (`bal = 10`, `nonce = 0`, `code = 0x`, `storage[0] = 0xdeadbeef`).
+- **Trigger:** Tx from `origin` to `factory` (`gas = 1_000_000`, Prague/Osaka).
+- **Per-client expected outcome:**
+  - **besu / erigon / nethermind:** `CREATE2` succeeds; `SLOAD(0) == 0`; `code = 0x00..00` (32 zero bytes); `slot0 = 0` (wiped); `slot1 = 0`; `storageRoot = EmptyRootHash`.
+  - **evm2 / reth:** `CREATE2` succeeds; `SLOAD(0) == 0`; `code = 0x00..00`; `slot1 = 0`; **but `wipe_storage = false` retains `slot0 = 0xdeadbeef` in committed trie** (`storageRoot != EmptyRootHash`).
+  - **geth** *(live-verified)*: `CREATE2` succeeds; **`SLOAD(0) == 0xdeadbeef`**; `code = 0x00..00deadbeef`; `slot0 = 0xdeadbeef`; `slot1 = 0xdeadbeef`; `storageRoot = 0x9ef4ac35...`.
+  - **ethrex:** `CREATE2` collides on `has_storage`, pushes `0`, burns forwarded gas; `target` stays `{nonce = 0, code = 0x, slot0 = 0xdeadbeef}`.
+- **Divergence claim:** **Four distinct post-state roots** (plus receipt `gasUsed` divergence for ethrex's burned child gas and geth's `0 → 0xdeadbeef` `SSTORE` on `slot1`).
+
+#### F2 — Three-way split: reverting `CREATE2` returning `SLOAD(0)`
+- **Pre-state:** Same as F1, with initcode `0x5f545f526112345f5560205ffd` (`SLOAD(0)`, `MSTORE(0, v)`, `SSTORE(0, 0x1234)`, `REVERT(0, 32)`) targeting `0x6Cc4E2E014078C33b491327B548E06054417b345` (`bal = 10` or `0`, `nonce = 0`, `code = 0x`, `storage[0] = 0xdeadbeef`). Factory copies `RETURNDATACOPY` into `factory.slot0`.
+- **Trigger:** Tx from `origin` to `factory` (`gas = 1_000_000`).
+- **Per-client expected outcome:** **besu / erigon / evm2(reth) / nethermind** read `0`, revert with 32 zero bytes, restore `target.slot0 = 0xdeadbeef`, refund unspent gas (`factory.slot0 = 0`). **geth** *(live-verified)* reads `0xdeadbeef`, reverts with `0x00..00deadbeef`, restores `target.slot0 = 0xdeadbeef` (`factory.slot0 = 0xdeadbeef`). **ethrex** collides before initcode, empty returndata, burns all forwarded execution gas (`factory.slot0 = 0`).
+- **Divergence claim:** Three-way split across state root (`factory.slot0` in geth) and receipt `gasUsed` (ethrex).
+
+#### F3 — Top-level tx-to-nil `CREATE` onto storage-only account
+- **Pre-state:** `origin = 0xa94f...bf0b` (`nonce = 0`, `bal = 1e18`); `target = create_addr(origin, 0) = 0x6295eE1B4F6dD65047762F924Ecd367c17eaBf8f` (`bal = 10`, `nonce = 0`, `code = 0x`, `storage[0] = 0xdeadbeef`).
+- **Trigger:** Creation tx (`to = nil`, `data = 0x600260005360016000f3`, deploying `0x02` without touching storage).
+- **Per-client expected outcome:** **besu / erigon / nethermind** succeed (`status = 1`, `code = 0x02`, `nonce = 1`, `storage = {}`); **geth / evm2(reth)** succeed (`status = 1`, `code = 0x02`, `nonce = 1`, **`storage[0] = 0xdeadbeef`**); **ethrex** reverts (`status = 0`, `AddressAlreadyOccupied`, consumes full `tx.gas_limit`, `target` unchanged).
+- **Divergence claim:** Receipt root (`status` & `gasUsed` in ethrex) and three-way state-root split.
+
+#### F4 — Cross-block storage resurrection in `evm2`/`reth`
+- **Pre-state:** Same as F3.
+- **Trigger:** Block 1 deploys runtime bytecode `0x5f545f5260205ff3` (`SLOAD(0)` → `RETURN`) at `target`; Block 2 calls `target` and persists return data to a caller slot.
+- **Per-client expected outcome:** **besu / erigon / nethermind** return `0` in Block 2; **evm2 / reth** would return `0` within Block 1 (via `CacheDB`), **but return `0xdeadbeef` in Block 2 from the unwiped DB**; **geth** returns `0xdeadbeef` in both blocks; **ethrex** fails Block 1 deployment so Block 2 calls empty code.
+- **Divergence claim:** Block 1 state-root split and Block 2 execution-output + state-root divergence.
 
 ## Conclusion
 
-Confirmed cross-client divergence at upstream revm `bd898624` / reth
-`a60c3ee34` / geth `efd6cdcff`. The EIP-7610 storage-root condition of
-the EIP-684 collision check is implemented generically by erigon, besu,
-nethermind, ethrex; implemented as a hardcoded mainnet-only allowlist
-by go-ethereum (`core/vm/eip7610.go`); and **not implemented at all**
-by revm/reth (no `storage_root` field on `AccountInfo`, making the
-check structurally impossible without a data-model change).
-Mainnet-unreachable under Keccak-256 preimage resistance; **reproduced
-live as a consensus fork** on a kurtosis devnet (`kurtosis_demo/`).
-The state-test fixture re-run on 2026-05-07 confirms both splits at
-current Fusaka tags — revm and geth-on-non-mainnet both produce
-state-root mismatches against the spec post-state.
+Re-audit at the 2026-12-13 pins confirms a complete **EIP-7610 retirement flip** accompanied by a secondary storage-clearing split (`splits: [ethrex, geth, reth]`, `impact: custom-chain`, `status: source-code-reviewed`):
 
-`impact: custom-chain` — same class as item #52. Osaka inherits the
-Prague creation pipeline unchanged. **Fix required upstream in
-revm/reth** (data-model change to add `storage_root` to `AccountInfo`
-and check it in `create_account_checkpoint`); the geth allowlist
-approach is mainnet-correct but co-diverges with revm/reth on every
-non-mainnet chain. Status promoted to `final` after re-verification.
+1. **`ethrex`** is now the sole client still enforcing EIP-7610 (`has_storage` in `account.rs:528-530`, `execution_handlers.rs:152`, `system.rs:1385`) after EELS (`execution-specs#3417`) and the other five clients dropped it.
+2. **`geth`** *(live-verified via `items/062/probe/check_eip7610_removal.go`)* dropped `eip7610.go` without wiping pre-existing storage in `CreateContract`, so deployments onto a storage-only account inherit existing storage during initcode and at commit.
+3. **`evm2`/`reth`** hides pre-existing storage during initcode and same-block transactions via `AccountFlags::DISCARDS_STORAGE`, but commits `AccountStatus::InMemoryChange` (`wipe_storage = false`), leaving untouched DB slots unwiped in the committed trie.
+4. **`besu`, `erigon`, `nethermind`** agree on clean wipe semantics (allow creation, initcode `SLOAD == 0`, revert-safe restoration, persistent trie cleared on commit).
+
+**Reachability:** On canonical mainnet, only 28 closed pre-Spurious-Dragon accounts have `{nonce = 0, code = ∅, storage != ∅}`, all at Keccak-derived addresses unreachable under preimage resistance (per EIP-8253 Security Considerations); EIP-8253 proposes retiring them permanently via a one-time irregular nonce bump to `1`. The split is immediately forkable on custom chains, devnets, shadow forks, and state-test fixtures allocating storage-only genesis accounts.
+
+**Next steps:** Execute F1–F4 differentially across all six live client binaries to advance `status` from `source-code-reviewed` to `fuzzed`, remove `has_storage` in `ethrex`, and align post-retirement storage semantics (`clearStorage` vs inheritance) across `geth`, `evm2`/`reth`, and `besu`/`erigon`/`nethermind`.

@@ -68,7 +68,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#59](items/059/) | Prague/Osaka system contracts — system-call mechanism + EIP-7685 requests-hash | final |
 | [#60](items/060/) | EIP-4895 beacon-chain push withdrawals — cross-client audit | final |
 | [#61](items/061/) | EIP-4844 + EIP-7691 + EIP-7918 + EIP-7594 — blob mechanics across Prague→Osaka | final |
-| [#62](items/062/) | CREATE / CREATE2 contract-creation pipeline at Prague/Osaka — EIP-7610 split | final |
+| [#62](items/062/) | CREATE / CREATE2 contract-creation pipeline — EIP-7610 retirement flip | source-code-reviewed |
 | [#63](items/063/) | CALL / CALLCODE / DELEGATECALL / STATICCALL at Prague/Osaka | final |
 | [#64](items/064/) | Transaction validation pipeline + intrinsic gas at Prague/Osaka | final |
 | [#65](items/065/) | SSTORE / SLOAD gas schedule at Prague/Osaka | final |
@@ -113,7 +113,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#104](items/104/) | KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5) | final |
 | [#105](items/105/) | EIP-7685 requests hash composition | final |
 | [#106](items/106/) | EIP-6110 deposit log ABI parsing | final |
-| [#107](items/107/) | EIP-7002/7251 withdrawal & consolidation request bytes layout | final |
+| [#107](items/107/) | EIP-7002/7251/8282 request system calls — empty-code check flip | source-code-reviewed |
 | [#108](items/108/) | Block header `requestsHash` fork-gating validation | final |
 | [#109](items/109/) | EIP-7702 type-4 transaction with empty auth list & CREATE-type-4 | final |
 | [#110](items/110/) | EIP-7702 auth signature low-s rule (EIP-2 enforcement) | final |
@@ -194,3 +194,8 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#185](items/185/) | EIP-7594 6-blob-per-tx limit cross-client enforcement | final |
 | [#186](items/186/) | engine_hasBlobs — partial-blob availability EL API | final |
 | [#187](items/187/) | EIP-7594 cell KZG proofs in EIP-4844 tx-pool wrapper | final |
+| [#188](items/188/) | U256 balance addition overflow on CALL, CREATE/CREATE2, SELFDESTRUCT, and withdrawals | source-code-reviewed |
+| [#189](items/189/) | Unshipped evm2 post-v1.0.0 consensus and parallel-BAL bugs live in reth | source-code-reviewed |
+| [#190](items/190/) | evm2-jit soundness, EIP-8037 gas-spill overflow, and crash bugs in reth --jit | source-code-reviewed |
+| [#191](items/191/) | ethrex/main unmerged v34.0.0 canonical-cache, FCU-lock, and pre-commit persistence bugs | source-code-reviewed |
+| [#192](items/192/) | EIP-8037 total tx gas cap (2^32 - 1) and system-call state-gas reservoir split | source-code-reviewed |
