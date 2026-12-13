@@ -48,16 +48,18 @@ NUM_CLIENTS = 6
 IMPACT_RANK: dict[str, int] = {
     "mainnet-everyone": 0,
     "mainnet-proposer": 1,
-    "custom-chain": 2,
-    "synthetic-state": 3,
-    "contained": 4,
-    "unknown": 5,
+    "mainnet-glamsterdam": 2,
+    "custom-chain": 3,
+    "synthetic-state": 4,
+    "contained": 5,
+    "unknown": 6,
 }
 
 # Mainnet-reach column text per impact value.
 IMPACT_REACH: dict[str, str] = {
     "mainnet-everyone": "Active — anyone",
     "mainnet-proposer": "Active — proposer",
+    "mainnet-glamsterdam": "Active — Glamsterdam",
     "custom-chain": "D — custom chain",
     "synthetic-state": "D — synthetic state",
     "contained": "D — contained upstream",
