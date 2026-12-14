@@ -175,13 +175,13 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | source-code-reviewed |
 | [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | source-code-reviewed |
 | [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | final |
-| [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | final |
+| [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | source-code-reviewed |
 | [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251 / EIP-8282) inclusion | source-code-reviewed |
 | [#171](items/171/) | EIP-7928 post-execution BAL index bump (remediated via evm2) | source-code-reviewed |
 | [#172](items/172/) | EIP-7928 BAL size-cap enforcement | final |
 | [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | source-code-reviewed |
 | [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | final |
-| [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | final |
+| [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | source-code-reviewed |
 | [#176](items/176/) | EIP-7928 BAL recording for EIP-2935 and EIP-4788 pre-exec system calls (remediated via evm2) | source-code-reviewed |
 | [#177](items/177/) | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | final |
 | [#178](items/178/) | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | final |
@@ -191,9 +191,9 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#182](items/182/) | EIP-8024 DUPN / SWAPN / EXCHANGE opcodes | final |
 | [#183](items/183/) | EIP-8246 remove SELFDESTRUCT burn | final |
 | [#184](items/184/) | bal-devnet-7 re-audit harness | source-code-reviewed |
-| [#185](items/185/) | EIP-7594 6-blob-per-tx limit cross-client enforcement | final |
+| [#185](items/185/) | EIP-7594 6-blob-per-tx limit cross-client enforcement | source-code-reviewed |
 | [#186](items/186/) | engine_hasBlobs — partial-blob availability EL API | final |
-| [#187](items/187/) | EIP-7594 cell KZG proofs in EIP-4844 tx-pool wrapper | final |
+| [#187](items/187/) | EIP-7594 cell KZG proofs in EIP-4844 tx-pool wrapper | source-code-reviewed |
 | [#188](items/188/) | U256 balance addition overflow on CALL, CREATE/CREATE2, SELFDESTRUCT, and withdrawals | source-code-reviewed |
 | [#189](items/189/) | Unshipped evm2 post-v1.0.0 consensus and parallel-BAL bugs live in reth | source-code-reviewed |
 | [#190](items/190/) | evm2-jit soundness, EIP-8037 gas-spill overflow, and crash bugs in reth --jit | source-code-reviewed |

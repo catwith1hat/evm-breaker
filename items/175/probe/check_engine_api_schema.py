@@ -17,9 +17,12 @@ C# default System.Text.Json camelCase policy on PascalCase property;
 Go json:"..." struct tag; Java @JsonGetter; etc.).
 
 Combined with the source-level matrix in §Findings, this probe
-closes #175 as `final`. The empty-BAL serialisation operational
-divergence (nethermind always-include vs others omit-on-null) is
-documented at the source level; not consensus-relevant.
+verifies camelCase `blockAccessList` wire naming at the 2026-12-13
+client pins. Operational serialization differences (e.g., `ethrex`
+`ExecutionPayloadBodyV2` `skip_serializing_if` omitting `blockAccessList`
+instead of `null`, `nethermind` `JsonIgnoreCondition.Never`, and
+`engine_newPayloadV5` validation differences) are documented in
+`items/175/README.md`.
 
 Usage:
 
@@ -38,49 +41,45 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 #  declaration in the canonical engine-API-payload definition)
 CLIENT_CHECKS = [
     # geth: Go json struct tag — direct camelCase.
-    # vendor/go-ethereum/beacon/engine/types.go:104
-    #     BlockAccessList *bal.BlockAccessList `json:"blockAccessList"`
+    # vendor/go-ethereum/beacon/engine/types.go:111,567
+    #     BlockAccessList []byte         `json:"blockAccessList,omitempty"`
+    #     BlockAccessList *hexutil.Bytes `json:"blockAccessList"`
     ("geth",
      "vendor/go-ethereum/beacon/engine/types.go",
-     r'`json:"blockAccessList"`?'),
+     r'`json:"blockAccessList(,omitempty)?"`'),
 
-    # besu: Java @JsonGetter explicit camelCase value.
-    # vendor/besu/.../EngineGetPayloadResultV6.java:251
-    #     @JsonGetter(value = "blockAccessList")
+    # besu: EngineGetPayloadResultV6 delegates to ExecutionPayloadV4, which
+    # uses @JsonSetter("blockAccessList") and BlockAccessListJson serializer;
+    # ExecutionPayloadBodiesV2 uses @JsonGetter(value = "blockAccessList").
     ("besu",
-     "vendor/besu/ethereum/api/src/main/java/org/hyperledger/besu/ethereum/api/jsonrpc/internal/results/EngineGetPayloadResultV6.java",
-     r'@JsonGetter\(value\s*=\s*"blockAccessList"\)|@JsonProperty\(.*"blockAccessList"\)'),
+     "vendor/besu/ethereum/api/src/main/java/org/hyperledger/besu/ethereum/api/jsonrpc/internal/parameters/ExecutionPayloadV4.java",
+     r'@JsonSetter\("blockAccessList"\)|@JsonGetter\(value\s*=\s*"blockAccessList"\)|@JsonProperty\(.*"blockAccessList"\)'),
 
-    # erigon: Go json struct tag — direct camelCase with omitempty.
-    # vendor/erigon/execution/engineapi/engine_types/jsonrpc.go:53
-    #     BlockAccessList hexutil.Bytes `json:"blockAccessList,omitempty"`
+    # erigon: Go json struct tag — direct camelCase with omitempty on ExecutionPayload
+    # (and without omitempty on ExecutionPayloadBodyV2).
+    # vendor/erigon/execution/engineapi/engine_types/jsonrpc.go:54,165
     ("erigon",
      "vendor/erigon/execution/engineapi/engine_types/jsonrpc.go",
-     r'`json:"blockAccessList,omitempty"`?'),
+     r'`json:"blockAccessList(,omitempty)?"'),
 
     # nethermind: C# default System.Text.Json camelCase policy on
     # PascalCase property — verify property is named exactly
-    # `BlockAccessList`. vendor/nethermind/.../ExecutionPayloadV4.cs:67
+    # `BlockAccessList`. vendor/nethermind/.../ExecutionPayloadV4.cs:272
     ("nethermind",
      "vendor/nethermind/src/Nethermind/Nethermind.Merge.Plugin/Data/ExecutionPayloadV4.cs",
-     r'public sealed override byte\[\]\?\s+BlockAccessList\s*\{\s*get;\s*set;\s*\}'),
+     r'public sealed override byte\[\]\?\s+BlockAccessList\s*\{'),
 
     # ethrex: Rust serde rename_all=camelCase struct annotation
-    # combined with snake_case `block_access_list` field. The struct-
-    # level annotation lifts the field to camelCase on the JSON wire.
-    # vendor/ethrex/crates/networking/rpc/types/payload.rs
+    # combined with snake_case `block_access_list` field.
+    # vendor/ethrex/crates/networking/rpc/types/payload.rs:20,421,465,1043
     ("ethrex",
      "vendor/ethrex/crates/networking/rpc/types/payload.rs",
      r'#\[serde\(rename_all\s*=\s*"camelCase"\)\]'),
 
-    # reth: ExecutionPayloadV4 lives in upstream alloy_rpc_types_engine
-    # with #[serde(rename_all = "camelCase")] — verified manually via
-    # `gh api repos/alloy-rs/alloy/contents/crates/rpc-types-engine/src/payload.rs`.
-    # Locally we verify reth wires the upstream type and uses
-    # `block_access_list` as the Rust field (which the upstream
-    # rename_all converts to `blockAccessList` on the wire).
-    # vendor/reth/crates/rpc/rpc-engine-api/src/engine_api.rs has
-    # the consumer; the type comes from `alloy_eips`.
+    # reth: ExecutionPayloadV4 and ExecutionPayloadBodyV2 come from
+    # upstream alloy_rpc_types_engine (v2.8.0 in Cargo.lock) with
+    # #[serde(rename_all = "camelCase")]. Locally we verify reth wires
+    # the upstream type and uses `block_access_list` as the Rust field.
     ("reth",
      "vendor/reth/crates/rpc/rpc-engine-api/src/engine_api.rs",
      r'block_access_list'),

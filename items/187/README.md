@@ -1,25 +1,25 @@
 ---
-status: final
+status: source-code-reviewed
 impact: contained
-last_update: 2026-05-10
+last_update: 2026-12-14
 builds_on: [127]
 eips: [EIP-4844, EIP-7594]
-splits: [erigon]
-# main_md_summary: EIP-7594 §"Networking" requires blob-tx senders to compute cell KZG proofs and include them in the EIP-4844 tx-pool wrapper. All 6 clients implement cell-proof support; geth/besu/reth/ethrex/nethermind hard-cutoff V0 wrappers post-Osaka. erigon auto-upgrades V0→V1 server-side at JSON-RPC submission (rpc/jsonrpc/send_transaction.go:64-70) for tooling backward compat — spec-text deviation but consensus-preserving (V1 wrappers propagate normally).
-go_ethereum_version: v1.17.2-116-g73944e329
-ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
-besu_version: 26.4.0-27-ga2f3330170
-reth_version: v2.1.0-105-g8ebfaff13
-revm_version: v106-84-gab63aab0
-erigon_version: v3.0.0-beta1-3695-gdf1a3b2601
-nethermind_version: 1.14.1-4180-g2b8b649217
+splits: [geth, besu, erigon]
+# main_md_summary: EIP-7594 §"Networking" requires blob-tx senders to compute cell KZG proofs and include them in the EIP-4844 tx-pool wrapper. All 6 clients verify cell proofs and reject V0 wrappers from P2P peers post-Osaka. At JSON-RPC submission under default configs, the split shifted from 5-vs-1 (erigon only, May 2026) to 3-vs-3 (2026-12-13): geth, besu, and erigon silently auto-upgrade V0→V1 server-side, while reth, ethrex, and nethermind hard-reject V0 by default (reth/nethermind offer opt-in flags). Consensus-preserving (contained): canonical V1 wrappers propagate.
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 187: EIP-7594 cell KZG proofs in EIP-4844 tx-pool wrapper
 
 ## Summary
 
-EIP-7594 §"Networking":
+EIP-7594 §"Networking" (`vendor/EIPs/EIPS/eip-7594.md:38-64`):
 
 > This EIP introduces cell KZG proofs, which are used to prove
 > that a KZG commitment opens to a cell at the given index.
@@ -35,12 +35,32 @@ EIP-7594 §"Networking":
 > proofs themselves and include them in the EIP-4844
 > transaction pool wrapper for blob transactions.
 
-The EIP-4844 tx-pool wrapper format is extended: each blob
-carries an array of per-cell KZG proofs (CELLS_PER_EXT_BLOB =
-128) in addition to the (blob, KZG commitment) tuple. ELs must
-parse the extended wrapper, verify each cell proof against the
-cell + commitment, and (for proposers) re-verify or trust the
-sender's proofs at block production.
+The EIP-4844 tx-pool wrapper format is extended to
+`rlp([tx_payload_body, wrapper_version, blobs, commitments, cell_proofs])`
+with `wrapper_version = 1` and `CELLS_PER_EXT_BLOB = 128` cell
+proofs per blob. ELs must parse the extended wrapper, enforce
+exact length/versioned-hash invariants, verify each cell proof
+against the extended blob cells and commitment, and reject
+legacy V0 wrappers post-Osaka.
+
+**Historical May 2026 vs. 2026-12-13 re-verification:** In May
+2026, this item recorded a 5-vs-1 split (`splits: [erigon]`)
+because `erigon` auto-upgraded V0→V1 wrappers server-side at
+JSON-RPC submission while the other five clients were classified
+as hard-cutting off V0 post-Osaka. Re-auditing all six clients
+on the **2026-12-13** pins shows the split has shifted to
+**3-vs-3** (`splits: [geth, besu, erigon]`): `geth` now also
+auto-upgrades V0→V1 at JSON-RPC (`SendRawTransaction` /
+`SendRawTransactionSync`), `besu`'s `OsakaTransactionPoolPreProcessor`
+likewise upgrades locally submitted (`isLocal`) V0 wrappers
+to V1 before validation (already present in May 2026 but
+misclassified as a hard cutoff), and `erigon` retains its
+JSON-RPC V0→V1 conversion. Meanwhile `reth`, `ethrex`, and
+`nethermind` hard-reject V0 at JSON-RPC submission under default
+configurations (though `reth` and `nethermind` expose opt-in
+flags). On P2P gossip (`PooledTransactions`), all six clients
+reject V0 wrappers post-Osaka. Consensus remains preserved
+(`impact: contained`).
 
 ## Question
 
@@ -53,17 +73,19 @@ For an EIP-4844 blob tx with extended EIP-7594 wrapper:
      or reject?
   4. Cell proof valid for the blob's commitment but the blob
      bytes don't match the commitment — accept or reject?
-  5. V0 wrappers post-fork: hard reject, or accept-and-upgrade?
+  5. V0 wrappers post-fork: hard reject, or accept-and-upgrade
+     (at JSON-RPC vs. P2P)?
 
 ## Hypotheses
 
-- **H1.** Each client uses `c-kzg-4844` (or its Rust binding) for
-  `verify_cell_kzg_proof_batch` — cryptographic verification
-  uniform.
+- **H1.** Each client uses `c-kzg-4844` (or `go-eth-kzg` /
+  `c-kzg` Rust binding) for `verify_cell_kzg_proof_batch` —
+  cryptographic verification uniform.
 - **H2.** Wrapper-shape divergence (count, ordering, duplicates)
   is the most likely surface.
 - **H3.** Empty cell-proof arrays / V0 wrappers post-fork: some
-  clients hard-reject, some accept-and-upgrade.
+  clients hard-reject, some accept-and-upgrade at JSON-RPC or
+  local submission.
 - **H4.** Block-production re-verification: a proposer that
   trusts the wrapper could be made to propose invalid blocks.
 
@@ -71,171 +93,253 @@ For an EIP-4844 blob tx with extended EIP-7594 wrapper:
 
 ### geth
 
-**Confirmed spec-aligned with hard V0/V1 cutoff (2026-05-10).**
+**Confirmed spec-text DEVIATION at JSON-RPC (2026-12-13):
+auto-upgrades V0→V1 server-side; hard V1 enforcement in txpool/P2P.**
+*(Shifted from May 2026, when geth was classified as a hard cutoff.)*
 
   * Wrapper struct: `vendor/go-ethereum/core/types/tx_blob.go:71-76`
-    `BlobTxSidecar` with `Version byte` field. V0 = 1 proof per
-    blob (legacy EIP-4844); V1 = 128 cell proofs per blob
-    (EIP-7594).
-  * Helpers: `CellProofsAt(idx)` at `tx_blob.go:100-112`
-    extracts proofs `[idx*CellProofsPerBlob :
-    (idx+1)*CellProofsPerBlob]`. `ToV1()` at lines 115-132
-    upgrades V0 → V1 by computing cell proofs in-process.
-  * Verify: `vendor/go-ethereum/core/txpool/validation.go:216`
-    `validateBlobSidecarOsaka()` calls
-    `kzg4844.VerifyCellProofs(sidecar.Blobs, sidecar.Commitments,
-    sidecar.Proofs)`. Count-pre-check at line 217.
-  * Fork-gate: dispatcher at line 198 routes to
-    `validateBlobSidecarOsaka` post-Osaka, `validateBlobSidecarLegacy`
-    pre-Osaka. Hard cutoff.
+    `BlobTxSidecar` with `Version byte` (`BlobSidecarVersion0 = 0`,
+    `BlobSidecarVersion1 = 1` at lines 38, 43).
+  * Helpers: `CellProofsAt(idx)` at `tx_blob.go:100-112` slices
+    `[idx*CellProofsPerBlob : (idx+1)*CellProofsPerBlob]`. `ToV1()`
+    at lines 115-132 computes cell proofs from `sc.Blobs` in-process
+    and sets `sc.Version = BlobSidecarVersion1`.
+  * Verify & pool validation: `vendor/go-ethereum/core/txpool/validation.go:140`
+    dispatches blob txs to `validateBlobSidecar()` (`validation.go:153-182`),
+    which enforces `sidecar.Version == types.BlobSidecarVersion1`
+    (lines 175-177) and `len(sidecar.Proofs) == len(sidecar.Commitments)*kzg4844.CellProofsPerBlob`
+    (lines 178-180). `BlobPool.Add()` (`vendor/go-ethereum/core/txpool/blobpool/blobpool.go:2102-2119`)
+    then converts to cell custody (`cQueue.convert`) and runs
+    `txpool.ValidateCells()` (`validation.go:184-221`), calling
+    `kzg4844.VerifyCells()` (`crypto/kzg4844/kzg4844.go:242`) ->
+    `VerifyCellKZGProofBatch`. `BlobPool.reinject()` (`blobpool.go:1571-1574`)
+    drops reorged V0 transactions post-Osaka.
+  * **JSON-RPC auto-upgrade (DEVIATION).**
+    `vendor/go-ethereum/internal/ethapi/api.go:1770-1780` (`SendRawTransaction`)
+    and `1793-1803` (`SendRawTransactionSync`):
+
+    ```go
+    // Convert legacy blob transaction proofs.
+    // TODO: remove in go-ethereum v1.17.x
+    if sc := tx.BlobTxSidecar(); sc != nil {
+        exp := api.currentBlobSidecarVersion()
+        if sc.Version == types.BlobSidecarVersion0 && exp == types.BlobSidecarVersion1 {
+            if err := sc.ToV1(); err != nil {
+                return common.Hash{}, fmt.Errorf("blob sidecar conversion failed: %v", err)
+            }
+            tx = tx.WithBlobTxSidecar(sc)
+        }
+    }
+    ```
+
+    Post-Osaka (`api.currentBlobSidecarVersion()` returns
+    `BlobSidecarVersion1` at lines 1754-1760), geth silently upgrades
+    V0 JSON-RPC submissions to V1 before `SubmitTransaction`, while
+    P2P submissions without JSON-RPC conversion are hard-rejected by
+    `validateBlobSidecar` (`validation.go:175`).
 
 ### besu
 
-**Confirmed spec-aligned with hard V0/V1 cutoff (2026-05-10).**
+**Confirmed spec-text DEVIATION at local/JSON-RPC submission
+(2026-12-13): auto-upgrades V0→V1 server-side; hard V1 enforcement
+for remote P2P.** *(Corrects May 2026 misclassification of
+`OsakaTransactionPoolPreProcessor` as a hard cutoff.)*
 
-  * Wrapper struct: `vendor/besu/datatypes/src/main/java/.../BlobsWithCommitments.java`
-    interface with `BlobProofBundle` enum-discriminated by
-    `BlobType` (KZG_PROOF vs KZG_CELL_PROOFS). Cell proofs
-    stored in single `List<KZGProof>` field; discriminator
-    determines interpretation.
-  * Verify: `vendor/besu/ethereum/core/src/main/java/.../kzg/CKZG4844Helper.java:152-157`
-    `verify4844Kzg()` dispatches on `BlobType`. KZG_CELL_PROOFS
-    branch calls `CKZG4844JNI.verifyCellKzgProofBatch(commitments,
-    cellIndexes, cells, proofs)`.
-  * Validation: `MainnetBlobsValidator.java` invokes
-    `verify4844Kzg()` during tx admission and block processing.
-  * Fork-gate: `OsakaTransactionPoolPreProcessor.java`
-    `convertToVersion1()` enforces V0→V1 conversion at fork
-    boundary; type system enforces KZG_PROOF or
-    KZG_CELL_PROOFS, not mixed.
+  * Wrapper struct:
+    `vendor/besu/datatypes/src/main/java/org/hyperledger/besu/datatypes/BlobsWithCommitments.java:20-65`
+    and `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/core/kzg/BlobsWithCommitments.java:37-81`
+    discriminated by `BlobType` (`BlobType.java:21-25`:
+    `KZG_PROOF(0)` vs `KZG_CELL_PROOFS(1)`).
+  * Verify:
+    `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/core/kzg/CKZG4844Helper.java:241-275`
+    `verify4844Kzg()` dispatches on `BlobType`; the `KZG_CELL_PROOFS`
+    branch calls `CKZG4844JNI.verifyCellKzgProofBatch(...)` (lines
+    258-262).
+  * Pool & P2P validation:
+    `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetBlobsValidator.java:166-235`
+    rejects unsupported `BlobType` at line 179 (`!acceptedBlobVersions.contains(...)`),
+    checks blob/commitment/hash counts (lines 189-203) and versioned
+    hashes (lines 207-217), and calls `verify4844Kzg()` (line 229).
+    `MainnetProtocolSpecs.java:1033` sets `acceptedBlobVersions` to
+    `Set.of(BlobType.KZG_CELL_PROOFS)` from Osaka onward (inherited
+    by BPO1, BPO2, Amsterdam).
+  * **Local/JSON-RPC auto-upgrade (DEVIATION).**
+    `MainnetProtocolSpecs.java:1035` attaches
+    `new OsakaTransactionPoolPreProcessor()`. In
+    `TransactionPool.addTransaction()` (`TransactionPool.java:285-288`),
+    `preProcessor.prepareTransaction(baseTransaction, isLocal)` runs
+    before `validateTransaction()`. In
+    `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/transactionpool/OsakaTransactionPoolPreProcessor.java:48-75`:
+    when `isLocal` is `true` (via `EthSendRawTransaction` ->
+    `addTransactionViaApi` at `TransactionPool.java:171-175`) and
+    `bwc.getBlobType() == BlobType.KZG_PROOF`, it calls
+    `CKZG4844Helper::convertToVersion1` (line 68), which verifies the
+    V0 proof and computes 128 cell proofs per blob before validation
+    and P2P broadcast. Remote P2P txs (`addRemoteTransactions`,
+    `isLocal = false` at `TransactionPool.java:208`) skip conversion
+    and are rejected by `MainnetBlobsValidator`.
 
 ### erigon
 
-**Confirmed spec-text DEVIATION (2026-05-10): auto-upgrade
-V0→V1 at JSON-RPC submission.**
+**Confirmed spec-text DEVIATION at JSON-RPC submission (2026-12-13):
+auto-upgrades V0→V1 server-side; hard V1 enforcement in txpool/P2P.**
+*(Unchanged from May 2026.)*
 
-  * Wrapper struct: `vendor/erigon/execution/types/blob_tx_wrapper.go:50-56`
-    `BlobTxWrapper` with `WrapperVersion byte` field.
-  * Verify: `vendor/erigon/common/crypto/kzg/go_eth_kzg.go:23`
-    `VerifyCellProofBatch` computes cells in-silo, calls
-    `gokzgCtx.VerifyCellKZGProofBatch(commitsExt, cellIndices,
-    cells, cellProofs)` at line 48.
-  * Validation: `transaction_marshalling.go:629` calls
-    `ValidateBlobTransactionWrapper()` (defined at
-    `blob_tx_wrapper.go:250`). Per-version count checks at
-    decode time.
-  * **Soft cutoff (DEVIATION).**
-    `vendor/erigon/rpc/jsonrpc/send_transaction.go:64-70`:
+  * Wrapper struct: `vendor/erigon/execution/types/blob_tx_wrapper.go:53-59`
+    `BlobTxWrapper` with `WrapperVersion byte`.
+  * Verify: `vendor/erigon/common/crypto/kzg/go_eth_kzg.go:25-79`
+    `VerifyCellProofBatch` / `VerifyCellProofBatchWithCells`
+    computes extension cells and calls
+    `gokzgCtx.VerifyCellKZGProofBatch(commitsExt, cellIndices, cells, cellProofs)`
+    at line 75.
+  * Pool & P2P validation:
+    `vendor/erigon/txnprovider/txpool/pool_txn_parser.go:333-343`
+    parses optional `wrapper_version` (`0x01` sets `proofsPerBlob = 128`;
+    omitted sets `1`; any other byte is rejected at line 339).
+    `vendor/erigon/txnprovider/txpool/pool.go:1573-1625`
+    `validateBlobSidecar()` enforces
+    `len(proofs) == len(blobs)*int(params.CellsPerExtBlob)` when
+    `p.isOsaka()` (lines 1588-1591), checks versioned hashes
+    (lines 1599-1603), and calls `libkzg.VerifyCellProofBatchWithCells`
+    (line 1606). Thus P2P V0 wrappers post-Osaka are rejected.
+  * **JSON-RPC auto-upgrade (DEVIATION).**
+    `vendor/erigon/rpc/jsonrpc/send_transaction.go:63-74`
+    (`SendRawTransaction`, also called by `SendRawTransactionSync` at
+    lines 91-98):
 
     ```go
-    if wrapper, ok := txn.(*types.BlobTxWrapper); ok &&
-       wrapper.WrapperVersion == 0 && cc.IsOsaka(...) {
+    if wrapper, ok := txn.(*types.BlobTxWrapper); ok && wrapper.WrapperVersion == 0 && cc.IsOsaka(uint64(time.Now().Unix())) {
         converted, err := wrapper.ConvertToV1()
-        // ...
+        if err != nil {
+            return common.Hash{}, fmt.Errorf("blob sidecar v0→v1 conversion failed: %w", err)
+        }
         txBytes = converted
     }
     ```
 
-    The TODO comment at line 62 notes: *"This allows users with
-    tooling that has not yet been updated for PeerDAS to still
-    submit blob transactions. The node computes the cell proofs
-    on their behalf. TODO: remove once ecosystem tooling fully
-    supports wrapper_version=1."*
+    The TODO comment at lines 64-66 still notes this is temporary
+    for pre-PeerDAS tooling. Because `ConvertToV1()` re-encodes
+    with `WrapperVersion = 1` and canonical cell proofs before
+    `api.txPool.Add`, the pooled and gossiped V1 wrapper matches
+    spec-compliant submissions.
 
-    EIP-7594 §"Networking" mandates "we instead REQUIRE blob
-    transaction senders to compute the proofs themselves and
-    include them" — erigon does not enforce this. The wrapper
-    is silently upgraded to V1 server-side. The V1 wrapper that
-    propagates is bit-for-bit equivalent to a directly-submitted
-    V1 wrapper, so consensus is preserved; no chain-split
-    vector.
+### evm2
 
-### revm
+**Confirmed spec-aligned with hard V0/V1 cutoff by default (2026-12-13).**
+*(In 2026-12-13 pins, `reth` uses `alloy-rs/evm2` v1.0.0 instead of `revm`.)*
 
-**revm doesn't host the txpool or wrapper validation pipelines —
-those live in reth.** revm exposes KZG primitives via
-`kzg-rs` / `c-kzg-4844`; reth integrates them.
-
-### reth
-
-**Confirmed spec-aligned with hard V0/V1 cutoff (2026-05-10).**
-
-  * Wrapper struct: `vendor/reth/crates/transaction-pool/src/blobstore/mem.rs:3-4`
-    imports `BlobAndProofV1, BlobAndProofV2` from
-    `alloy_eips::eip4844`. The variant enum
-    `BlobTransactionSidecarVariant` discriminates V1 (single
-    proof per blob) and V2 (128 proofs per blob) at the type
-    level — no version field, no mixing.
-  * Verify: cell-proof verification lives in upstream `alloy_eips`
-    + `c-kzg-rs`. reth integrates it via the
-    `BlobTransactionSidecarVariant` API.
-  * Validation: `transaction-pool/src/validate/eth.rs::validate_blob_transaction_format`
-    is the entry point. Engine RPC at
-    `vendor/reth/crates/rpc/rpc-engine-api/src/engine_api.rs:867,
-    911, 934` checks
-    `is_osaka_active_at_timestamp(current_timestamp)` to gate
-    V2 acceptance.
-  * Fork-gate: hard cutoff via type-system separation —
-    `BlobTransactionSidecarVariant` enum can't carry mixed V1+V2.
+  * **evm2 scope:** `vendor/evm2` does not host the transaction pool,
+    RLP wrapper decoding, or EIP-7594 cell-proof verification;
+    `vendor/evm2/crates/evm2/src/ethereum/eip4844.rs:54` only validates
+    `tx.blob_versioned_hashes` against `max_blobs_per_tx` during EVM
+    execution, and `vendor/evm2/crates/evm2/src/precompiles/kzg_point_evaluation/mod.rs:27-107`
+    implements the `0x0a` point-evaluation precompile (`c-kzg` /
+    `blst` / `arkworks`).
+  * **reth wrapper & verify:**
+    `vendor/reth/crates/transaction-pool/src/blobstore/mem.rs:6-9`
+    uses `alloy_eips::eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1}`
+    and `alloy_eips::eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant}`.
+    The type-level variant separates legacy `Eip4844` (V0) from
+    `Eip7594` (V1).
+  * **reth validation & fork-gate:**
+    `vendor/reth/crates/transaction-pool/src/validate/eth.rs:835-859`
+    checks `if self.eip7594 && self.fork_tracker.is_osaka_activated()`
+    and rejects `sidecar.is_eip4844()` with
+    `Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka`
+    (lines 839-843). Valid V1 sidecars are verified via
+    `cells.validate(hashes, self.kzg_settings.get())` (line 872) or
+    `transaction.validate_blob(&sidecar, self.kzg_settings.get())`
+    (line 893). Engine API `vendor/reth/crates/rpc/rpc-engine-api/src/engine_api.rs:1154,1199`
+    checks `is_osaka_active_at_timestamp(current_timestamp)` to reject
+    `get_blobs_v1` post-Osaka and serve `get_blobs_v2` (V2/EIP-7594).
+  * **JSON-RPC default:**
+    `vendor/reth/crates/rpc/rpc/src/eth/helpers/transaction.rs:39-86`
+    provides an **opt-in** V0→V1 converter gated on
+    `self.inner.force_blob_sidecar_upcasting()` (`--rpc.force-blob-sidecar-upcasting`),
+    which defaults to `false` (`vendor/reth/crates/rpc/rpc-eth-types/src/settings.rs:72`,
+    `vendor/reth/crates/node/core/src/args/rpc_server.rs:1205`).
+    Under default configuration, `reth` hard-rejects V0 wrappers
+    post-Osaka on both JSON-RPC and P2P.
 
 ### ethrex
 
-**Confirmed spec-aligned with hard V0/V1 cutoff (2026-05-10).**
+**Confirmed spec-aligned with hard V0/V1 cutoff (2026-12-13).**
+*(Unchanged from May 2026.)*
 
-  * Wrapper struct: `vendor/ethrex/crates/common/types/blobs_bundle.rs:28-37`
-    `BlobsBundle` with `version: u8` field. V0 = 1 proof/blob,
-    V1 = 128 proofs/blob.
-  * Verify: `vendor/ethrex/crates/common/crypto/kzg.rs:74-105`
-    `verify_cell_kzg_proof_batch()` expands commitments to 128
-    per blob (line 98-100), generates cell indices 0..127 per
-    blob (line 102), invokes `c_kzg::KzgSettings::verify_cell_kzg_proof_batch`
-    at line 94.
-  * Validation: `blobs_bundle.rs:143` `validate()` calls
-    `validate_cheap()` + `verify_kzg_proofs()` (lines 148-149).
-  * Fork-gate: hard cutoff at `blobs_bundle.rs:198`:
+  * Wrapper struct: `vendor/ethrex/crates/common/types/blobs_bundle.rs:32-41`
+    `BlobsBundle` with `version: u8` (`0` = 1 proof/blob, `1` = 128
+    cell proofs/blob).
+  * Verify: `vendor/ethrex/crates/common/crypto/kzg.rs:82-121`
+    `verify_cell_kzg_proof_batch()` computes cells via `compute_cells`
+    (lines 97-100), expands commitments to `CELLS_PER_EXT_BLOB`
+    (lines 104-109), generates indices `0..128` per blob (lines
+    110-112), and calls `c_kzg::KzgSettings::verify_cell_kzg_proof_batch`
+    (lines 102-119).
+  * Validation & fork-gate: `blobs_bundle.rs:156-163` `validate()`
+    runs `validate_cheap()` + `verify_kzg_proofs()`. At
+    `blobs_bundle.rs:231-238`:
 
     ```rust
-    if (self.version == 0 && fork >= Fork::Osaka) ||
-       (self.version != 0 && fork < Fork::Osaka) {
-        // error
+    let version_ok = if fork >= Fork::Osaka {
+        self.version == 1
+    } else {
+        self.version <= 1
+    };
+    if !version_ok {
+        return Err(BlobsBundleError::InvalidBlobVersionForFork);
     }
     ```
 
-    Cleanest explicit fork-gate across the six clients.
+    `eth_sendRawTransaction` (`vendor/ethrex/crates/networking/rpc/eth/transaction.rs:1401-1408`)
+    forwards directly to `add_local_blob_transaction_to_pool`
+    (`vendor/ethrex/crates/blockchain/blockchain.rs:8449-8518`)
+    without any V0→V1 conversion — hard-rejecting V0 on both JSON-RPC
+    and P2P post-Osaka.
 
 ### nethermind
 
-**Confirmed spec-aligned with hard V0/V1 cutoff (2026-05-10).**
+**Confirmed spec-aligned with hard V0/V1 cutoff by default (2026-12-13).**
+*(Updated paths since May 2026; optional hidden translator defaults to `false`.)*
 
-  * Wrapper struct:
-    `vendor/nethermind/src/Nethermind/Nethermind.Serialization.Rlp/TxDecoders/BlobTxDecoder.cs:18-21,
-    109-127` `ShardBlobNetworkWrapper` with `ProofVersion`
-    enum. RLP limits per version: `NetworkWrapperProofsCountLimit`
-    (V0) and `NetworkWrapperCellProofsCountLimit` (V1).
-  * Verify: `vendor/nethermind/src/Nethermind/Nethermind.Crypto/BlobProofsManagerV1.cs:83,
-    113` `BlobProofsManagerV1` invokes
-    `Ckzg.VerifyCellKzgProofBatch(flatCommitments, indices, cells,
-    proofs)`. Per-version managers: `BlobProofsManagerV0.cs`
-    and `BlobProofsManagerV1.cs`.
-  * Fork-gate: `BlobTxDecoder.cs:115-118` — RLP decoder rejects
-    `version > ProofVersion.V1` at decode time.
+  * Wrapper struct & RLP decode:
+    `vendor/nethermind/src/Nethermind/Nethermind.Serialization.Rlp/TxDecoders/ShardBlobNetworkWrapperRlp.cs:21-49`
+    decodes `[wrapper_version?, blobs, commitments, proofs]` into
+    `ShardBlobNetworkWrapper` (`ProofVersion.V0` / `ProofVersion.V1`),
+    rejecting `version > LatestVersion` (`ProofVersion.V1`) at lines
+    45-48 (`RlpReaderException`).
+  * Verify:
+    `vendor/nethermind/src/Nethermind/Nethermind.Crypto/BlobProofsManagerV1.cs:71-187`
+    checks lengths in `ValidateLengths()` (lines 71-127) and
+    verifies cell proofs in `ValidateProofs()` via
+    `Ckzg.VerifyCellKzgProofBatch(flatCommitments, indices, cells, wrapper.Proofs, cellCount, setup)`
+    at line 173 (or chunked parallel batches at lines 181-186).
+  * Pool & RPC validation:
+    `vendor/nethermind/src/Nethermind/Nethermind.TxPool/MempoolBlobTxValidator.cs:17-36`
+    (`IsWellFormed` / `IsProofVersionValid`, invoked by
+    `MalformedTxFilter.cs:70`) rejects `wrapper.Version != releaseSpec.BlobProofVersion`
+    with `TxErrorMessages.InvalidProofVersion`. `EthRpcModule.cs:481-496`
+    decodes raw txs and submits straight to the pool.
+  * **Opt-in translator (disabled by default):**
+    `vendor/nethermind/src/Nethermind/Nethermind.TxPool/TxPool.cs:1896-1904`
+    invokes `BlobProofsTranslator.TryTranslateToCurrentProofVersion`
+    (`BlobProofsTranslator.cs:20-41`) only when
+    `_txPoolConfig.ProofsTranslationEnabled` is `true`. In
+    `ITxPoolConfig.cs:108-111` and `TxPoolConfig.cs:42`,
+    `ProofsTranslationEnabled` defaults to `false` (enabled only by
+    `HivePlugin.cs:48` or explicit config). Under default config,
+    nethermind hard-rejects V0 post-Osaka on both JSON-RPC and P2P.
 
 ## Cross-reference table
 
-| Aspect | spec | geth | besu | erigon | nethermind | ethrex | reth/revm |
+| Aspect | spec | geth | besu | erigon | reth / evm2 | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| Wrapper struct supports cell proofs | required | ✓ Version byte | ✓ BlobType enum | ✓ WrapperVersion | ✓ ProofVersion | ✓ version u8 | ✓ Variant enum |
-| Cell-proof verify (c-kzg) | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Per-cell-index ordering enforced | required | ✓ CellProofsAt() | ✓ getCellIndexes() | ✓ sequential | ✓ chunked | ✓ sequential | ✓ implicit |
-| V0 reject post-Osaka (hard cutoff) | required (sender MUST include) | ✓ | ✓ | **✗ auto-upgrade** | ✓ | ✓ | ✓ |
+| Wrapper struct supports cell proofs | required | ✓ `Version` byte | ✓ `BlobType` enum | ✓ `WrapperVersion` | ✓ `Variant` enum | ✓ `version: u8` | ✓ `ProofVersion` |
+| Cell-proof verify (`c-kzg` / `go-eth-kzg`) | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Per-cell-index ordering enforced | required | ✓ `CellProofsAt()` | ✓ `getCellIndexes()` | ✓ sequential | ✓ implicit | ✓ sequential | ✓ sequential |
+| P2P V0 reject post-Osaka | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| JSON-RPC V0 reject post-Osaka (default) | required (sender MUST include) | **✗ auto-upgrade** | **✗ auto-upgrade** | **✗ auto-upgrade** | ✓ (opt-in flag off) | ✓ | ✓ (opt-in flag off) |
 | V1 wrapper propagated to peers | required | ✓ | ✓ | ✓ (post-conversion) | ✓ | ✓ | ✓ |
-| Block-validation rejects V0 post-fork | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-
-The "auto-upgrade" cell for erigon: a V0 wrapper submitted via
-JSON-RPC post-Osaka is converted to V1 before pool admission
-and propagation. The on-wire V1 wrapper is bit-for-bit
-equivalent to what a spec-compliant sender would have produced.
-Consensus is preserved.
+| Block-validation / CL Engine V1-only post-Osaka | required | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 ## Empirical tests
 
@@ -243,118 +347,142 @@ Consensus is preserved.
     blob tx wrapper (N blobs with N×128 cell proofs). Submit
     to each client; verify acceptance.
   * **F2 — Missing cell proofs.** Wrapper with N blobs but
-    N-1 cell-proof arrays. All six should reject (count check).
-  * **F3 — Reordered cell proofs.** Swap proofs i and j;
+    N-1 cell-proof arrays (or fewer than `128 * N` proofs). All
+    six reject (count check).
+  * **F3 — Reordered cell proofs.** Swap proofs `i` and `j`;
     verify rejection (cell-index ordering).
   * **F4 — Wrong-blob proofs.** Cell proofs valid for blob A
     but attached to blob B; verify rejection.
   * **F5 — V0 wrapper post-Osaka.** Submit a V0 wrapper via
-    JSON-RPC post-Osaka. **Five clients reject; erigon
-    auto-upgrades.** This is the documented deviation.
+    JSON-RPC (`eth_sendRawTransaction`) post-Osaka under default
+    client configurations. **Three clients (`reth`, `ethrex`,
+    `nethermind`) reject; three clients (`geth`, `besu`, `erigon`)
+    accept and auto-upgrade to V1.** On P2P (`PooledTransactions`),
+    all six clients reject V0 post-Osaka.
   * **F6 — Block-production re-verification.** Propose a block
-    with a tx whose wrapper has malformed cell proofs. Does the
-    proposer catch it before broadcast?
+    with a tx whose wrapper has malformed cell proofs. Verify
+    that pool admission / CL `engine_getBlobs` rejects before
+    broadcast.
 
-## Conclusion
+### Static probe anchor (2026-12-14)
 
-**Source-level verified 2026-05-10. Confirmed 5-vs-1 split on
-the spec-text "senders MUST include cell proofs" mandate;
-consensus-aligned across all six clients** because erigon's
-auto-upgrade preserves the on-wire V1 wrapper invariant.
-
-  * **geth / besu / reth / ethrex / nethermind** — hard-cutoff
-    V0 wrappers post-Osaka. Five different mechanisms (Osaka
-    validator dispatch, BlobType enum, type-system enum,
-    explicit fork+version guard, RLP decoder reject) but all
-    converge on "V0 rejected post-fork, V1 required".
-  * **erigon** — soft cutoff: V0 wrappers post-Osaka are
-    auto-upgraded to V1 server-side at the JSON-RPC submission
-    layer (`rpc/jsonrpc/send_transaction.go:64-70`). The TODO
-    comment notes this is transitional, for tooling that
-    hasn't updated for PeerDAS. Spec-text deviation; consensus-
-    preserving (the V1 wrapper that propagates is the same as
-    what a spec-compliant sender would have produced).
-
-The deviation classifies as `impact: contained` per the audit
-taxonomy: divergence at the spec-text level (sender obligations)
-caught by an upstream layer (server-side conversion before
-relay / block-validation).
-
-The fix (per erigon's own TODO) is to remove the auto-upgrade
-once ecosystem tooling fully supports `wrapper_version=1`.
-Until then, erigon's behaviour is more lenient than the spec
-text but doesn't break interop or consensus.
-
-The cryptographic verification surface (cell-proof checking
-against (cell, commitment, cell-index)) is uniform across all
-six clients via `c-kzg-4844` or its Rust binding. No divergence
-on the actual proof-verification math.
-
-## Empirical anchor (2026-05-10)
-
-`probe/check_cell_proofs_wrapper.py` is a static-analysis
-cross-check: for each client, it greps the canonical source
-location for the wrapper struct, cell-proof verify call site,
-and fork-gate / V0-V1 cutoff site.
-
-Run:
+`items/187/probe/check_cell_proofs_wrapper.py` was updated for the
+2026-12-13 client pins to verify wrapper structs, cell-proof
+verification call sites, P2P/txpool fork-gates, and JSON-RPC
+V0→V1 auto-upgrade vs. hard-reject sites across all six clients.
 
 ```
 $ python3 items/187/probe/check_cell_proofs_wrapper.py
 
 === Wrapper struct (must support cell proofs) ===
-  PASS  geth        BlobTxSidecar with Version byte field (V0/V1)
+
+  PASS  geth            BlobTxSidecar with Version byte field (V0/V1)
         tx_blob.go:71:  type BlobTxSidecar struct {
-  PASS  besu        BlobsWithCommitments + BlobType discriminator
-        BlobsWithCommitments.java
-  PASS  erigon      BlobTxWrapper.WrapperVersion field
-        blob_tx_wrapper.go:52:  WrapperVersion byte
-  PASS  reth        BlobTransactionSidecarEip7594 / BlobAndProofV2
-        mem.rs:3:  eip4844::{BlobAndProofV1, BlobAndProofV2}
-  PASS  ethrex      BlobsBundle with version u8 field
-        blobs_bundle.rs:28
-  PASS  nethermind  ShardBlobNetworkWrapper.ProofVersion enum
-        BlobTxDecoder.cs:18-21
+
+  PASS  besu            BlobsWithCommitments + BlobType discriminator
+        BlobsWithCommitments.java:20:  public interface BlobsWithCommitments {
+
+  PASS  erigon          BlobTxWrapper.WrapperVersion field
+        blob_tx_wrapper.go:55:  WrapperVersion byte
+
+  PASS  reth            BlobTransactionSidecarEip7594 / BlobAndProofV2 (alloy)
+        mem.rs:7:  eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+
+  PASS  ethrex          BlobsBundle with version u8 field
+        blobs_bundle.rs:32:  pub struct BlobsBundle {
+
+  PASS  nethermind      ShardBlobNetworkWrapper.ProofVersion enum
+        ShardBlobNetworkWrapperRlp.cs:21:  internal static class ShardBlobNetworkWrapperRlp
 
 === Cell-proof verification call site ===
-  PASS  geth        kzg4844.VerifyCellProofs (validation.go:216)
-  PASS  besu        CKZG4844JNI.verifyCellKzgProofBatch
-                    (CKZG4844Helper.java:152)
-  PASS  erigon      go-eth-kzg VerifyCellKZGProofBatch
-                    (go_eth_kzg.go:23)
-  PASS  reth        alloy BlobAndProofV2 + c-kzg integration
-  PASS  ethrex      c_kzg::KzgSettings::verify_cell_kzg_proof_batch
-                    (kzg.rs:74)
-  PASS  nethermind  Ckzg.VerifyCellKzgProofBatch
-                    (BlobProofsManagerV1.cs:113)
 
-=== Fork-gate / V0-V1 cutoff ===
-  PASS  geth        Osaka validator dispatcher (hard cutoff)
-                    validation.go:198
-  PASS  besu        MainnetBlobsValidator dispatch on BlobType
-  PASS  erigon      JSON-RPC auto-upgrade V0→V1 (soft cutoff — DEVIATION)
-                    send_transaction.go:64
-  PASS  reth        engine_api.rs is_osaka_active_at_timestamp
-                    engine_api.rs:867
-  PASS  ethrex      blobs_bundle.rs:198 (hard cutoff)
-                    if (version==0 && fork>=Osaka) || (version!=0 && fork<Osaka)
-  PASS  nethermind  BlobTxDecoder version > V1 reject (RLP decoder)
-                    BlobTxDecoder.cs:115
+  PASS  geth            kzg4844.VerifyCells (txpool/validation.go)
+        validation.go:184:  func ValidateCells(sidecar *types.BlobTxCellSidecar) error {
 
-Done. Checks: 18  Failures: 0
+  PASS  besu            CKZG4844JNI.verifyCellKzgProofBatch
+        CKZG4844Helper.java:25:  import ethereum.ckzg4844.CKZG4844JNI;
+
+  PASS  erigon          go-eth-kzg VerifyCellKZGProofBatch
+        go_eth_kzg.go:24:  // VerifyCellProofBatch verifies the cellproofs in batch, corresponding to a set of blobs
+
+  PASS  reth            alloy BlobTransactionSidecarVariant validate_blob + c-kzg
+        eth.rs:872:  if let Err(err) = cells.validate(hashes, self.kzg_settings.get()) {
+
+  PASS  ethrex          c_kzg::KzgSettings::verify_cell_kzg_proof_batch
+        kzg.rs:82:  pub fn verify_cell_kzg_proof_batch(
+
+  PASS  nethermind      Ckzg.VerifyCellKzgProofBatch
+        BlobProofsManagerV1.cs:173:  return Ckzg.VerifyCellKzgProofBatch(flatCommitments, indices, cells, wrapper.Proofs, cellCount, setup);
+
+=== P2P / txpool fork-gate (all 6 reject V0 from peers post-Osaka) ===
+
+  PASS  geth            validateBlobSidecar / ValidateCells enforces BlobSidecarVersion1
+        validation.go:175:  if sidecar.Version != types.BlobSidecarVersion1 {
+
+  PASS  besu            MainnetBlobsValidator acceptedBlobVersions (KZG_CELL_PROOFS post-Osaka)
+        MainnetBlobsValidator.java:179:  if (!acceptedBlobVersions.contains(blobsWithCommitments.getBlobType())) {
+
+  PASS  erigon          TxPool.validateBlobSidecar enforces CellsPerExtBlob proofs post-Osaka
+        pool.go:1589:  if len(proofs) != len(blobs)*int(params.CellsPerExtBlob) { // cell_proofs contains exactly CELLS_PER_EXT_BLOB * len(blobs) cell proofs
+
+  PASS  reth            EthTransactionValidator rejects V0 post-Osaka (UnexpectedEip4844SidecarAfterOsaka)
+        eth.rs:842:  Eip4844PoolTransactionError::UnexpectedEip4844SidecarAfterOsaka,
+
+  PASS  ethrex          blobs_bundle.rs validate_cheap (hard cutoff: self.version == 1)
+        blobs_bundle.rs:231:  let version_ok = if fork >= Fork::Osaka {
+
+  PASS  nethermind      MempoolBlobTxValidator.IsProofVersionValid (V1 post-Osaka)
+        MempoolBlobTxValidator.cs:36:  wrapper is not null && wrapper.Version != releaseSpec.BlobProofVersion ? TxErrorMessages.InvalidProofVersion : ValidationResult.Success;
+
+=== JSON-RPC V0→V1 policy (3 auto-upgrade vs 3 hard-reject default) ===
+
+  PASS  geth            JSON-RPC auto-upgrade V0→V1 (DEVIATION — SendRawTransaction/Sync)
+        api.go:1775:  if err := sc.ToV1(); err != nil {
+
+  PASS  besu            Local-submission auto-upgrade V0→V1 (DEVIATION — isLocal pre-processor)
+        OsakaTransactionPoolPreProcessor.java:68:  .map(CKZG4844Helper::convertToVersion1)
+
+  PASS  erigon          JSON-RPC auto-upgrade V0→V1 (DEVIATION — SendRawTransaction/Sync)
+        send_transaction.go:68:  if wrapper, ok := txn.(*types.BlobTxWrapper); ok && wrapper.WrapperVersion == 0 && cc.IsOsaka(uint64(time.Now().Unix())) {
+
+  PASS  reth            Opt-in upcasting defaults to false (hard-reject default)
+        settings.rs:72:  force_blob_sidecar_upcasting: false,
+
+  PASS  ethrex          Direct pass-through to validate_cheap (hard-reject V0)
+        transaction.rs:1404:  .add_local_blob_transaction_to_pool(
+
+  PASS  nethermind      ProofsTranslationEnabled defaults to false (hard-reject default)
+        TxPoolConfig.cs:42:  public bool ProofsTranslationEnabled { get; set; } = false;
+
+Done. Checks: 24  Failures: 0
 ```
 
-18/18 PASS — every client has the wrapper struct, cell-proof
-verify call site, and fork-gate site at the cited file:line.
-The probe documents in its summary that erigon's fork-gate is
-a soft cutoff (auto-upgrade) rather than a hard reject, marking
-the 5-vs-1 split. Consensus is preserved because the converted
-V1 wrapper is bit-for-bit equivalent to a spec-compliant
-direct submission.
+## Conclusion
 
-The probe doubles as an operational guard: if erigon removes
-the auto-upgrade per its own TODO comment, the matching regex
-at `send_transaction.go:64` would no longer find the
-`WrapperVersion == 0 && IsOsaka` pattern — surfacing as a
-FAIL until the probe is updated. At that point the item flips
-to `splits: []`, `impact: none`, `remediated: true`.
+**Source-level re-verified 2026-12-14 (2026-12-13 pins). Split
+shifted from 5-vs-1 (`[erigon]`) in May 2026 to 3-vs-3
+(`splits: [geth, besu, erigon]`) on the EIP-7594 §"Networking"
+sender cell-proof requirement; consensus remains preserved.**
+
+  * **reth / ethrex / nethermind** — hard-cutoff V0 wrappers
+    post-Osaka under default configurations on both JSON-RPC and
+    P2P (`UnexpectedEip4844SidecarAfterOsaka`,
+    `InvalidBlobVersionForFork`, `InvalidProofVersion`). Both
+    `reth` (`--rpc.force-blob-sidecar-upcasting`) and `nethermind`
+    (`TxPool.ProofsTranslationEnabled`) retain opt-in flags that
+    default to `false`.
+  * **geth / besu / erigon** — soft cutoff on local/JSON-RPC
+    submission: V0 wrappers submitted post-Osaka are silently
+    auto-upgraded to V1 server-side (`internal/ethapi/api.go:1774,1797`
+    in `geth`, `OsakaTransactionPoolPreProcessor.java:48-75` in
+    `besu`, and `rpc/jsonrpc/send_transaction.go:68-74` in `erigon`)
+    before pool insertion and P2P broadcast. All three still
+    hard-reject V0 wrappers received over P2P from peers.
+
+The deviation remains `impact: contained`: the spec-text sender
+obligation is relaxed at the RPC submission boundary, but the
+resulting V1 wrapper admitted to the pool and broadcast to peers
+is canonical, preserving consensus across all six clients. The
+cryptographic verification surface (cell-proof verification via
+`c-kzg-4844` / `go-eth-kzg` `VerifyCellKZGProofBatch`) is uniform
+across all six clients.

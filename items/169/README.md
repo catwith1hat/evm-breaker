@@ -1,381 +1,246 @@
 ---
-status: final
+status: source-code-reviewed
 impact: synthetic-state
-last_update: 2026-05-09
+last_update: 2026-12-14
 builds_on: [52, 60, 96, 160]
 eips: [EIP-4895, EIP-161, EIP-7928]
-splits: [ethrex]
-# main_md_summary: EIP-7928 says withdrawal recipients MUST be in BAL regardless of amount. All 6 clients record them — BAL hashes match. Ethrex composes with #60: BAL recorder records the recipient (extend_touched_addresses bypasses the amount filter), but the state-transition pipeline filters amount > 0 in process_withdrawals — recipient address is NOT actually touched in state, so EIP-161 cleanup of pre-existing empty accounts doesn't fire. The divergence shows up as a state-root mismatch, NOT a BAL hash mismatch.
-go_ethereum_version: v1.17.2-116-g73944e329
-ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
-besu_version: 26.4.0-27-ga2f3330170
-reth_version: v2.1.0-105-g8ebfaff13
-revm_version: v106-84-gab63aab0
-erigon_version: v3.0.0-beta1-3695-gdf1a3b2601
-nethermind_version: 1.14.1-4180-g2b8b649217
+splits: [geth, ethrex]
+# main_md_summary: EIP-7928 mandates withdrawal recipients in BAL regardless of amount. On 2026-12-13 pins, all 6 clients record amount=0 recipients with empty balance_changes (BAL hashes match). On synthetic pre-existing empty accounts, ethrex still skips EIP-161 deletion (process_withdrawals reads read-only on amount=0 and get_state_transitions skips was_empty removal), and geth's default parallel BAL root path (ApplyBlockAccessList) now also skips empty-change BAL entries and retains the empty account (geth sequential still deletes it).
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 169: EIP-7928 withdrawal recipient amount=0 inclusion in BAL
 
 ## Summary
 
-EIP-7928 §"Scope and Inclusion" mandates:
+EIP-7928 (`vendor/EIPs/EIPS/eip-7928.md`) §"Scope and Inclusion" (line 109) mandates including:
 
-> Withdrawal recipient addresses, regardless of whether the
-> withdrawal amount is non-zero
+> Withdrawal recipient addresses, regardless of whether the withdrawal amount is non-zero
 
-And §"Balance" (under recording semantics):
+And line 112 adds:
 
-> Withdrawal recipients (system withdrawals, EIP-4895)
+> Addresses with no state changes MUST still be present with empty change lists.
 
-The EIP separates **inclusion in `AccountChanges`** (always
-required) from **inclusion in `balance_changes`** (only if value
-changed). For an amount=0 withdrawal, the recipient address must
-be in BAL with empty change lists.
+Under §"Balance" (lines 231, 235) and §"Edge Cases (Normative)" (line 266), withdrawal recipients are included in `AccountChanges`, while unchanged balances (`pre == post`) MUST NOT appear in `balance_changes`. Thus, for an `amount == 0` withdrawal to address `X`, `X` must appear in the BAL with empty change lists.
 
-This composes interestingly with the audit's existing item **#60
-(final)**, which documented that ethrex's `process_withdrawals`
-contains a unique `filter(|withdrawal| withdrawal.amount > 0)`
-clause at `crates/vm/backends/levm/mod.rs:1877, 2109` — i.e.,
-ethrex never **touches** the recipient on amount=0 withdrawals.
-The five other clients use a touch-based path
-(`AddBalance(addr, 0)` / equivalent) that marks the account dirty
-even at amount=0, triggering EIP-161 cleanup of empty accounts.
+**Historical May 2026 finding:** On May 2026 pins (with `revm` v106), all six clients recorded `amount == 0` withdrawal recipients in the BAL with empty `balance_changes` (matching BAL hashes). However, `ethrex` (`crates/vm/backends/levm/mod.rs`) used `.filter(|withdrawal| withdrawal.amount > 0)` in `process_withdrawals` while separately calling `recorder.extend_touched_addresses(...)` for the BAL — creating an internal inconsistency where `ethrex` emitted `X` in the BAL without touching `X` in state, omitting EIP-161 cleanup of a pre-existing empty account (`splits: [ethrex]`, `impact: synthetic-state`).
 
-For BAL, the question is whether ethrex's `process_withdrawals`
-filter likewise prevents BAL recording — in which case ethrex
-diverges from the spec on every amount=0 withdrawal. The
-mapping from item #160 says:
-
-> ALL withdrawal recipients are recorded (via
-> `extend_touched_addresses()`), even if withdrawal amount is 0.
-> Per comment: "Withdrawal recipients regardless of amount. The
-> amount filter only applies to balance_changes, not
-> touched_addresses."
-> — `vendor/ethrex/crates/vm/backends/levm/mod.rs:344-350`
-
-So ethrex's BAL recorder is **explicit and spec-aligned**:
-amount=0 recipients are touched-addresses-recorded. **But** the
-recorded BAL entry will include the address with empty change
-lists, while the actual state transition (per item #60) does not
-touch the underlying account at all — so the post-state of an
-amount=0 withdrawal to a pre-existing empty account in ethrex
-omits the EIP-161 cleanup.
-
-This is an **internal inconsistency** in ethrex: the BAL says
-"this account was accessed", but the state transition didn't
-access it. On a Glamsterdam mainnet, ethrex would either:
-
-  1. Emit a BAL with the recipient included → other clients see
-     the same BAL → they validate it against their own state
-     transition (which DID touch the account and DID delete the
-     empty one) → state roots diverge.
-  2. Or emit a BAL without the recipient → fails BAL hash
-     validation against the BAL prepared by other clients.
-
-Either way the chain forks. This is the BAL-layer manifestation
-of the existing #60 / #52 / #96 ethrex EIP-161 bug.
-
-The other five clients' withdrawal-amount=0 BAL behaviour was
-not surfaced explicitly in the cross-client mapping — they
-likely all touch the account (per item #60's "5 clients
-PASS / ethrex FAIL" empirical finding) and therefore also
-record it in BAL.
+**2026-12-13 re-verification (`evm2` v1.0.0 & updated pins):**
+1. **BAL layer (all 6 spec-aligned):** All six clients — `geth`, `besu`, `erigon`, `evm2`/`reth`, `ethrex`, and `nethermind` — include `amount == 0` withdrawal recipients in the BAL with empty `balance_changes`. BAL hashes match across all six clients.
+2. **State-side EIP-161 touch/deletion on a pre-existing empty account (`synthetic-state`, 2-vs-4 split `[geth, ethrex]`):**
+   - `besu`, `erigon`, `evm2`/`reth`, and `nethermind` all touch and delete a pre-existing empty account receiving an `amount == 0` withdrawal under EIP-161 in both sequential and parallel BAL paths.
+   - `ethrex` **remains divergent** in all paths: `process_withdrawals` (`crates/vm/backends/levm/mod.rs:19233-19238`) now branches `if withdrawal.amount == 0 { db.get_account(address)...; continue; }` (read-only, never marks the account modified), `get_state_transitions` / `get_state_transitions_tx` (`crates/vm/levm/src/db/gen_db.rs:2142-2143, 2344-2345`) explicitly skip removing `was_empty` accounts, and parallel BAL `bal_to_account_updates` (`levm/mod.rs:13132-13139`) skips `!has_writes` accounts.
+   - `geth` **now exhibits a parallel-vs-sequential split**: sequential `ProcessWithdrawals` (`core/state_processor.go:256-270`) calls `AddBalance` -> `s.touch()` -> `finaliseAmsterdam` and deletes the pre-existing empty account, **but** `geth`'s default Amsterdam parallel block-validation path (`core/state_processor.go:71-73` -> `core/state_processor_parallel.go:196` -> `core/state/statedb_eip_7928.go:93-95`) computes the state root via `StateDB.ApplyBlockAccessList`, which skips `!entry.mutated()` entries and retains the pre-existing empty account. `core/blockchain.go:2415-2428` validates that root directly without a sequential fallback.
 
 ## Question
 
 For a block containing a withdrawal `(address X, amount 0)`:
 
-  1. Is `X` present in each client's `BlockAccessList`?
-  2. Are `balance_changes` for `X` empty (since amount=0 means no
-     balance change)?
-  3. Does ethrex's BAL include `X` (per the comment above) while
-     ethrex's state transition does NOT touch `X` (per item #60)?
-     If so, what `block_access_list_hash` does ethrex compute?
-  4. What `block_access_list_hash` does each of the other five
-     clients compute? Are they identical?
+1. Is `X` present in each client's `BlockAccessList`?
+2. Are `balance_changes` for `X` empty (since `amount == 0` leaves the balance unchanged)?
+3. When `X` is a pre-existing empty account (`nonce: 0, balance: 0, code: empty, storage: empty`), do both sequential and parallel BAL execution paths in each client perform EIP-161 deletion of `X` while still emitting `X` in the BAL?
+4. On which observable (BAL hash vs. post-state root) does any cross-client divergence appear?
 
 ## Hypotheses
 
-- **H1.** geth, besu, erigon, nethermind, reth/revm all touch
-  the recipient on amount=0 withdrawals (per the per-opcode
-  recording model) and include `X` in BAL with empty change
-  lists.
-- **H2.** ethrex's BAL recorder follows the explicit
-  `extend_touched_addresses()` path and includes `X` in BAL,
-  matching H1.
-- **H3.** ethrex's state-transition pipeline (per item #60) does
-  NOT touch the recipient's underlying state on amount=0
-  withdrawals. The state root differs from the other five clients.
-- **H4.** The BAL hashes are therefore identical across all six
-  clients (H1+H2 agree on the BAL contents) — but the state
-  roots differ. So the chain-split signal is the post-state
-  root mismatch, not the BAL hash mismatch.
-- **H5.** Conversely: if **revm/reth's** post-hoc state-delta
-  recorder doesn't include amount=0 recipients (because there's
-  no `EvmState` mutation), then **revm/reth diverges from the
-  other 5** on the BAL — adding a second axis on top of #164.
+- **H1.** All six clients (`geth`, `besu`, `erigon`, `evm2`/`reth`, `ethrex`, `nethermind`) record `X` in the BAL with empty `balance_changes` on `amount == 0` withdrawals, so BAL hashes match across all six.
+- **H2.** `besu`, `erigon`, `evm2`/`reth`, and `nethermind` touch and delete a pre-existing empty `X` via EIP-161 on `amount == 0` withdrawals in all execution paths.
+- **H3.** `ethrex` still fails to touch/delete a pre-existing empty `X` on `amount == 0` withdrawals (both in `process_withdrawals` and in parallel BAL `bal_to_account_updates`), producing a post-state root mismatch against canonical clients.
+- **H4.** Clients that derive the post-state root directly from the BAL without re-running state touches (such as `geth`'s `ApplyBlockAccessList` parallel path) also miss EIP-161 deletion on pre-existing empty accounts whose BAL entry has empty change lists.
 
 ## Findings
 
-### Spec
-
-EIP-7928 line 106 (under §"Scope and Inclusion") and line 227
-(under §"Balance"): inclusion required regardless of amount.
-
 ### geth
 
-**Confirmed spec-aligned (2026-05-09).**
+**BAL-aligned; sequential state-aligned, default parallel BAL path NOT EIP-161-aligned on pre-existing empty accounts (2026-12-14).**
 
-`vendor/go-ethereum/consensus/beacon/consensus.go:347-363`:
-
-```go
-// ensure that target account is included as a read in the
-// BAL even if the withdrawal amount is zero
-state.GetBalance(w.Address)               // line 354
-state.AddBalance(w.Address, amount, ...)  // line 359
-```
-
-The explicit `GetBalance(w.Address)` at line 354 is **deliberate**
-spec-alignment — the team added it specifically to ensure
-amount=0 recipients land in the BAL via the canonical access-list
-hooks. ✓
+- **Withdrawal & BAL recording (moved from May 2026):** Withdrawal application moved from `consensus/beacon/consensus.go` (which now delegates PoS finalization to `StateProcessor.Process`) into `vendor/go-ethereum/core/state_processor.go:256-270` (`ProcessWithdrawals`). The explicit `state.GetBalance(w.Address)` from May 2026 was removed; `ProcessWithdrawals` now loops over all `withdrawals` without an amount filter and calls `evm.StateDB.AddBalance(w.Address, amount, tracing.BalanceIncreaseWithdrawal)` (`line 264`), then `evm.StateDB.Finalise(rules)` (`line 266`) and merges the resulting access list into `blockAccessList` (`line 268`).
+- **BAL inclusion mechanism:** `StateDB.AddBalance` (`vendor/go-ethereum/core/state/statedb.go:460-466`) calls `s.getOrNewStateObject(addr)` -> `s.getStateObject(addr)` (`statedb.go:658-660`), which unconditionally calls `s.stateAccessList.AccountRead(addr)`. In `finaliseAmsterdam` (`statedb.go:909-976`), `recordAccessListChanges` (`statedb.go:877-906`) only records `BalanceChange` when `state.balanceSet && balance.Cmp(state.balance) != 0`. Thus `amount == 0` recipients are present in the BAL with empty change lists.
+- **State-side EIP-161 (sequential):** `stateObject.AddBalance` (`vendor/go-ethereum/core/state/state_object.go:485-495`) checks `if amount.IsZero() { if s.empty() { s.touch() } }` (`lines 488-491`), adding `addr` to `s.journal.mutations`; `finaliseAmsterdam` (`statedb.go:946-952`) then deletes the empty object (`s.markDelete(addr)`).
+- **State-side EIP-161 (parallel BAL path — divergent on synthetic pre-existing empty account):** Under Amsterdam when `block.AccessList() != nil` (and no tracer, witness, or `DisableParallelExecution`), `StateProcessor.Process` (`core/state_processor.go:69-74`) routes to `p.processParallel` (`vendor/go-ethereum/core/state_processor_parallel.go:155-372`), which concurrently computes the state root via `statedb.ApplyBlockAccessList(accessList)` (`line 196`) -> `statedb.IntermediateRoot(...)` (`line 202`). In `applyBlockAccessList` (`vendor/go-ethereum/core/state/statedb_eip_7928.go:72-133`), lines 93-95 check:
+  ```go
+  if !entry.mutated() {
+      continue
+  }
+  ```
+  Because an `amount == 0` withdrawal emits an empty-change BAL entry (`!entry.mutated()`), `ApplyBlockAccessList` skips `C` without loading or deleting it. `blockchain.go:2415-2428` validates `statedb`'s root via `ValidateState` with no sequential fallback, so `geth`'s default parallel validator rejects a canonical block whose state root deleted `C` (confirmed empirically by probe `C3`).
 
 ### besu
 
-**Confirmed spec-aligned (2026-05-09).**
+**Confirmed spec-aligned on both BAL and state-side EIP-161 (2026-12-14).**
 
-`vendor/besu/ethereum/.../mainnet/WithdrawalsProcessor.java:28-46`
-calls `addTouchedAccount(account.getAddress())` unconditionally
-per withdrawal. ✓
+- `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/WithdrawalsProcessor.java:28-48` iterates over every `Withdrawal` without an amount filter:
+  - Calls `withdrawalsUpdater.getOrCreate(withdrawal.getAddress())` (`line 35`) and `account.incrementBalance(withdrawal.getAmount().getAsWei())` (`line 36`).
+  - Calls `accessLocationTracker.get().addTouchedAccount(account.getAddress())` (`line 38`).
+  - Calls `withdrawalsUpdater.clearAccountsThatAreEmpty()` (`line 41`), deleting any pre-existing empty recipient via EIP-161 before `builder.apply(tracker, withdrawalsUpdater)` (`line 45`) and `commit()` (`lines 46-47`).
+- `AccessLocationTracker.java:126-135, 214-267` (used under the post-execution `sharedIndex = true` tracker created at `AbstractBlockProcessor.java:392-396`) keeps the address in the BAL from `touchedAccounts` while omitting `postBalance` when `indexStart.balance.isZero()` on deletion (`line 235`) or when `newBalance.equals(indexStart.balance)` (`line 243`).
+- `BalConcurrentTransactionProcessor.java` parallelizes transactions only; `AbstractBlockProcessor.java:398-414` still executes `WithdrawalsProcessor` sequentially against `worldState.updater()`, so state-root calculation always reflects `clearAccountsThatAreEmpty()`.
 
 ### erigon
 
-**Confirmed spec-aligned (2026-05-09).**
+**Confirmed spec-aligned on both BAL and state-side EIP-161 (2026-12-14).**
 
-`vendor/erigon/execution/protocol/rules/merge/merge.go:180-190`
-loops over withdrawals with no amount filter, calls
-`state.AddBalance(addresses.InternAddress(w.Address),
-*amountInWei, ...)` for each. The standard AddBalance path
-marks the recipient touched even at amount=0. ✓
+- `vendor/erigon/execution/protocol/rules/merge/merge.go:184-197` iterates over all `withdrawals` without an amount filter and calls `state.AddBalance(accounts.InternAddress(w.Address), *amountInWei, tracing.BalanceIncreaseWithdrawal)` (`line 192`).
+- Both sequential (`vendor/erigon/execution/protocol/block_exec.go:381`) and parallel (`vendor/erigon/execution/stagedsync/exec3_parallel.go:3456`) block-finalization paths call `ts.StartAccessRecording()` immediately before `engine.Finalize(...)`. As documented at `vendor/erigon/execution/state/transaction_state.go:2557-2564`:
+  > Block finalization re-enables it (Prepare only runs for user txs) so that an address touched but left absent — e.g. a zero-amount withdrawal recipient — still reaches the BAL as an access-only entry: its reads are validation-only and FinalizedWrites withholds its created-empty writes.
+- In `TransactionState.AddBalance` (`transaction_state.go:1046-1051`), `if amount.IsZero() { return ts.TouchAccount(addr) }`. `TouchAccount` (`transaction_state.go:1078-1117`) calls `ts.accountBase(addr, true)` (recording the access) and, when empty or absent, calls `ts.recordWriteBalance(addr, uint256.Int{})` (calling `ts.MarkAddressAccess(addr, true)`).
+- `ts.FinalizedWrites(chainRules)` (`transaction_state.go:2140-2169`) calls `withholdCreatedEmptyAccounts` (`2289-2314`) to drop created-empty writes and `encodeExistingEmptyRemovals` (`2232-2282`) to emit `writes.SetEmptyRemoval(addr, ts.Version())` for pre-existing empty accounts (`!bal.IsZero() || nonce != 0 || !codeHash.IsEmpty()`). `ts.reads.access` retains the address for `MergeTxIOInto`, producing an empty-change BAL entry while deleting the pre-existing empty account from state in both sequential and parallel execution.
 
-### revm
+### evm2
 
-**Confirmed spec-aligned (2026-05-09).**
+**Confirmed spec-aligned on both BAL and state-side EIP-161 (`vendor/evm2` v1.0.0 & `vendor/reth`, 2026-12-14).**
 
-`vendor/revm/bins/revme/src/cmd/blockchaintest/post_block.rs:37-48`
-loops over withdrawals (no amount filter) and calls
-`evm.ctx_mut().journal_mut().balance_incr(withdrawal.address,
-amount.saturating_mul(U256::from(ONE_GWEI)))`. The journal's
-`balance_incr` (in `crates/context/src/journal/inner.rs`)
-unconditionally calls `load_account_mut(db, address)` which
-marks the account as touched in the journal. Even with
-`saturating_mul(0) = 0`, the touch fires and surfaces in
-`EvmState` — ✓ via item #164's confirmed account-level
-mechanism (empty `BalWrites`).
+- `reth` delegates Ethereum block execution and BAL construction to `vendor/evm2/crates/evm2/src/block/ethereum/mod.rs` (`EthBlockExecutor`) via `vendor/reth/crates/ethereum/evm/src/executor.rs`.
+- In `EthBlockExecutor::apply_post_execution_changes` (`vendor/evm2/crates/evm2/src/block/ethereum/mod.rs:311-348`), post-block balance changes run via `post_block_balance_state_changes` (`vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:541-577`), which accumulates all `withdrawals` into `balance_increments` with no amount filter (`lines 565-567`) and calls `apply_balance_increments(..., spec_id.enables(SpecId::SPURIOUS_DRAGON), balance_increments)` (`lines 581-611`).
+- Inside `apply_balance_increments`:
+  - `let original = evm.read_account_info(&address)?;` (`line 591`).
+  - `if eip161 && increment.is_zero() && original.as_ref().is_none_or(AccountInfo::is_empty) { None } else { ... }` (`lines 593-601`).
+  - When `original` is `None` (absent) or `Some(non_empty)` and `increment == 0`, `original == current` holds; line 604 explicitly executes `evm.overlay_db_mut().account_read(address, original.as_ref())` (`// Zero-value withdrawals still count as account accesses in the BAL.`), which routes through `BalContext::account_read` (`vendor/evm2/crates/evm2/src/evm/bal/bal_context.rs:354-360`) -> `BalWriter::account_read` (`vendor/evm2/crates/evm2/src/evm/bal/list.rs:149-156`) to insert `address` into `bal.accounts` with empty change lists.
+  - When `original` is `Some(empty)` (pre-existing empty account) and `increment == 0`, `current` is `None`, so `(address, Some(empty), None)` is passed to `commit_state_changes` (`execution.rs:482-502`). That deletes the empty account in `CacheDB` and `BlockState` (EIP-161!) and invokes `BalWriter::account` (`list.rs:124-132`) -> `AccountInfoBal::update` (`vendor/evm2/crates/evm2/src/evm/bal/account.rs:220-236`), which inserts `address` into `bal.accounts` with empty change lists (since `empty` and `AccountInfo::default()` have identical zero fields).
+- In `reth`'s parallel BAL executor (`vendor/reth/crates/engine/tree/src/tree/payload_processor/bal/execute.rs:155-200`), post-execution (including withdrawals) runs via `canonical_executor.finish_with_block_access_list()?`, computing state changes through `evm2` directly rather than skipping empty-change BAL entries.
 
 ### ethrex
 
-**Confirmed BAL-aligned, state-NOT-aligned (2026-05-09).**
-This is the internal inconsistency.
+**Confirmed BAL-aligned, state-side STILL NOT EIP-161-aligned on pre-existing empty accounts (2026-12-14).**
 
-`vendor/ethrex/crates/vm/backends/levm/mod.rs:344-350` — BAL
-recorder:
-
-```rust
-// Withdrawal recipients regardless of amount. The amount
-// filter only applies to balance_changes, not
-// touched_addresses.
-recorder.extend_touched_addresses(
-    withdrawals.iter().map(|w| w.address)
-);
-```
-
-`vendor/ethrex/crates/vm/backends/levm/mod.rs:2467-2476`
-state transition `process_withdrawals`:
-
-```rust
-.filter(|withdrawal| withdrawal.amount > 0)
-```
-
-The amount=0 recipient is in the BAL (via the explicit
-extend_touched_addresses) but **not in state-modified set** —
-the underlying account is never `get_account_mut`'d, so
-EIP-161 cleanup of pre-existing empty accounts doesn't fire.
-This is the existing #60 / #96 finding surfaced through the
-BAL lens.
-
-Effect: BAL hash matches the canonical 5; state root differs.
-The chain-split signal is the state root, NOT the BAL hash.
+- **BAL layer (aligned):** Both sequential (`vendor/ethrex/crates/vm/backends/levm/mod.rs:12144-12152`) and concurrent-merkleizer (`levm/mod.rs:13038-13044`) paths call `recorder.extend_touched_addresses(withdrawals.iter().map(|w| w.address))` before `Self::process_withdrawals(db, withdrawals)?`, and parallel BAL validation (`levm/mod.rs:12412-12417, 12438-12448`) explicitly removes all `w.address` from `unaccessed_pure_accounts` and verifies their presence in the BAL even when `amount == 0`.
+- **State-side EIP-161 (still divergent):**
+  1. In `LEVM::process_withdrawals` (`levm/mod.rs:19221-19255`), the May 2026 `.filter(|withdrawal| withdrawal.amount > 0)` was replaced at lines 19233-19238 with:
+     ```rust
+     if withdrawal.amount == 0 {
+         db.get_account(address).map_err(|_| {
+             EvmError::DB(format!("Withdrawal account {address} could not be read"))
+         })?;
+         continue;
+     }
+     ```
+     `db.get_account(address)` (`vendor/ethrex/crates/vm/levm/src/db/gen_db.rs:1642-1644`) only calls `load_account`, never `get_account_mut` / `mark_modified()` / `dirty_accounts`. Thus a pre-existing empty account `C` is never marked modified or deleted.
+  2. Even if `C` were marked modified, both `GeneralizedDatabase::get_state_transitions` (`gen_db.rs:2140-2144`) and `get_state_transitions_tx` (`gen_db.rs:2344-2345`) compute:
+     ```rust
+     let was_empty = initial_state_account.is_empty();
+     let removed = new_state_account.is_empty() && !was_empty;
+     ```
+     (with the comment `ethrex is a post-Merge client, empty accounts have already been pruned from the trie on Mainnet by the Merge (see EIP-161)`), so pre-existing empty accounts are never deleted.
+  3. On `ethrex`'s parallel BAL path (`levm/mod.rs:12387`, `13104-13139`), `bal_to_account_updates` skips every BAL entry with `!has_writes` (`lines 13132-13139`), also retaining `C`.
 
 ### nethermind
 
-**Confirmed spec-aligned (2026-05-09).**
+**Confirmed spec-aligned on both BAL and state-side EIP-161 (2026-12-14).**
 
-`vendor/nethermind/.../Withdrawals/WithdrawalProcessor.cs:25-46`
-loops over all withdrawals (no amount filter), calls
-`AddToBalanceAndCreateIfNotExists(withdrawal.Address,
-withdrawal.AmountInWei, spec)` for every withdrawal. The call
-touches the account regardless of amount. ✓
+- `vendor/nethermind/src/Nethermind/Nethermind.Consensus/Withdrawals/WithdrawalProcessor.cs:26-47` iterates over all `blockWithdrawals` without an amount filter and calls `_stateProvider.AddToBalanceAndCreateIfNotExists(withdrawal.Address, withdrawal.AmountInWei, spec)` (`line 42`).
+- In `BlockProcessor.cs:310-314`, `_systemContractHandler.ProcessWithdrawals(block, spec)` runs on `postExecution.WorldState` (`BlockAccessListManager.SystemContracts.cs:72-83`) followed immediately by `CommitState(spec)` under `spec.IsEip158Enabled`.
+- **BAL layer:** `TracedAccessWorldState.AddToBalanceAndCreateIfNotExists` (`vendor/nethermind/src/Nethermind/Nethermind.Evm/State/TracedAccessWorldState.cs:61-84`) calls `_generatingBlockAccessList.RecordAccountExistence(address, true)` (`line 78`) unconditionally, and only calls `_generatingBlockAccessList.AddBalanceChange(...)` when `!balanceChange.IsZero` (`line 80`); `BlockAccessListAtIndex.AddBalanceChange` (`Nethermind.Core/BlockAccessLists/BlockAccessListAtIndex.cs:119-124`) also suppresses `before == after` balance writes while keeping the account entry.
+- **State-side EIP-161:** `StateProvider.AddToBalanceAndCreateIfNotExists` (`Nethermind.State/StateProvider.cs:633-646`) calls `AddToBalance` -> `SetNewBalance` (`StateProvider.cs:303-317`) when the account exists; for `balanceChange.IsZero` under `releaseSpec.IsEip158Enabled && !isSubtracting`, `if (touched.IsEmpty) PushTouch(address, touched, releaseSpec, true)`. During `CommitChanges` (`StateProvider.cs:843-852`), `ChangeType.Touch` deletes the empty account (`SetState(change.Address, null)`). When the account does not exist, `CreateAccount` pushes `ChangeType.New` with `Account.TotallyEmpty`, which `CommitChanges` (`line 865`) skips.
 
 ## Cross-reference table
 
-| Aspect | spec | geth | besu | erigon | revm | ethrex | nethermind |
+| Aspect | spec | geth | besu | erigon | evm2/reth | ethrex | nethermind |
 |---|---|---|---|---|---|---|---|
-| `X` in BAL on amount=0 | required | ✓ (explicit GetBalance) | ✓ | ✓ | ✓ (balance_incr → touch) | ✓ (extend_touched) | ✓ |
-| `balance_changes` for `X` on amount=0 | empty | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| State touches `X` on amount=0 | required (EIP-161) | ✓ | ✓ | ✓ | ✓ | ✓ | **✗ (#60 bug)** | ✓ |
-| State touches `X` on amount=0 | required (EIP-161) | ✓ | ✓ | ✓ | ✓ | **✗ (#60 bug)** | likely ✓ |
-| State root matches canonical | n/a | ✓ | ✓ | ✓ | ✓ | **✗ on #60 fixture** | ? |
+| `X` in BAL on `amount=0` | required | ✓ (`AccountRead`) | ✓ (`addTouchedAccount`) | ✓ (`StartAccessRecording` + `TouchAccount`) | ✓ (`account_read` / `BalWriter::account`) | ✓ (`extend_touched_addresses`) | ✓ (`RecordAccountExistence`) |
+| `balance_changes` for `X` on `amount=0` | empty | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| State deletes pre-existing empty `X` (seq) | required (EIP-161) | ✓ (`s.touch()` -> `finaliseAmsterdam`) | ✓ (`clearAccountsThatAreEmpty`) | ✓ (`TouchAccount` -> `SetEmptyRemoval`) | ✓ (`apply_balance_increments` -> `None`) | **✗** (`get_account` read-only + `!was_empty`) | ✓ (`PushTouch` -> `CommitChanges`) |
+| State deletes pre-existing empty `X` (parallel BAL) | required (EIP-161) | **✗** (`ApplyBlockAccessList` skips `!entry.mutated()`) | ✓ (uses `WithdrawalsProcessor`) | ✓ (`Finalize` -> `SetEmptyRemoval`) | ✓ (`finish_with_block_access_list` -> `evm2`) | **✗** (`bal_to_account_updates` skips `!has_writes`) | ✓ (uses `WithdrawalProcessor` + `CommitState`) |
+| BAL hash matches canonical | n/a | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| State root matches canonical on #96/#60 fixture | n/a | ✓ (seq) / **✗** (parallel) | ✓ | ✓ | ✓ | **✗** | ✓ |
 
 ## Empirical tests
 
-  * **F1 — Reuse item #96 fixture.** The existing
-    `items/096/fixture/test_preexisting_empty_account_withdrawal.json`
-    has the exact pre-state needed: account `A = {nonce:0,
-    balance:0, code:0x}`, block 1 contains a single
-    `(A, amount=0)` withdrawal.
-    - State-transition outcome (item #96): 5/6 clients delete A
-      via EIP-161; ethrex retains A → state-root mismatch.
-    - **New BAL question**: with EIP-7928 active, does the BAL
-      include A?
-    - Re-run on Glamsterdam-config to capture both signals.
-  * **F2 — Amount=0 withdrawal to fresh address.** No
-    pre-existing account at A. Block 1 has
-    `(A, amount=0)` withdrawal. Expected canonical: A in BAL
-    with empty changes; A absent from post-state (created and
-    deleted by EIP-161). ethrex: A in BAL but never created in
-    state — both client and BAL produce empty entry → no diff
-    here.
-  * **F3 — Amount>0 withdrawal to fresh address.** Standard case.
-    All 6 should agree.
-  * **F4 — Mixed amounts in same block.** Withdrawals
-    `[(A, 0), (B, 1)]`. BAL must include A (empty) and B (with
-    `balance_changes`).
+### Differential PoC vectors
 
-F1 is the highest-leverage fixture: tests both the EIP-161
-state-transition correctness (item #96) and the BAL inclusion
-correctness in one shot.
+* **F1 — Reuse item #96 fixture (pre-existing empty account, `amount == 0`).**
+  * **Pre-state:** `items/096/fixture/test_preexisting_empty_account_withdrawal.json` adapted to Amsterdam/Glamsterdam: account `C = {nonce: 0, balance: 0, code: 0x, storage: {}}` present in pre-state trie.
+  * **Trigger:** Block 1 with 0 transactions and `withdrawals = [{index: 0, validatorIndex: 0, address: C, amount: 0}]`.
+  * **Expected per-client outcome:**
+    - `besu`, `erigon`, `reth`/`evm2`, `nethermind`, `geth` (sequential): `C` appears in BAL with empty change lists; `C` is deleted from state via EIP-161 (`stateRoot == emptyRoot`).
+    - `ethrex` (all paths) and `geth` (default parallel `processParallel` / `ApplyBlockAccessList` path): `C` appears in BAL with empty change lists (BAL hash matches), **but `C` is retained in state** (`stateRoot == preStateRoot != emptyRoot`).
+  * **Divergence claim:** Identical `block_access_list_hash` across all 6 clients, but **state-root mismatch** (`geth` default parallel + `ethrex` vs `besu`, `erigon`, `reth`, `nethermind`, `geth` sequential).
+* **F2 — `amount == 0` withdrawal to absent address `A`.**
+  * **Pre-state:** `A` absent from pre-state trie.
+  * **Trigger:** Block 1 with `withdrawals = [{index: 0, validatorIndex: 1, address: A, amount: 0}]`.
+  * **Expected per-client outcome:** All 6 clients include `A` in BAL with empty change lists and leave `A` absent in post-state; BAL hash and state root match across all 6.
+* **F3 — `amount > 0` withdrawal to absent address `B` (positive control).**
+  * **Pre-state:** `B` absent from pre-state trie.
+  * **Trigger:** Block 1 with `withdrawals = [{index: 1, validatorIndex: 2, address: B, amount: 32_000_000_000}]`.
+  * **Expected per-client outcome:** All 6 clients record `B` in BAL with `balanceChanges: [{blockAccessIndex: 0x1, postBalance: 0x1bc16d674ec800000}]` and credit `32 ETH` in post-state; BAL hash and state root match.
+* **F4 — Mixed amounts in same block.**
+  * **Pre-state:** `A` absent, `B` absent.
+  * **Trigger:** Block 1 with `withdrawals = [(A, 0), (B, 1)]`.
+  * **Expected per-client outcome:** All 6 clients include `A` (empty changes) and `B` (`balanceChanges` at `n+1`); BAL hash and state root match.
 
+### Empirical anchor (geth `v1.17.11-40-gd8087aba2`, 2026-12-14)
 
-## Conclusion
+`items/169/probe/check_amount_zero_withdrawal.go` was updated for `vendor/go-ethereum` `v1.17.11-40-gd8087aba2` (calling `core.ProcessWithdrawals` directly and adding `C3` for pre-existing empty account `C` + `StateDB.ApplyBlockAccessList`):
 
-**Source-level verified 2026-05-09.** All 6 clients are
-spec-aligned on the BAL recording layer — the recipient
-address appears in BAL with empty `balance_changes` on
-amount=0 withdrawals across geth (explicit `GetBalance`),
-besu (`addTouchedAccount` unconditional), erigon
-(standard `AddBalance` path), nethermind
-(`AddToBalanceAndCreateIfNotExists`), reth/revm (`balance_incr
-→ load_account_mut → EvmState entry → empty BalWrites`), and
-ethrex (`extend_touched_addresses` bypasses the amount filter).
-
-**BAL hashes therefore match across all 6 clients on
-amount=0 withdrawals.** The chain-split signal is **state root**,
-not BAL hash, and is the existing #60 / #96 / #52 finding —
-ethrex's `process_withdrawals` filter at `mod.rs:1877, 2109`
-prevents the actual touch. EIP-161 cleanup of pre-existing
-empty accounts doesn't fire on ethrex.
-
-Impact downgraded from `mainnet-glamsterdam` to
-`synthetic-state` because:
-
-  1. The BAL layer itself is spec-aligned in all clients.
-  2. The state-root divergence requires a pre-existing empty
-     account, which is unreachable on canonical mainnet
-     (pruned by Spurious Dragon and Merge).
-
-Splits remain `[ethrex]` to document the internal
-inconsistency: the BAL records the recipient as touched, but
-the state pipeline doesn't actually touch the underlying
-account. Architectural anti-pattern even if the current
-observable matches across clients on the BAL.
-
-The fix for #60 (remove `amount > 0` filter from
-`process_withdrawals`) closes this item end-to-end without
-touching the BAL recorder. Status: `source-code-reviewed →
-final` after empirical witness below.
-
-## Empirical anchor (2026-05-09)
-
-`probe/check_amount_zero_withdrawal.go` drives geth's
-canonical withdrawal-Finalize path on an in-memory
-`state.StateDB` and inspects the resulting BAL:
-
-| #  | amount      | expected outcome                                |
-|----|-------------|-------------------------------------------------|
-| C1 | 0           | recipient IN BAL with empty balance_changes     |
-| C2 | 32 gwei     | recipient IN BAL with balance_changes recorded  |
-
-Run on bal-devnet-6 geth (HEAD `73944e329`):
-
-```
+```text
 $ cd vendor/go-ethereum && go run ../../items/169/probe/check_amount_zero_withdrawal.go
 
 === C1: amount=0 withdrawal to A ===
 [
     {
-        "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "address": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "storageChanges": [],
+        "storageReads": [],
+        "balanceChanges": [],
+        "nonceChanges": [],
+        "codeChanges": []
     }
 ]
 
-  PASS  C1: recipient 0xaaAa…aaAa is in BAL on amount=0 withdrawal (spec mandate)
-  PASS  C1: recipient 0xaaAa…aaAa has NO balanceChanges (amount was 0 → no balance to record)
-
+  PASS  C1: recipient 0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa is in BAL on amount=0 withdrawal (spec mandate)
+  PASS  C1: recipient 0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa has NO balanceChanges (amount was 0 → no balance to record)
 === C2: amount>0 withdrawal to B (positive control) ===
 [
     {
         "address": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "storageChanges": [],
+        "storageReads": [],
         "balanceChanges": [
             {
-                "txIndex": "0x1",
-                "balance": "32000000000000000000"
+                "blockAccessIndex": "0x1",
+                "postBalance": "0x1bc16d674ec800000"
             }
-        ]
+        ],
+        "nonceChanges": [],
+        "codeChanges": []
     }
 ]
 
-  PASS  C2: recipient 0xbBbB…bBbB in BAL on amount>0 withdrawal
-  PASS  C2: recipient 0xbBbB…bBbB HAS balanceChanges (amount>0 → balance change)
+  PASS  C2: recipient 0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB in BAL on amount>0 withdrawal
+  PASS  C2: recipient 0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB HAS balanceChanges (amount>0 → balance change)
+=== C3: amount=0 withdrawal to pre-existing empty account C ===
+[
+    {
+        "address": "0xcccccccccccccccccccccccccccccccccccccccc",
+        "storageChanges": [],
+        "storageReads": [],
+        "balanceChanges": [],
+        "nonceChanges": [],
+        "codeChanges": []
+    }
+]
+rootPre=0xf372a3a1b6ba4323df8511a18c7ed7629365ac926b95c1e3fa9f39be926f99b1  seqRoot=0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421  emptyRoot=0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421
+  PASS  C3: pre-existing empty recipient C is in BAL
+  PASS  C3: pre-existing empty recipient C has NO balanceChanges
+  PASS  C3: sequential ProcessWithdrawals deletes pre-existing empty C (EIP-161)
+ApplyBlockAccessList root=0xf372a3a1b6ba4323df8511a18c7ed7629365ac926b95c1e3fa9f39be926f99b1 (matches seqRoot? false)
 
-Done. Checks: 4  Failures: 0
+Done. Checks: 7  Failures: 0
 ```
 
-C1 is the empirical witness for the BAL-side property:
+This directly witnesses:
+1. `C1` & `C2`: `core.ProcessWithdrawals` includes `amount == 0` recipient `A` in the BAL with empty change lists, and records `balanceChanges` at `blockAccessIndex: "0x1"` when `amount > 0`.
+2. `C3`: sequential `core.ProcessWithdrawals` + `IntermediateRoot` deletes pre-existing empty account `C` (`seqRoot == emptyRoot`), **while** `StateDB.ApplyBlockAccessList` + `IntermediateRoot` (used by `geth`'s default parallel processor `processParallel`) retains `C` (`balRoot == rootPre != seqRoot`). Cross-client fuzzing of F1–F4 across all six clients remains pending (`status: source-code-reviewed`).
 
-  * Recipient `0xAaAa…AAAa` appears in the BAL with **NO**
-    `balanceChanges` field. This is the canonical "address
-    is touched but balance unchanged" shape mandated by
-    EIP-7928 §"Scope and Inclusion" + §"Balance" for amount=0
-    withdrawals.
-  * The mechanism is `consensus/beacon/consensus.go:354`'s
-    explicit `state.GetBalance(w.Address)` (with the inline
-    comment "ensure that target account is included as a
-    read in the BAL even if the withdrawal amount is zero").
-    The unconditional read marks the recipient as accessed
-    in the journal; the BAL recorder picks it up via the
-    standard access-list pathway. Subsequent
-    `state.AddBalance(w.Address, 0, ...)` does not produce
-    a balanceChanges entry because `0 + 0 = 0`.
+## Conclusion
 
-C2 is the positive control: amount=32 gwei (32×10⁹ wei =
-3.2×10¹⁰ wei = `32000000000000000000` per the gwei→wei
-conversion at `consensus.go:357-358`) appears in
-`balanceChanges` at txIndex 0x1 (post-execution = `n+1` with
-n=0 user txs in the probe).
+On the 2026-12-13 client pins (including `evm2` v1.0.0 replacing `revm`), **all six clients remain spec-aligned on BAL recording** for `amount == 0` withdrawals: the recipient address is included in `BlockAccessList` with empty `balance_changes`, so BAL hashes match across all six clients.
 
-The probe witnesses **only the BAL-side property**: amount=0
-recipient is in the BAL. It does NOT exercise the ethrex
-state-side bug — that's `process_withdrawals` filtering
-`amount > 0` at `crates/vm/backends/levm/mod.rs:1877, 2109`,
-which is the existing #60/#96 finding. Composing #60 with
-this probe: the BAL hashes match across all six clients on
-amount=0 withdrawals (per the source-level audit), but
-ethrex's state root diverges (per #60's empirical fixture)
-when the recipient is a pre-existing empty account that
-EIP-161 should clean up.
-
-Status: `source-code-reviewed → final`. Splits remain
-`[ethrex]` to document the internal inconsistency
-(state-vs-BAL); impact `synthetic-state` (mainnet has no
-pre-existing empty accounts to trigger the EIP-161 path).
+The consensus split remains on the **state-transition side** (`stateRoot`, not `blockAccessListHash`) for a pre-existing empty recipient account (`synthetic-state`, unreachable on canonical post-Merge mainnet where empty accounts were already pruned):
+- `ethrex` remains un-remediated (`process_withdrawals` reads `db.get_account` read-only on `amount == 0`, `get_state_transitions*` never deletes `was_empty` accounts, and parallel `bal_to_account_updates` skips `!has_writes` accounts).
+- `geth` joins `splits` (`[geth, ethrex]`) because its default Amsterdam parallel block-validation path (`processParallel` -> `StateDB.ApplyBlockAccessList`) skips `!entry.mutated()` BAL entries and retains the pre-existing empty account, diverging from `geth`'s own sequential path and from `besu`, `erigon`, `reth`/`evm2`, and `nethermind`.

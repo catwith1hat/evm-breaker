@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 items/185 — empirical anchor for EIP-7594 6-blob-per-tx limit
-across the six audited clients.
+across the six audited clients (re-verified 2026-12-14 on 2026-12-13 pins).
 
 Source-level audit (item #185 §Findings) verified each client's
 per-tx-blob-count constant and enforcement sites. EIP-7594 §
@@ -11,30 +11,30 @@ network ingress (devp2p Transactions / PooledTransactions), and
 block production / processing (proposer + everyone-else
 validating via engine_newPayload*).
 
-This probe is a static-analysis cross-check: for each client, it
-greps the canonical source location for the per-tx-blob-count
-constant and confirms it equals 6. It also greps each enforcement
-site and reports presence vs. absence.
+Findings (5-vs-1 split, partially remediated in ethrex):
 
-Findings (5-vs-1 split):
-
-  * geth, besu, erigon, nethermind, reth all enforce at all
+  * geth, besu, erigon, nethermind, reth/evm2 all enforce at all
     three checkpoints — submission/mempool, network-ingress,
     and block-execution.
 
-  * ethrex enforces ONLY at block-execution time
-    (default_hook.rs:636 with `if vm.env.config.fork >=
-    Fork::Osaka && blob_count > MAX_BLOB_COUNT_TX`). Its
-    mempool `validate_transaction` at blockchain.rs:2411 does
-    NOT check the per-tx blob count. Spec text mandates
-    "MUST enforce ... at submission time"; ethrex misses this
-    checkpoint.
+  * ethrex (2026-12-13 pin) partially remediated its May 2026 gap:
+    `BlobsBundle::validate_cheap` (blobs_bundle.rs:213) now checks
+    `if fork >= Fork::Osaka && blob_count > MAX_BLOB_COUNT` (`6`),
+    covering full-blob `eth_sendRawTransaction` and eth/68-71
+    `PooledTransactions`. However, `BlobsBundle::validate_elided`
+    (blobs_bundle.rs:258-284, used by eth/72 `PooledTransactions72`
+    and elided RPC wrappers) still checks only
+    `blob_count > max_blobs_per_block(fork)` (`9` in Osaka), and
+    `validate_transaction_stateless` (blockchain.rs:9325) still
+    lacks a per-tx blob count check. Block execution still enforces
+    `MAX_BLOB_COUNT_TX` (`6`) in `default_hook.rs:805`.
 
-The deviation is a spec-text violation but consensus-preserving:
-ethrex's block-execution check catches the bad tx at proposer-
-side block-build time (failing the build) and at validator-side
-newPayload time (rejecting the block). No chain-split vector;
-relay-interop / mempool-DoS surface only.
+The deviation remains a spec-text violation on elided ingress /
+submission, but consensus-preserving: ethrex's block-execution
+check catches the bad tx at proposer-side block-build time and at
+validator-side newPayload time, and `Cells::decode` bounds cell
+counts to `MAX_BLOB_COUNT * CELLS_PER_EXT_BLOB`. No chain-split
+vector; relay-interop / mempool-DoS surface only.
 
 Run from repo root:
 
@@ -59,15 +59,15 @@ CONSTANT_CHECKS = [
 
     ("besu",
      "vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/OsakaTargetingGasLimitCalculator.java",
-     r"DEFAULT_MAX_BLOBS_PER_TRANSACTION\s*=\s*6\b",
-     "DEFAULT_MAX_BLOBS_PER_TRANSACTION = 6"),
+     r"PROTOCOL_MAX_BLOBS_PER_TRANSACTION\s*=\s*6\b",
+     "PROTOCOL_MAX_BLOBS_PER_TRANSACTION = 6"),
 
     ("erigon",
      "vendor/erigon/execution/protocol/params/protocol.go",
      r"MaxBlobsPerTxn\s*=\s*6\b|MaxBlobsPerTxn\s*uint64\s*=\s*6",
      "MaxBlobsPerTxn = 6"),
 
-    ("revm/reth",
+    ("evm2/reth",
      "vendor/reth/crates/chainspec/src/spec.rs",
      r"max_blobs_per_tx:\s*6\b",
      "max_blobs_per_tx: 6"),
@@ -103,7 +103,7 @@ ENFORCEMENT_CHECKS = [
     # ── besu — gas-cap-based at all three ──
     ("besu", "submission/network/block",
      "vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/OsakaTargetingGasLimitCalculator.java",
-     r"transactionBlobGasLimitCap|effectiveMaxBlobsPerTx",
+     r"transactionBlobGasLimitCap|protocolMaxBlobsPerTx",
      "OsakaTargetingGasLimitCalculator (unified gas cap)"),
 
     # ── erigon — txpool + execution ──
@@ -111,18 +111,30 @@ ENFORCEMENT_CHECKS = [
      "vendor/erigon/txnprovider/txpool/pool.go",
      r"MaxBlobsPerTxn|TooManyBlobs",
      "txnprovider/txpool/pool.go"),
+    ("erigon", "block",
+     "vendor/erigon/execution/protocol/txn_executor.go",
+     r"MaxBlobsPerTxn|ErrTooManyBlobs",
+     "execution/protocol/txn_executor.go"),
 
-    # ── reth — three sites ──
-    ("reth", "submission/network",
+    # ── evm2 / reth — submission/network + block ──
+    ("evm2/reth", "submission/network",
      "vendor/reth/crates/transaction-pool/src/validate/eth.rs",
      r"TooManyEip4844Blobs|max_blob_count",
      "transaction-pool/src/validate/eth.rs"),
-    ("reth", "block",
-     "vendor/reth/crates/ethereum/payload/src/lib.rs",
-     r"max_blob_count|tx_blob_count",
-     "ethereum/payload/src/lib.rs"),
+    ("evm2/reth", "network (blob store)",
+     "vendor/reth/crates/net/network/src/transactions/blob/unverified.rs",
+     r"MAX_BLOBS_PER_TX_FUSAKA",
+     "net/network/src/transactions/blob/unverified.rs"),
+    ("evm2/reth", "block (evm2)",
+     "vendor/evm2/crates/evm2/src/ethereum/eip4844.rs",
+     r"max_blobs_per_tx|TooManyBlobs",
+     "evm2/src/ethereum/eip4844.rs::validate_blobs"),
 
-    # ── ethrex — block-execution ONLY ──
+    # ── ethrex — full-bundle cheap check + block-execution (elided still misses 6-cap) ──
+    ("ethrex", "submission/network (full)",
+     "vendor/ethrex/crates/common/types/blobs_bundle.rs",
+     r"fork >= Fork::Osaka && blob_count > MAX_BLOB_COUNT",
+     "blobs_bundle.rs::validate_cheap"),
     ("ethrex", "block",
      "vendor/ethrex/crates/vm/levm/src/hooks/default_hook.rs",
      r"MAX_BLOB_COUNT_TX|Type3TxBlobCountExceeded",
@@ -149,6 +161,18 @@ def grep_one(path: Path, pattern: str) -> list[str]:
         if rx.search(line):
             out.append(f"{path.name}:{i}:  {line.strip()[:140]}")
     return out
+
+
+def check_ethrex_validate_elided(path: Path) -> bool:
+    """Return True if validate_elided still lacks the Osaka MAX_BLOB_COUNT (6) check."""
+    if not path.exists():
+        return False
+    text = path.read_text(errors="ignore")
+    m = re.search(r"pub fn validate_elided\b.*?\n    \}", text, flags=re.DOTALL)
+    if not m:
+        return False
+    body = m.group(0)
+    return "MAX_BLOB_COUNT" not in body and "max_blobs_per_block" in body
 
 
 def main() -> int:
@@ -191,6 +215,16 @@ def main() -> int:
             else:
                 failures += 1
                 print(f"  FAIL  [{checkpoint:25}]  {desc} NOT FOUND")
+        if client == "ethrex":
+            checks += 1
+            elided_gap = check_ethrex_validate_elided(
+                PROJECT_ROOT / "vendor/ethrex/crates/common/types/blobs_bundle.rs"
+            )
+            if elided_gap:
+                print("  GAP   [network (eth/72 elided)   ]  blobs_bundle.rs::validate_elided")
+                print("        Only checks max_blobs_per_block(fork) (9 in Osaka), missing MAX_BLOB_COUNT (6)")
+            else:
+                print("  PASS  [network (eth/72 elided)   ]  blobs_bundle.rs::validate_elided enforces MAX_BLOB_COUNT")
         print()
 
     print("=== Summary ===")
@@ -198,22 +232,26 @@ def main() -> int:
     print("Constant value: all 6 clients use 6 (spec-compliant).")
     print()
     print("Enforcement-checkpoint coverage:")
-    print("  geth/besu/erigon/nethermind/reth — enforce at all three")
+    print("  geth/besu/erigon/nethermind/reth+evm2 — enforce at all three")
     print("    checkpoints (submission, network, block) per their")
     print("    spec-aligned validation paths.")
     print()
-    print("  ethrex — enforces ONLY at block-execution time")
-    print("    (default_hook.rs:636 with `if fork >= Osaka && blob_count")
-    print("    > MAX_BLOB_COUNT_TX`). Its mempool `validate_transaction`")
-    print("    at blockchain.rs:2411 does NOT check the per-tx blob")
-    print("    count. EIP-7594 §'Specification' mandates 'MUST enforce")
-    print("    ... at submission time'; ethrex misses this checkpoint.")
+    print("  ethrex — partial remediation on 2026-12-13 pin:")
+    print("    * validate_cheap (blobs_bundle.rs:213) NOW enforces")
+    print("      `blob_count > MAX_BLOB_COUNT` (6) for full-bundle RPC")
+    print("      and eth/68-71 PooledTransactions.")
+    print("    * validate_elided (blobs_bundle.rs:258-284, eth/72")
+    print("      PooledTransactions72 and elided RPC wrappers) STILL")
+    print("      checks only `max_blobs_per_block(fork)` (9 in Osaka).")
+    print("    * validate_transaction_stateless (blockchain.rs:9325)")
+    print("      STILL lacks a per-tx blob count check.")
+    print("    * Block execution (default_hook.rs:805) enforces")
+    print("      `MAX_BLOB_COUNT_TX` (6).")
     print()
     print("Consensus impact: NONE. ethrex's block-execution check fires")
-    print("at proposer-side block-build (failing the build before")
-    print("broadcast) and at validator-side newPayload time (rejecting")
-    print("the block). No chain-split vector. Relay-interop /")
-    print("mempool-DoS surface only.")
+    print("at proposer-side block-build and at validator-side newPayload")
+    print("time. No chain-split vector. Relay-interop / mempool-DoS")
+    print("surface on eth/72 elided bundles.")
     print()
     print(f"Done. Checks: {checks}  Failures: {failures}")
     return 0 if failures == 0 else 1
