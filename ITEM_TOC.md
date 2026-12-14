@@ -199,3 +199,15 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#190](items/190/) | evm2-jit soundness, EIP-8037 gas-spill overflow, and crash bugs in reth --jit | source-code-reviewed |
 | [#191](items/191/) | ethrex/main unmerged v34.0.0 canonical-cache, FCU-lock, and pre-commit persistence bugs | source-code-reviewed |
 | [#192](items/192/) | EIP-8037 total tx gas cap (2^32 - 1) and system-call state-gas reservoir split | source-code-reviewed |
+| [#193](items/193/) | Loose RLP nested list-limit check (C2C20102) and wrong-kind empty decoding across all six clients | source-code-reviewed |
+| [#194](items/194/) | System-call isolation — EIP-1153 transient storage, coinbase==system-contract, call ordering, and delegated system contracts | source-code-reviewed |
+| [#195](items/195/) | Header and transaction validation numeric overflows, scalar width bounds, and secp256k1 r in [n, p) | source-code-reviewed |
+| [#196](items/196/) | Same-block remove/recreate storage persistence, precompile bytecode inspection, pre-Prague EIP-7702 gating, and early Hegota fork-gating bleed | source-code-reviewed |
+| [#197](items/197/) | ethrex LEVM pure-Rust TCO interpreter, deferred i64 gas, and fused superinstructions | source-code-reviewed |
+| [#198](items/198/) | ethrex LEVM canonical speculative replay (WarmedTx), SlotEntry/TcoSlotCache, inline TransientStorage, and FlatStateCache | source-code-reviewed |
+| [#199](items/199/) | Erigon noMaterialize/calleeMemo/output-buffer/MULMOD/DeriveListRoot optimizations and Geth PGO-inlined interpreter | source-code-reviewed |
+| [#200](items/200/) | Reth speculative prewarm-reuse & wipe-marker-free sparse trie, and Besu EVM v2 / pow2 UInt256 arithmetic | source-code-reviewed |
+| [#201](items/201/) | MODEXP precompile (0x05) — custom prime-inversion shortcuts, Montgomery routing, and Osaka gas saturation | source-code-reviewed |
+| [#202](items/202/) | KZG point evaluation precompile (0x0a) — custom blst/fixed-G2 rewrites replacing c-kzg | source-code-reviewed |
+| [#203](items/203/) | BN254 precompiles (0x06/0x07/0x08) — custom G2 psi-endomorphism subgroup checks, affine AddG1, GLV, and ADX assembly | source-code-reviewed |
+| [#204](items/204/) | Precompile result caches, SIMD JUMPDEST / noPushBefore analysis, and custom EXP / u256_div fast paths | source-code-reviewed |
