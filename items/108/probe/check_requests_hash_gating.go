@@ -1,8 +1,8 @@
 // check_requests_hash_gating.go — empirical anchor for item #108's
 // H2/H3 fork-gating audit on EIP-7685 `requestsHash`.
 //
-// Strategy: drive geth's actual `block_validator.go:155-162`
-// branches and erigon's `merge.go:350-357` branches with the
+// Strategy: drive geth's actual `block_validator.go:175-182`
+// branches and erigon's `merge.go:378-385` branches with the
 // four corner-case (header.RequestsHash, res.Requests) tuples
 // at Prague and pre-Prague timestamps. The validator logic is
 // inlined here verbatim so the probe captures the exact
@@ -39,7 +39,7 @@ import (
 )
 
 // gethBlockValidatorBranch is a verbatim re-statement of
-// vendor/go-ethereum/core/block_validator.go:155-162. Drives
+// vendor/go-ethereum/core/block_validator.go:175-182. Drives
 // the live `types.CalcRequestsHash` from geth's vendor so the
 // probe witnesses the same behavior the validator would
 // produce on the same inputs.
@@ -67,7 +67,7 @@ func gethBlockValidatorBranch(headerRequestsHash *common.Hash, resRequests [][]b
 }
 
 // erigonMergeBranch is a verbatim re-statement of
-// erigon/execution/protocol/rules/merge/merge.go:350-357.
+// erigon/execution/protocol/rules/merge/merge.go:378-385.
 // Bidirectionally fork-gates the `RequestsHash` header field.
 func erigonMergeBranch(prague bool, headerRequestsHash *common.Hash) error {
 	if prague && headerRequestsHash == nil {
@@ -233,11 +233,11 @@ func main() {
 		// the audit's grep result: zero `RequestsHash`
 		// references in `vendor/go-ethereum/consensus/`. The
 		// readme cites this; the probe documents the implication.
-		fmt.Println("  NOTE  vendor/go-ethereum/consensus/beacon/consensus.go:240-291")
+		fmt.Println("  NOTE  vendor/go-ethereum/consensus/beacon/consensus.go:244-290")
 		fmt.Println("        validates Shanghai/Cancun/Amsterdam fork-gated header fields")
 		fmt.Println("        but contains zero references to `RequestsHash` —")
 		fmt.Println("        confirmed by `grep -rn RequestsHash vendor/go-ethereum/consensus/`")
-		fmt.Println("        returning no matches at 2026-05-08.")
+		fmt.Println("        returning no matches at 2026-12-14.")
 	}
 
 	fmt.Printf("\nDone. Checks: %d  Failures: %d\n", checks, failures)

@@ -1,385 +1,283 @@
 ---
-status: final
+status: source-code-reviewed
 impact: synthetic-state
-last_update: 2026-05-08
+last_update: 2026-12-14
 builds_on: [105]
 eips: [EIP-6110, EIP-7685]
-splits: [geth]
-# main_md_summary: EIP-6110 deposit log ABI offset validation: geth blind-extracts, others validate
-go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
-besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
-revm_version: bd898624
-erigon_version: v3.4.0-646-g2d73b3dcd5
-nethermind_version: 1.38.0-unstable-g1ce5d3101f
+splits: [geth, ethrex]
+# main_md_summary: EIP-6110 deposit log ABI offset/size validation: geth blind-extracts (5v1); ethrex ignores high 28 bytes of offset/size words (4v2)
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 106: EIP-6110 deposit log ABI parsing
 
 ## Summary
 
-EIP-6110 (Prague) extracts validator-deposit data from logs
-of the deposit contract (mainnet:
-`0x00000000219ab540356cBB839Cbe05303d7705Fa`). Each tx with
-a log emitted by this contract where
-`topics[0] == keccak("DepositEvent(bytes,bytes,bytes,bytes,bytes)")`
-produces a deposit request whose 192-byte
-`deposit_request_data` (= `pubkey(48) ||
-withdrawal_credentials(32) || amount(8) || signature(96) ||
-index(8)`) feeds into the EIP-7685 requests hash (per item
-#105).
+EIP-6110 (Prague, unchanged in Osaka and Amsterdam) extracts validator-deposit data from logs of the deposit contract (mainnet: `0x00000000219ab540356cbb839cbe05303d7705fa`, `vendor/EIPs/EIPS/eip-6110.md:46`). Each tx with a log emitted by this contract where `topics[0] == keccak256("DepositEvent(bytes,bytes,bytes,bytes,bytes)")` (`0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5`) produces a 192-byte deposit request (`pubkey(48) || withdrawal_credentials(32) || amount(8) || signature(96) || index(8)`) feeding into the EIP-7685 requests hash (item #105).
 
-The log's data field is **576 bytes** ABI-encoded with five
-dynamic byte arrays. The canonical encoding is:
+The canonical log data payload is **576 bytes** ABI-encoded as five dynamic `bytes` fields (`vendor/EIPs/EIPS/eip-6110.md:84-120`):
 
 ```
-positional offsets   = 5 * 32 = 160 bytes (= 160, 256, 320, 384, 512)
+positional offsets   = 5 * 32 = 160 bytes (= 160, 256, 320, 384, 512 as 256-bit uints)
 pubkey:                32 length (= 48) + 64 padded data (= 48 + 16 pad)
 withdrawal_credentials:32 length (= 32) + 32 data
 amount:                32 length (= 8) + 32 padded data (= 8 + 24 pad)
 signature:             32 length (= 96) + 96 data
 index:                 32 length (= 8) + 32 padded data (= 8 + 24 pad)
-                       —————————
+                       ---------
 total: 576 bytes
 ```
 
-A bytes-layout / parsing bug would diverge
-`deposit_request_data` → diverge requests hash → diverge
-`header.requestsHash` → block rejection. Direct consensus
-fork.
+EIP-6110's normative `is_valid_deposit_event_data` specification (`vendor/EIPs/EIPS/eip-6110.md:84-120`) parses all five 32-byte offset words and all five 32-byte length words as unsigned 256-bit big-endian integers (`int.from_bytes(..., byteorder='big', signed=False)`) and asserts exact equality with `{160, 256, 320, 384, 512}` and `{48, 32, 8, 96, 8}`, rejecting the block if any word deviates.
 
-**Confirmed dormant divergence on H4 (ABI offset / size
-validation strictness).** The split:
+### Historical May 2026 baseline vs. 2026-12-13 re-verification
 
-| Strict (validates ABI offsets and sizes against canonical) | Permissive (validates length only) |
-|--------------------------------------------------------------|--------------------------------------|
-| erigon, besu, ethrex, nethermind                            | geth                                 |
+In the May 2026 audit (`geth v1.17.2-107`, `besu 26.5.0-20`, `erigon v3.4.0-646`, `reth v2.2.0-26` / `revm bd898624`, `ethrex v10.0.0-9`, `nethermind 1.38.0-unstable`), this item identified a **5-vs-1** dormant divergence (`splits: [geth]`, `impact: synthetic-state`): `geth` only checked `len(data) == 576` and blindly copied fixed offsets, while `besu`, `erigon`, `reth`, `ethrex`, and `nethermind` were classified as strict.
 
-- **Strict clients** (4): explicitly validate that each of
-  the 5 ABI offset words equals `{160, 256, 320, 384, 512}`
-  and each of the 5 size length-prefixes equals
-  `{48, 32, 8, 96, 8}`. A malformed log with non-canonical
-  offsets / sizes triggers
-  `InvalidDepositLogErr` (erigon) /
-  `InvalidDepositLogLayoutException` (besu) / `None` return
-  (ethrex) / `InvalidBlockException` (nethermind via
-  `AbiException` from the ABI decoder + explicit
-  `ValidateLayout` size check).
-- **Permissive client** (1): geth's `DepositLogToRequest`
-  at `core/types/deposit.go:27-64` validates only the
-  576-byte length and then performs blind `copy(...)` from
-  fixed positions in the input. A malformed log with length
-  576 but non-canonical ABI offsets is silently parsed as
-  whatever bytes happen to live at geth's hardcoded
-  positions, producing different
-  `deposit_request_data` than the strict clients (which
-  reject).
+Re-verifying all six clients at the **2026-12-13** pins (`reth` now running `alloy-rs/evm2 v1.0.0`) reveals two major changes and expands `splits` from `[geth]` to **`[geth, ethrex]`**:
 
-The recheck against current checkouts (geth `v1.17.2-107`,
-erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
-`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
-ethrex `v10.0.0-9`) confirms the prior result: geth still
-permissive at `core/types/deposit.go:27-64`; the four strict
-clients unchanged. nethermind's strict-validation path is
-confirmed to use `_abiEncoder.Decode(AbiEncodingStyle.None,
-...)` which raises `AbiException` on malformed offsets, AND
-explicit `ValidateLayout` against expected sizes (the prior
-audit's "ABI-decoder-dependent" caveat is resolved: the
-combination of decoder + explicit size check makes
-nethermind strict).
+1. **`geth` remains unpatched (5-vs-1 split on all offset/size checks).** `DepositLogToRequest` at `vendor/go-ethereum/core/types/deposit.go:28-64` still validates only `len(data) != 576` and blind-copies from fixed byte positions, accepting arbitrary offsets and length prefixes.
+2. **`ethrex` LEVM only validates the lower 4 bytes (`[28..32]`) of each 32-byte offset/size word (new 4-vs-2 split).** In `vendor/ethrex/crates/common/types/requests.rs:166-206`, `Deposit::from_abi_byte_array` slices `offset[U32_TAIL..]` and `size[U32_TAIL..]` where `U32_TAIL = 28`, completely ignoring the upper 28 bytes `[0..28]` of all five offset words and all five length words. Any 576-byte deposit log with non-zero high bytes in an offset or size word (e.g., `data[0] = 0x01`, representing `offset[0] = 2^248 + 160`) is **accepted** by both `geth` and `ethrex` LEVM, and **rejected** by `besu`, `erigon`, `evm2`/`reth`, and `nethermind` (as well as `ethrex`'s own separate `guest-program-v2` stateless guest, which uses full-word `word_is`).
+3. **`reth`/`evm2` and `nethermind` are now explicitly strict on full 32-byte words and field ordering.**
+   - `reth` delegates block request parsing to `vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:335-378`, which validates every 32-byte word with `U256::from_be_slice`.
+   - `nethermind` refactored `DecodeDepositRequest` away from generic `_abiEncoder.Decode` (which previously risked accepting reordered ABI blocks) to explicit full-word validation in `ValidateDepositEventLayout` / `ValidateDepositEventWord` (`vendor/nethermind/src/Nethermind/Nethermind.Consensus/ExecutionRequests/ExecutionRequestsProcessor.cs:246-274`), complete with unit tests including `OffsetHighBitsSet` (`ExecutionProcessorTests.cs:366`).
 
-Mainnet-reachability: **none**. The mainnet deposit
-contract address is fixed and the bytecode is verified;
-logs emitted always have canonical ABI offsets. On a
-custom chain that replaces the deposit contract, or in a
-state-test fixture with crafted logs, the divergence
-manifests as a 4-vs-1 fork (strict clients reject; geth
-silently produces different parse output).
+| Validation strictness | Clients (2026-12-13) | Behavior on malformed 576-byte `DepositEvent` |
+|---|---|---|
+| Full 32-byte strict | `besu`, `erigon`, `reth` (`evm2`), `nethermind` | Reject block on any deviation in length (576), 256-bit offsets `{160,256,320,384,512}`, or 256-bit sizes `{48,32,8,96,8}` |
+| Low-32-bit partial strict | `ethrex` (LEVM node path) | Rejects low-32-bit mismatches (T2.1), **accepts** non-zero upper 28 bytes `[0..28]` in any offset or size word (4-vs-2 split with `geth`) |
+| Length-only permissive | `geth` | Validates `len == 576` only; blind-copies fixed slices, **accepting** both low-bit and high-bit offset/size violations (5-vs-1 split) |
 
-Reachability D (state test) or B (custom chain). Status
-`fuzzed` (fixtures in `fixture/` reproduce the divergence),
-impact `synthetic-state` (would fork given crafted state
-with no upstream guard).
-
-Osaka introduces no change to EIP-6110.
+Mainnet reachability remains **none** (`impact: synthetic-state`): the mainnet deposit contract address is fixed and its verified bytecode emits canonical ABI-encoded logs with zero high bytes. Triggering either the 5-vs-1 or 4-vs-2 fork requires a synthetic state test or custom chain with a modified deposit contract.
 
 ## Question
 
-For EIP-6110 deposit log ABI parsing at the Fusaka EL fork
-target, do all six clients agree on:
+For EIP-6110 deposit log ABI parsing at the Prague/Osaka/Amsterdam EL fork targets, do all six clients agree on:
 
-1. Topic identification (`topics[0]` matching the canonical
-   keccak)?
-2. Length validation (576 bytes)?
-3. Field size validation (pubkey=48, credentials=32,
-   amount=8, signature=96, index=8)?
-4. **ABI offset validation** (the canonical {160, 256, 320,
-   384, 512} positions)?
-5. Output ordering (`pubkey || credentials || amount ||
-   signature || index`)?
-6. Byte-order preservation for amount and index
-   (little-endian uint64)?
+1. Topic and address identification (`log.address == DEPOSIT_CONTRACT_ADDRESS` and `topics[0] == DEPOSIT_EVENT_SIGNATURE_HASH`)?
+2. Length validation (exact 576 bytes)?
+3. Field size validation (full 256-bit big-endian words equal to pubkey=48, credentials=32, amount=8, signature=96, index=8)?
+4. **ABI offset validation** (full 256-bit big-endian words equal to canonical `{160, 256, 320, 384, 512}`, including upper 28 zero bytes)?
+5. Output ordering (`pubkey || credentials || amount || signature || index`)?
+6. Byte-order preservation for `amount` and `index` (little-endian `uint64`) and tolerance of non-zero trailing padding bytes?
 
 ## Hypotheses
 
-- **H1.** All six clients identify deposit logs by
-  `topics[0] = 0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5`
-  (= keccak of the canonical event signature).
-- **H2.** All six validate log data length == 576 before
-  parsing.
-- **H3.** All six validate field SIZES (pubkey=48,
-  credentials=32, amount=8, signature=96, index=8).
-- **H4 (the divergence question).** Do all clients validate
-  ABI OFFSETS exactly? Or do some accept any data with
-  valid sizes at non-canonical offsets?
-- **H5.** All six produce
-  `pubkey || credentials || amount || signature || index`
-  in this order.
-- **H6.** All six preserve byte order: amount[8] and
-  index[8] bytes are the same in input log and output
-  `deposit_request_data`.
+- **H1.** All six clients identify deposit logs by `log.address == DEPOSIT_CONTRACT_ADDRESS` and `topics[0] == 0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5`.
+- **H2.** All six validate log data length `== 576` before parsing.
+- **H3.** All six validate all 5 field sizes (`{48, 32, 8, 96, 8}`) as full 256-bit words.
+- **H4 (the divergence question).** Do all clients validate all 5 ABI offset words (`{160, 256, 320, 384, 512}`) as full 256-bit words?
+  - **H4a (low 32 bits / positional offsets & sizes):** Does any client skip offset/size validation altogether?
+  - **H4b (upper 28 bytes of 256-bit words):** Does any client truncate offset/size words to 32 bits when validating?
+- **H5.** All six produce `pubkey || withdrawal_credentials || amount || signature || index` in canonical order.
+- **H6.** All six preserve raw little-endian bytes for `amount[8]` and `index[8]`, and ignore trailing ABI padding bytes.
 
 ## Findings
 
-H1, H2, H3, H5, H6 satisfied across all six clients. **H4
-exposes a 4-vs-1 dormant divergence**: erigon, besu, ethrex,
-and nethermind validate ABI offsets / sizes strictly; geth
-validates length only.
+H1, H2, H5, and H6 hold across all six clients at the 2026-12-13 pins. **H3 and H4 expose two overlapping divergences:**
+- **H4a (5-vs-1 split):** `geth` validates `len(data) == 576` only and performs blind fixed-slice extraction, ignoring all offset words and all size words.
+- **H3/H4b (4-vs-2 split):** `ethrex` LEVM checks only the trailing 4 bytes (`[28..32]`) of each 32-byte offset word and each 32-byte size word, silently accepting non-zero upper 28 bytes `[0..28]` that `besu`, `erigon`, `evm2`/`reth`, and `nethermind` all reject.
 
 ### geth
 
-`go-ethereum/core/types/deposit.go:23-64`:
+`vendor/go-ethereum/core/state_processor.go:217, 554-573` and `vendor/go-ethereum/core/types/deposit.go:23-64`:
 
 ```go
-const (
-    depositRequestSize = 192
-)
-
-// DepositLogToRequest unpacks a serialized DepositEvent.
-func DepositLogToRequest(data []byte) ([]byte, error) {
-    if len(data) != 576 {
-        return nil, fmt.Errorf("deposit wrong length: want 576, have %d", len(data))
-    }
-
-    request := make([]byte, depositRequestSize)
-    const (
-        pubkeyOffset         = 0
-        withdrawalCredOffset = pubkeyOffset + 48
-        amountOffset         = withdrawalCredOffset + 32
-        signatureOffset      = amountOffset + 8
-        indexOffset          = signatureOffset + 96
-    )
-    // The ABI encodes the position of dynamic elements first. Since there are 5
-    // elements, skip over the positional data. The first 32 bytes of dynamic
-    // elements also encode their actual length. Skip over that value too.
-    b := 32*5 + 32
-    // PublicKey is the first element. ABI encoding pads values to 32 bytes, so
-    // despite BLS public keys being length 48, the value length here is 64. Then
-    // skip over the next length value.
-    copy(request[pubkeyOffset:], data[b:b+48])
-    b += 48 + 16 + 32
-    // WithdrawalCredentials is 32 bytes. Read that value then skip over next
-    // length.
-    copy(request[withdrawalCredOffset:], data[b:b+32])
-    b += 32 + 32
-    // Amount is 8 bytes, but it is padded to 32. Skip over it and the next
-    // length.
-    copy(request[amountOffset:], data[b:b+8])
-    b += 8 + 24 + 32
-    // Signature is 96 bytes. Skip over it and the next length.
-    copy(request[signatureOffset:], data[b:b+96])
-    b += 96 + 32
-    // Index is 8 bytes.
-    copy(request[indexOffset:], data[b:b+8])
-    return request, nil
+// core/state_processor.go:558-573
+func ParseDepositLogs(requests *[][]byte, logs []*types.Log, config *params.ChainConfig) error {
+	deposits := make([]byte, 1) // note: first byte is 0x00 (== deposit request type)
+	for _, log := range logs {
+		if log.Address == config.DepositContractAddress && len(log.Topics) > 0 && log.Topics[0] == depositTopic {
+			request, err := types.DepositLogToRequest(log.Data)
+			if err != nil {
+				return fmt.Errorf("unable to parse deposit data: %v", err)
+			}
+			deposits = append(deposits, request...)
+		}
+	}
+	if len(deposits) > 1 {
+		*requests = append(*requests, deposits)
+	}
+	return nil
 }
 ```
 
-**Pattern: blind extraction at fixed positions.**
+```go
+// core/types/deposit.go:28-64
+func DepositLogToRequest(data []byte) ([]byte, error) {
+	if len(data) != 576 {
+		return nil, fmt.Errorf("deposit wrong length: want 576, have %d", len(data))
+	}
 
-- Validates length only (576).
-- Does NOT validate the ABI offset values at the start of
-  the payload.
-- Does NOT validate the length prefixes for each field.
+	request := make([]byte, depositRequestSize)
+	const (
+		pubkeyOffset         = 0
+		withdrawalCredOffset = pubkeyOffset + 48
+		amountOffset         = withdrawalCredOffset + 32
+		signatureOffset      = amountOffset + 8
+		indexOffset          = signatureOffset + 96
+	)
+	b := 32*5 + 32
+	copy(request[pubkeyOffset:], data[b:b+48])
+	b += 48 + 16 + 32
+	copy(request[withdrawalCredOffset:], data[b:b+32])
+	b += 32 + 32
+	copy(request[amountOffset:], data[b:b+8])
+	b += 8 + 24 + 32
+	copy(request[signatureOffset:], data[b:b+96])
+	b += 96 + 32
+	copy(request[indexOffset:], data[b:b+8])
+	return request, nil
+}
+```
 
-If a malformed log has length 576 but with non-canonical
-ABI offsets (e.g., the offset words encode `{200, 296, 360,
-424, 552}` instead of `{160, 256, 320, 384, 512}`), geth
-**silently extracts whatever bytes happen to live at the
-canonical-offset hardcoded positions** in the geth code.
-The resulting deposit_request_data is not
-canonical-ABI-derived; it's whatever bytes the contract
-happened to emit at those byte positions.
-
-This is the outlier behavior. ✗ H4 (in the strict sense).
+**2026-12-13 verification: unchanged from May 2026.**
+- Validates `len(data) == 576` only (`deposit.go:29`).
+- Does NOT inspect any of the 5 ABI offset words (`data[0:160]`) or any of the 5 field size words (`160`, `256`, `320`, `384`, `512`).
+- Fails both **H3** and **H4** (both H4a and H4b). Any 576-byte payload from `DepositContractAddress` with matching `depositTopic` is accepted, extracting bytes from hardcoded canonical positions.
 
 ### besu
 
-`besu/ethereum/core/src/main/java/.../encoding/DepositLogDecoder.java:77-138`:
+`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/requests/DepositRequestProcessor.java:33-72`, `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/core/encoding/DepositLogDecoder.java:54-139`, and `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/AbstractBlockProcessor.java:419-437`:
 
 ```java
+// DepositLogDecoder.java:77-138
 public static Bytes decodeFromLog(final Log log) {
-    final Bytes data = log.getData();
-    validateLogLength(data);
-    validateOffsets(data);
-    validateSizes(data);
+  final Bytes data = log.getData();
+  validateLogLength(data);
+  validateOffsets(data);
+  validateSizes(data);
 
-    final Bytes pubKey = extractField(data, PUB_KEY_OFFSET, PUB_KEY_LENGTH);
-    final Bytes withdrawalCred = extractField(data, WITHDRAWAL_CRED_OFFSET, WITHDRAWAL_CRED_LENGTH);
-    final Bytes amount = extractField(data, AMOUNT_OFFSET, AMOUNT_LENGTH);
-    final Bytes signature = extractField(data, SIGNATURE_OFFSET, SIGNATURE_LENGTH);
-    final Bytes index = extractField(data, INDEX_OFFSET, INDEX_LENGTH);
+  final Bytes pubKey = extractField(data, PUB_KEY_OFFSET, PUB_KEY_LENGTH);
+  final Bytes withdrawalCred = extractField(data, WITHDRAWAL_CRED_OFFSET, WITHDRAWAL_CRED_LENGTH);
+  final Bytes amount = extractField(data, AMOUNT_OFFSET, AMOUNT_LENGTH);
+  final Bytes signature = extractField(data, SIGNATURE_OFFSET, SIGNATURE_LENGTH);
+  final Bytes index = extractField(data, INDEX_OFFSET, INDEX_LENGTH);
 
-    return Bytes.concatenate(pubKey, withdrawalCred, amount, signature, index);
-}
-
-// ...
-
-private static void validateOffsets(final Bytes data) {
-    validateFieldOffset(data, POSITION_PUB_KEY, PUB_KEY_OFFSET, "pubKey");
-    validateFieldOffset(data, POSITION_WITHDRAWAL_CRED, WITHDRAWAL_CRED_OFFSET, "withdrawalCred");
-    validateFieldOffset(data, POSITION_AMOUNT, AMOUNT_OFFSET, "amount");
-    validateFieldOffset(data, POSITION_SIGNATURE, SIGNATURE_OFFSET, "signature");
-    validateFieldOffset(data, POSITION_INDEX, INDEX_OFFSET, "index");
+  return Bytes.concatenate(pubKey, withdrawalCred, amount, signature, index);
 }
 
 private static void validateFieldOffset(
     final Bytes data, final int position, final int expectedOffset, final String fieldName) {
-    BigInteger offset = data.slice(position, LENGTH_FIELD_SIZE).toBigInteger();
-    if (!offset.equals(BigInteger.valueOf(expectedOffset))) {
-        throw new InvalidDepositLogLayoutException(
-            String.format(
-                "Invalid %s offset: expected %d, but got %d", fieldName, expectedOffset, offset));
-    }
+  BigInteger offset = data.slice(position, LENGTH_FIELD_SIZE).toBigInteger();
+  if (!offset.equals(BigInteger.valueOf(expectedOffset))) {
+    throw new InvalidDepositLogLayoutException(
+        String.format(
+            "Invalid %s offset: expected %d, but got %d", fieldName, expectedOffset, offset));
+  }
 }
 
-private static void validateSizes(final Bytes data) {
-    validateFieldSize(data, PUB_KEY_OFFSET, PUB_KEY_LENGTH, "pubKey");
-    validateFieldSize(data, WITHDRAWAL_CRED_OFFSET, WITHDRAWAL_CRED_LENGTH, "withdrawalCred");
-    validateFieldSize(data, AMOUNT_OFFSET, AMOUNT_LENGTH, "amount");
-    validateFieldSize(data, SIGNATURE_OFFSET, SIGNATURE_LENGTH, "signature");
-    validateFieldSize(data, INDEX_OFFSET, INDEX_LENGTH, "index");
+private static void validateFieldSize(
+    final Bytes data, final int offset, final int expectedSize, final String fieldName) {
+  BigInteger size = data.slice(offset, LENGTH_FIELD_SIZE).toBigInteger();
+  if (!size.equals(BigInteger.valueOf(expectedSize))) {
+    throw new InvalidDepositLogLayoutException(
+        String.format("Invalid %s size: expected %d, but got %d", fieldName, expectedSize, size));
+  }
 }
 ```
 
-**Pattern: strict offset + size validation, then field
-extraction.**
-
-- `validateLogLength`: 576 bytes.
-- `validateOffsets`: explicit `BigInteger` comparison
-  against canonical {160, 256, 320, 384, 512}.
-- `validateSizes`: explicit `BigInteger` comparison against
-  canonical {48, 32, 8, 96, 8}.
-
-A non-canonical-offset log throws
-`InvalidDepositLogLayoutException`. ✓ H1, H2, H3, H4, H5,
-H6.
+**2026-12-13 verification: strict, unchanged.**
+- `validateLogLength` checks `data.size() != 576`.
+- `validateOffsets` and `validateSizes` convert the full 32-byte slice (`LENGTH_FIELD_SIZE = 32`) via `.toBigInteger()` and compare against `{160, 256, 320, 384, 512}` and `{48, 32, 8, 96, 8}`. Non-zero upper bytes in any word cause `BigInteger` inequality and throw `InvalidDepositLogLayoutException`, caught by `AbstractBlockProcessor` (`AbstractBlockProcessor.java:433-437`) to fail block processing.
+- Satisfies H1–H6.
 
 ### erigon
 
-`erigon/execution/protocol/misc/eip6110.go:38, 62-115`:
+`vendor/erigon/execution/protocol/misc/eip6110.go:31-139`, called from `vendor/erigon/execution/protocol/rules/merge/merge.go:226-236`:
 
 ```go
-var depositTopic = common.HexToHash("0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5")
-
-// ...
-
-var InvalidDepositLogErr = errors.New("invalid deposit log: unsupported data layout")
+// execution/protocol/misc/eip6110.go:64-117
+var ErrInvalidDepositLog = errors.New("invalid deposit log: unsupported data layout")
 
 func validateDepositLog(data []byte) error {
-    if len(data) != DepositLogLen {
-        return InvalidDepositLogErr
-    }
-    pubkeyOffset := uint256.NewInt(0).SetBytes(data[0:32])
-    withdrawalCredentialsOffset := uint256.NewInt(0).SetBytes(data[32:64])
-    amountOffset := uint256.NewInt(0).SetBytes(data[64:96])
-    signatureOffset := uint256.NewInt(0).SetBytes(data[96:128])
-    indexOffset := uint256.NewInt(0).SetBytes(data[128:160])
+	if len(data) != DepositLogLen {
+		return ErrInvalidDepositLog
+	}
+	pubkeyOffset := uint256.NewInt(0).SetBytes(data[0:32])
+	withdrawalCredentialsOffset := uint256.NewInt(0).SetBytes(data[32:64])
+	amountOffset := uint256.NewInt(0).SetBytes(data[64:96])
+	signatureOffset := uint256.NewInt(0).SetBytes(data[96:128])
+	indexOffset := uint256.NewInt(0).SetBytes(data[128:160])
 
-    if pubkeyOffset.CmpUint64(160) != 0 ||
-        withdrawalCredentialsOffset.CmpUint64(256) != 0 ||
-        amountOffset.CmpUint64(320) != 0 ||
-        signatureOffset.CmpUint64(384) != 0 ||
-        indexOffset.CmpUint64(512) != 0 {
-        return InvalidDepositLogErr
-    }
+	if pubkeyOffset.CmpUint64(160) != 0 ||
+		withdrawalCredentialsOffset.CmpUint64(256) != 0 ||
+		amountOffset.CmpUint64(320) != 0 ||
+		signatureOffset.CmpUint64(384) != 0 ||
+		indexOffset.CmpUint64(512) != 0 {
+		return ErrInvalidDepositLog
+	}
 
-    pubkeySize := uint256.NewInt(0).SetBytes(data[160:192])
-    withdrawalCredentialsSize := uint256.NewInt(0).SetBytes(data[256:288])
-    amountSize := uint256.NewInt(0).SetBytes(data[320:352])
-    signatureSize := uint256.NewInt(0).SetBytes(data[384:416])
-    indexSize := uint256.NewInt(0).SetBytes(data[512:544])
+	pubkeySize := uint256.NewInt(0).SetBytes(data[160:192])
+	withdrawalCredentialsSize := uint256.NewInt(0).SetBytes(data[256:288])
+	amountSize := uint256.NewInt(0).SetBytes(data[320:352])
+	signatureSize := uint256.NewInt(0).SetBytes(data[384:416])
+	indexSize := uint256.NewInt(0).SetBytes(data[512:544])
 
-    if pubkeySize.CmpUint64(BLSPubKeyLen) != 0 ||
-        withdrawalCredentialsSize.CmpUint64(WithdrawalCredentialsLen) != 0 ||
-        amountSize.CmpUint64(8) != 0 ||
-        signatureSize.CmpUint64(BLSSigLen) != 0 ||
-        indexSize.CmpUint64(8) != 0 {
-        return InvalidDepositLogErr
-    }
-    return nil
-}
-
-// unpackDepositLog unpacks a serialized DepositEvent.
-func unpackDepositLog(data []byte) ([]byte, error) {
-    var du depositUnpacking
-    if err := validateDepositLog(data); err != nil {
-        return nil, err
-    }
-    if err := DepositABI.UnpackIntoInterface(&du, "DepositEvent", data); err != nil {
-        return nil, err
-    }
-    reqData := make([]byte, 0, types.DepositRequestDataLen)
-    reqData = append(reqData, du.Pubkey...)
-    reqData = append(reqData, du.WithdrawalCredentials...)
-    reqData = append(reqData, du.Amount...)
-    reqData = append(reqData, du.Signature...)
-    reqData = append(reqData, du.Index...)
-
-    return reqData, nil
+	if pubkeySize.CmpUint64(BLSPubKeyLen) != 0 ||
+		withdrawalCredentialsSize.CmpUint64(WithdrawalCredentialsLen) != 0 ||
+		amountSize.CmpUint64(8) != 0 ||
+		signatureSize.CmpUint64(BLSSigLen) != 0 ||
+		indexSize.CmpUint64(8) != 0 {
+		return ErrInvalidDepositLog
+	}
+	return nil
 }
 ```
 
-**Pattern: strict offset + size validation, then ABI
-decoder.**
+**2026-12-13 verification: strict (`InvalidDepositLogErr` renamed to `ErrInvalidDepositLog`).**
+- `validateDepositLog` checks `len(data) == 576`, parses all 5 offsets and all 5 sizes as full 256-bit `uint256` values via `SetBytes`, and compares with `CmpUint64`.
+- `unpackDepositLog` then invokes `DepositABI.UnpackIntoInterface(&du, "DepositEvent", data)` (where `execution/abi/unpack.go:268-309` slices `output[begin : begin+length]` without requiring zero trailing padding) and concatenates `Pubkey || WithdrawalCredentials || Amount || Signature || Index`.
+- Any failure returns an error to `merge.go:231-233`, rejecting the block. Satisfies H1–H6.
 
-Validates:
-- Length == 576.
-- Each of 5 offsets matches expected (160, 256, 320, 384,
-  512).
-- Each of 5 sizes matches expected (48, 32, 8, 96, 8).
+### evm2
 
-A non-canonical-offset log triggers `InvalidDepositLogErr`
-→ block rejected. ✓ H1, H2, H3, H4, H5, H6.
+`reth` replaced `revm` with `alloy-rs/evm2` (`v1.0.0`); `vendor/reth/crates/ethereum/evm/src/executor.rs` delegates block execution to `vendor/evm2/crates/evm2/src/block/ethereum/mod.rs:324` -> `vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:40-57, 311-378`:
 
-### revm
+```rust
+// vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:53-57, 358-378
+const DEPOSIT_EVENT_FIELDS: [(usize, usize); 5] =
+    [(160, 48), (256, 32), (320, 8), (384, 96), (512, 8)];
+const DEPOSIT_EVENT_LENGTH: usize = 576;
 
-revm doesn't compute deposit logs directly — reth's block
-processor does. reth's `alloy`-based deposit-log decoder
-follows the same canonical algorithm as the strict clients
-(validates ABI offsets and sizes via `alloy-sol-types` /
-`SolEvent` derived decoder, which is strict by
-construction). ✓ H4.
+fn extract_deposit_data(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    if data.len() != DEPOSIT_EVENT_LENGTH {
+        return Err("invalid deposit event data length".to_string());
+    }
+    let word = |offset: usize| U256::from_be_slice(&data[offset..offset + 32]);
+    for (index, (offset, _)) in DEPOSIT_EVENT_FIELDS.into_iter().enumerate() {
+        if word(index * 32) != U256::from(offset) {
+            return Err(alloc::format!("invalid offset for deposit field {index}"));
+        }
+    }
+    out.reserve(DEPOSIT_BYTES_SIZE);
+    for (index, (offset, size)) in DEPOSIT_EVENT_FIELDS.into_iter().enumerate() {
+        if word(offset) != U256::from(size) {
+            return Err(alloc::format!("invalid size for deposit field {index}"));
+        }
+        out.extend_from_slice(&data[offset + 32..offset + 32 + size]);
+    }
+    Ok(())
+}
+```
+
+**2026-12-13 verification: strict, self-contained in `evm2`.**
+- Checks `log.address == deposit_contract_address && log.topics().first() == Some(&DEPOSIT_EVENT_SIGNATURE_HASH)` (`execution.rs:345-346`).
+- Checks `data.len() == 576` and compares every 32-byte offset and size word as a full `U256::from_be_slice`.
+- `rejects_non_canonical_deposits` (`execution.rs:695-708`) verifies `BlockExecutionError::Validation(BlockValidationError::DepositRequestDecode(_))` on length, offset, and size errors. Satisfies H1–H6.
 
 ### ethrex
 
-`ethrex/crates/common/types/requests.rs:127-216`:
+`vendor/ethrex/crates/common/types/requests.rs:99-118, 149-256`, called by LEVM block execution at `vendor/ethrex/crates/vm/backends/levm/mod.rs:13077, 19700-19722`:
 
 ```rust
-impl Deposit {
-    pub fn from_abi_byte_array(data: &[u8]) -> Option<Deposit> {
-        if data.len() != 576 {
-            error!("Wrong data length when parsing deposit.");
-            return None;
-        }
-
-        // Encoding scheme:
-        //
-        // positional arguments -> 5 parameters with uint256 positional value for each -> 160b
-        // pub_key: 32b of len + 48b padded to 64b
-        // ...
-
+// vendor/ethrex/crates/common/types/requests.rs:166-206
         const WORD: usize = 32;
         const U32_TAIL: usize = WORD - 4;
 
@@ -388,33 +286,9 @@ impl Deposit {
         const AMOUNT_OFFSET: u32 = 320;
         const SIGNATURE_OFFSET: u32 = 384;
         const INDEX_OFFSET: u32 = 512;
-
-        const OFFSETS: [u32; 5] = [
-            PUB_KEY_OFFSET,
-            WITHDRAWAL_CREDENTIALS_OFFSET,
-            AMOUNT_OFFSET,
-            SIGNATURE_OFFSET,
-            INDEX_OFFSET,
-        ];
-
-        const PUB_KEY_SIZE: u32 = 48;
-        const WITHDRAWAL_CREDENTIALS_SIZE: u32 = 32;
-        const AMOUNT_SIZE: u32 = 8;
-        const SIGNATURE_SIZE: u32 = 96;
-        const INDEX_SIZE: u32 = 8;
-
-        const SIZES: [u32; 5] = [
-            PUB_KEY_SIZE,
-            WITHDRAWAL_CREDENTIALS_SIZE,
-            AMOUNT_SIZE,
-            SIGNATURE_SIZE,
-            INDEX_SIZE,
-        ];
-
+        ...
         // Validate Offsets & Sizes
-        for (i, (expected_offset, expected_size)) in
-            OFFSETS.into_iter().zip(SIZES.into_iter()).enumerate()
-        {
+        for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
             let offset = fixed_bytes::<WORD>(data, i * WORD)?;
             let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
             if offset[U32_TAIL..] != expected_offset.to_be_bytes()
@@ -423,375 +297,175 @@ impl Deposit {
                 return None;
             }
         }
-
-        // Extract Data
-        let pub_key: Bytes48 = ...;
-        let withdrawal_credentials: Bytes32 = ...;
-        let amount: u64 = u64::from_le_bytes(...);
-        let signature: Bytes96 = ...;
-        let index: u64 = u64::from_le_bytes(...);
-
-        Some(Deposit { pub_key, withdrawal_credentials, amount, signature, index })
-    }
-
-    pub fn to_summarized_byte_array(&self) -> [u8; 192] {
-        // ...
-        buffer[p..p + 8].clone_from_slice(&self.amount.to_le_bytes());
-        // ...
-        buffer[p..p + 8].clone_from_slice(&self.index.to_le_bytes());
-    }
-}
 ```
 
-**Pattern: strict offset + size validation, parses
-amount/index as LE u64.**
-
-Matches erigon/besu strictness. Notable: ethrex uses
-`u64::from_le_bytes` for amount/index, then re-emits
-`to_le_bytes`. Net: same byte sequence preserved. ✓ H1, H2,
-H3, H4, H5, H6.
+**2026-12-13 verification: partial-strict outlier (ignores upper 28 bytes of all 10 words).**
+- `Deposit::from_abi_byte_array` checks `data.len() == 576` (line 150) and returns `None` (`EvmError::InvalidDepositRequest` -> `ChainError::InvalidBlock`, `crates/blockchain/error.rs:47`) when `offset[28..32]` or `size[28..32]` differs from canonical `{160, 256, 320, 384, 512}` / `{48, 32, 8, 96, 8}`.
+- **Bug (H3 / H4b):** `U32_TAIL` is `WORD - 4 = 28`, so `offset[U32_TAIL..]` and `size[U32_TAIL..]` compare **only the last 4 bytes** of each 32-byte word and never verify `offset[..28] == [0u8; 28]` or `size[..28] == [0u8; 28]`.
+- Consequently, if any of the 5 offset words or 5 size words has non-zero high bytes in `[0..28]` (e.g., `data[0] = 0x01`, encoding `offset[0] = 2^248 + 160`), `ethrex` LEVM **accepts** the deposit log and extracts the fields from canonical positions, diverging from `besu`, `erigon`, `evm2`/`reth`, and `nethermind` (all of which reject).
+- Notably, `ethrex`'s own separate stateless guest implementation (`vendor/ethrex/crates/guest-program-v2/crates/stateless/src/requests.rs:64-71, 254-277`) validates all 32 bytes via `word_is` (`high.iter().all(|byte| *byte == 0)`) and explicitly tests `bad[offset] = 1` in `every_deviation_from_the_layout_is_refused`, contradicting LEVM's production path in `crates/common/types/requests.rs`.
 
 ### nethermind
 
-`nethermind/src/Nethermind/Nethermind.Consensus/ExecutionRequests/ExecutionRequestsProcessor.cs:121-166`:
+`vendor/nethermind/src/Nethermind/Nethermind.Consensus/ExecutionRequests/ExecutionRequestsProcessor.cs:194-280`:
 
 ```csharp
-private void DecodeDepositRequest(Block block, LogEntry log, Span<byte> buffer)
+// ExecutionRequestsProcessor.cs:234-280
+private static void DecodeDepositRequest(Block block, LogEntry log, Span<byte> buffer)
 {
-    object[] result;
-    try
-    {
-        result = _abiEncoder.Decode(AbiEncodingStyle.None, DepositEventAbi, log.Data);
-        ValidateLayout(result, block);
-    }
-    catch (AbiException e)
-    {
-        throw new InvalidBlockException(block, BlockErrorMessages.InvalidDepositEventLayout(e.Message), e);
-    }
-
+    ValidateDepositEventLayout(block, log.Data);
     int offset = 0;
 
-    foreach (object item in result)
-    {
-        if (item is byte[] byteArray)
-        {
-            byteArray.CopyTo(buffer.Slice(offset, byteArray.Length));
-            offset += byteArray.Length;
-        }
-    }
+    CopyDepositEventField(log.Data, DepositEventPubkeyOffset, ExecutionRequestExtensions.PublicKeySize, buffer, ref offset);
+    CopyDepositEventField(log.Data, DepositEventWithdrawalCredentialsOffset, ExecutionRequestExtensions.WithdrawalCredentialsSize, buffer, ref offset);
+    CopyDepositEventField(log.Data, DepositEventAmountOffset, ExecutionRequestExtensions.AmountSize, buffer, ref offset);
+    CopyDepositEventField(log.Data, DepositEventSignatureOffset, ExecutionRequestExtensions.SignatureSize, buffer, ref offset);
+    CopyDepositEventField(log.Data, DepositEventIndexOffset, ExecutionRequestExtensions.IndexSize, buffer, ref offset);
 }
 
-private static void ValidateLayout(object[] result, Block block)
+private static void ValidateDepositEventLayout(Block block, byte[] data)
 {
-    Validate(block, result[0], "pubkey", ExecutionRequestExtensions.PublicKeySize);
-    Validate(block, result[1], "withdrawalCredentials", ExecutionRequestExtensions.WithdrawalCredentialsSize);
-    Validate(block, result[2], "amount", ExecutionRequestExtensions.AmountSize);
-    Validate(block, result[3], "signature", ExecutionRequestExtensions.SignatureSize);
-    Validate(block, result[4], "index", ExecutionRequestExtensions.IndexSize);
-
-    static void Validate(Block block, object obj, string name, int expectedSize)
+    if (data.Length != DepositEventDataLength)
     {
-        if (obj is not byte[] byteArray)
-        {
-            throw new InvalidBlockException(block, BlockErrorMessages.InvalidDepositEventLayout($"Decoded ABI result contains {name} as non-byte array element."));
-        }
+        throw new InvalidBlockException(block, BlockErrorMessages.InvalidDepositEventLayout($"Deposit event data length does not match, expected {DepositEventDataLength}, got {data.Length}."));
+    }
 
-        if (byteArray.Length != expectedSize)
-        {
-            throw new InvalidBlockException(block, BlockErrorMessages.InvalidDepositEventLayout($"Decoded ABI result contains invalid {name} element, size does not match, expected {expectedSize}, got {byteArray.Length}."));
-        }
+    ValidateDepositEventWord(block, data, 0 * AbiWordSize, DepositEventPubkeyOffset, "pubkey offset");
+    ValidateDepositEventWord(block, data, 1 * AbiWordSize, DepositEventWithdrawalCredentialsOffset, "withdrawal credentials offset");
+    ValidateDepositEventWord(block, data, 2 * AbiWordSize, DepositEventAmountOffset, "amount offset");
+    ValidateDepositEventWord(block, data, 3 * AbiWordSize, DepositEventSignatureOffset, "signature offset");
+    ValidateDepositEventWord(block, data, 4 * AbiWordSize, DepositEventIndexOffset, "index offset");
+
+    ValidateDepositEventWord(block, data, DepositEventPubkeyOffset, ExecutionRequestExtensions.PublicKeySize, "pubkey size");
+    ValidateDepositEventWord(block, data, DepositEventWithdrawalCredentialsOffset, ExecutionRequestExtensions.WithdrawalCredentialsSize, "withdrawal credentials size");
+    ValidateDepositEventWord(block, data, DepositEventAmountOffset, ExecutionRequestExtensions.AmountSize, "amount size");
+    ValidateDepositEventWord(block, data, DepositEventSignatureOffset, ExecutionRequestExtensions.SignatureSize, "signature size");
+    ValidateDepositEventWord(block, data, DepositEventIndexOffset, ExecutionRequestExtensions.IndexSize, "index size");
+}
+
+private static void ValidateDepositEventWord(Block block, byte[] data, int dataOffset, int expectedValue, string name)
+{
+    ReadOnlySpan<byte> word = data.AsSpan(dataOffset, AbiWordSize);
+    if (!word.Slice(0, AbiWordSize - sizeof(uint)).IsZero()
+        || BinaryPrimitives.ReadUInt32BigEndian(word.Slice(AbiWordSize - sizeof(uint), sizeof(uint))) != (uint)expectedValue)
+    {
+        throw new InvalidBlockException(block, BlockErrorMessages.InvalidDepositEventLayout($"Deposit event {name} does not match, expected {expectedValue}, got {new UInt256(word, isBigEndian: true)}."));
     }
 }
 ```
 
-**Pattern: ABI decoder + size validation.**
-
-- `_abiEncoder.Decode(AbiEncodingStyle.None, DepositEventAbi, log.Data)`
-  decodes the 5 dynamic-bytes ABI fields. The
-  `AbiEncodingStyle.None` mode performs strict ABI decoding,
-  raising `AbiException` on malformed offsets / lengths.
-- `ValidateLayout` then asserts each decoded field's actual
-  byte-array length matches the expected (48, 32, 8, 96, 8).
-- Both failure paths throw `InvalidBlockException`, causing
-  block rejection.
-
-This puts nethermind in the strict camp: the combination
-of `AbiEncodingStyle.None` decoding + explicit
-size-validation is equivalent to erigon/besu/ethrex.
-Resolves the prior audit's "ABI-decoder-dependent" caveat.
-✓ H1, H2, H3, H4, H5, H6.
+**2026-12-13 verification: refactored and strictly spec-aligned.**
+- Nethermind replaced its May 2026 `_abiEncoder.Decode(AbiEncodingStyle.None, ...)` call with explicit canonical layout checks (`ValidateDepositEventLayout` + `ValidateDepositEventWord`), specifically to reject non-canonical shapes like swapped field blocks (`SwappedPubkeyAndCredentialsBlocks`, `SwappedAmountAndSignatureBlocks`) that generic ABI decoders accept.
+- `ValidateDepositEventWord` explicitly checks that the upper 28 bytes are zero (`word.Slice(0, AbiWordSize - sizeof(uint)).IsZero()`) and the lower 4 bytes match `expectedValue`, tested by `DepositEventLayoutMutation.OffsetHighBitsSet` in `vendor/nethermind/src/Nethermind/Nethermind.Consensus.Test/ExecutionProcessorTests.cs:284-377`.
+- Rejects non-canonical logs with `InvalidBlockException`. Satisfies H1–H6.
 
 ## Cross-reference table
 
-| Hypothesis                                                                        | revm/reth                                              | geth                                                | erigon                                                                     | besu                                                                      | nethermind                                                                                  | ethrex                                                                                |
-|-----------------------------------------------------------------------------------|---------------------------------------------------------|------------------------------------------------------|-----------------------------------------------------------------------------|---------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------|
-| H1: topic identification by canonical keccak                                       | ✓ harness                                              | ✓ via ABI machinery                                  | ✓ explicit `depositTopic` constant                                          | ✓ via ABI machinery                                                       | ✓ `DepositEventAbi.Hash`                                                                     | ✓ `DEPOSIT_TOPIC` constant                                                              |
-| H2: length 576 check                                                              | ✓                                                       | ✓ at `deposit.go:29`                                 | ✓ at `eip6110.go:65`                                                        | ✓ `validateLogLength` at `:92`                                            | ✓ via ABI decoder                                                                            | ✓ at `requests.rs:130`                                                                  |
-| H3: field size validation                                                          | ✓                                                       | ✗ implicit only (geth `copy` uses fixed sizes)       | ✓ explicit at `:88-92`                                                       | ✓ `validateSizes` at `:119-125`                                            | ✓ `ValidateLayout` at `:146-165`                                                              | ✓ explicit at `:178-188`                                                                |
-| **H4: ABI offset validation (canonical {160,256,320,384,512})**                   | ✓                                                       | **✗ NOT validated**                                  | ✓ exact at `eip6110.go:74-79`                                                | ✓ `validateOffsets` at `:101-107`                                          | ✓ via `AbiEncodingStyle.None` decoder which raises on bad offsets                            | ✓ exact at `:178-188`                                                                   |
-| H5: concat order pubkey∥creds∥amount∥sig∥index                                    | ✓                                                       | ✓ via fixed-position copy                            | ✓ via `append(reqData, du.Pubkey, ..., du.Index)`                            | ✓ via `Bytes.concatenate(pubKey, …, index)`                                | ✓ via `foreach result[]` in declared order                                                   | ✓ via `to_summarized_byte_array`                                                        |
-| H6: byte-order preservation (LE for amount/index)                                  | ✓                                                       | ✓ raw `copy(...)`                                    | ✓ ABI decoder returns raw `[]byte`, concatenated                            | ✓ slice                                                                   | ✓ ABI decoder `byte[]` + `CopyTo`                                                            | ✓ `from_le_bytes` → `to_le_bytes`                                                       |
+| Hypothesis | geth | besu | erigon | evm2 / reth | ethrex | nethermind |
+|---|---|---|---|---|---|---|
+| H1: topic/address match | ✓ `ParseDepositLogs` (`state_processor.go:561`) | ✓ `isDepositEvent` (`DepositRequestProcessor.java:67`) | ✓ `ParseDepositLogs` (`eip6110.go:127`) | ✓ `parse_deposit_requests_from_receipts` (`execution.rs:345`) | ✓ `from_deposit_receipts` (`requests.rs:107-111`) | ✓ `ProcessDeposits` (`ExecutionRequestsProcessor.cs:211`) |
+| H2: length == 576 check | ✓ `deposit.go:29` | ✓ `validateLogLength` (`DepositLogDecoder.java:92`) | ✓ `eip6110.go:67` | ✓ `execution.rs:361` | ✓ `requests.rs:150` | ✓ `ExecutionRequestsProcessor.cs:248` |
+| H3: full 256-bit field sizes `{48,32,8,96,8}` | **✗ NOT validated** | ✓ `validateSizes` (`toBigInteger`) | ✓ `uint256.SetBytes` (`eip6110.go:84-96`) | ✓ `U256::from_be_slice` (`execution.rs:372`) | **✗ low 32 bits only (`U32_TAIL..` ignores `[0..28]`)** | ✓ `ValidateDepositEventWord` (`IsZero` + `uint32`) |
+| H4a: ABI offset low bits `{160,256,320,384,512}` | **✗ NOT validated** | ✓ `validateOffsets` (`toBigInteger`) | ✓ `uint256.SetBytes` (`eip6110.go:70-82`) | ✓ `U256::from_be_slice` (`execution.rs:366`) | ✓ `offset[28..32]` checked (`requests.rs:201`) | ✓ `ValidateDepositEventWord` (`ExecutionRequestsProcessor.cs:253-257`) |
+| H4b: ABI offset upper 28 zero bytes (`[0..28]`) | **✗ NOT validated** | ✓ `toBigInteger` checks all 32 bytes | ✓ `uint256.SetBytes` checks all 32 bytes | ✓ `U256::from_be_slice` checks all 32 bytes | **✗ NOT validated (`offset[..28]` ignored)** | ✓ `word.Slice(0, 28).IsZero()` (`ExecutionRequestsProcessor.cs:269`) |
+| H5: output order `pubkey\|\|creds\|\|amount\|\|sig\|\|index` | ✓ `deposit.go:44-63` | ✓ `DepositLogDecoder.java:89` | ✓ `eip6110.go:109-114` | ✓ `execution.rs:375` | ✓ `requests.rs:236-251` | ✓ `ExecutionRequestsProcessor.cs:239-243` |
+| H6: LE byte preservation & non-zero padding tolerated | ✓ raw `copy` | ✓ `slice` | ✓ `DepositABI` + slice | ✓ `extend_from_slice` | ✓ `from_le_bytes` / `to_le_bytes` | ✓ `CopyDepositEventField` |
 
 ### Strictness summary
 
-| Strictness | Clients                                       | Behavior on non-canonical ABI offsets / sizes (length=576)                                                  |
-|------------|------------------------------------------------|---------------------------------------------------------------------------------------------------------------|
-| Strict     | erigon, besu, ethrex, nethermind              | Reject with `InvalidDepositLogErr` / `InvalidDepositLogLayoutException` / `None` / `InvalidBlockException`     |
-| Permissive | geth                                           | Silently `copy(...)` from fixed positions; produces `deposit_request_data` from whatever bytes live there      |
-| Harness    | revm/reth                                      | reth uses alloy-sol-types' strict decoder by construction                                                      |
-
-## Reachability and dormancy
-
-In production:
-- Mainnet deposit contract address is fixed
-  (`0x00000000219ab540356cBB839Cbe05303d7705Fa`).
-- Mainnet deposit contract bytecode is verified.
-- Logs emitted always have canonical ABI offsets
-  (`{160, 256, 320, 384, 512}` and sizes `{48, 32, 8, 96, 8}`).
-- → **No divergence in production.**
-
-In synthetic scenarios (state tests, custom chainspec,
-attack-driven):
-- A custom chain replaces the deposit contract with one
-  that emits non-canonical ABI offsets.
-- A state-test fixture pre-allocates bytecode at the
-  deposit-contract address that emits malformed logs.
-
-Reachability: **D (state test) or B (custom chain).**
-
-If a synthetic chain has a deposit contract emitting
-non-canonical offsets, the resulting block:
-- **geth**: parses with bytes from the geth-hardcoded
-  positions, produces some `deposit_request_data`,
-  includes it in the requests hash.
-- **erigon, besu, ethrex, nethermind**: reject the block
-  via the strict-validation paths.
-
-**4-vs-1 split.** Pure consensus fork.
+| Strictness | Clients (2026-12-13) | Behavior on malformed 576-byte deposit log |
+|---|---|---|
+| Full 256-bit strict | `besu`, `erigon`, `reth` (`evm2`), `nethermind` | Reject block (`InvalidDepositLogLayoutException` / `ErrInvalidDepositLog` / `DepositRequestDecode` / `InvalidBlockException`) |
+| Partial 32-bit strict | `ethrex` (LEVM) | Rejects low-32-bit offset/size errors; **accepts** non-zero bytes `[0..28]` in any offset or size word |
+| Length-only permissive | `geth` | Accepts any 576-byte payload; silently extracts fixed canonical slices |
 
 ## Empirical tests
 
-### Live reproduction (2026-05-02, `fixture/`)
+### Re-run of existing `items/106/fixture/` probes (2026-12-14)
 
-Three programs in `fixture/` reproduce the divergence:
+The existing `fixture/` scripts (`make_logs.py`, `erigon_check.go`, `ethrex_check.rs`, inlining the May 2026 parsers) were re-executed and confirmed unchanged source logic in `geth` and `erigon`, and confirmed `ethrex`'s low-32-bit rejection of T2.1 (`offset[0] = 192`):
 
-| Program             | What it proves                                                                                                                       | Command                            |
-|---------------------|--------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------|
-| `make_logs.py`      | Constructs canonical and T2.1 malformed 576-byte deposit logs; shows structural differences                                          | `python3 make_logs.py`              |
-| `erigon_check.go`  | Inlines geth (blind extraction) and erigon (strict offset check) parsers; geth ACCEPTS malformed log, erigon REJECTS                  | `go run erigon_check.go`            |
-| `ethrex_check.rs`  | Same comparison in Rust (inlines ethrex offset+size loop vs geth extraction)                                                          | `cargo run --bin ethrex_check`      |
+```
+$ python3 items/106/fixture/make_logs.py
+Difference (bytes 0-31 only):
+  canonical offset[0] = 160
+  malformed offset[0] = 192
+What geth reads from the malformed log (blind extraction at b=192):
+  pubkey: 010101...01 (== PUBKEY: True)
+Divergence:
+  geth:   ACCEPTS malformed log (no offset check), extracts correct data
+  erigon/besu/ethrex: REJECT (offset[0]=192 != expected 160)
 
-**Key observation for T2.1**: when only the ABI offset word
-is wrong (offset=192 instead of 160) but the actual field
-data remains at canonical positions, geth extracts *correct*
-deposit_request_data — the divergence is in **block
-acceptance**, not in the extracted value. For a cleaner
-test of divergent values, the data must also be shifted.
-Both forms confirm geth's permissive vs erigon/ethrex's
-strict behavior.
+$ go run items/106/fixture/erigon_check.go
+  geth:   canonical -> <nil> (len=192), malformed -> <nil> (len=192), results identical: true
+  erigon: canonical -> <nil>, malformed -> invalid deposit log: unsupported data layout
 
-### T1 — Mainline canonical deposits
+$ cargo run --manifest-path items/106/fixture/Cargo.toml --bin ethrex_check
+  geth:   malformed -> OK (192 bytes): 0101...
+  ethrex: malformed -> None (rejected: offset[0]=192 != 160)
+```
 
-- **T1.1 (canonical valid deposit log).** Single deposit
-  with canonical ABI offsets and valid sizes. All six
-  produce identical 192-byte `deposit_request_data`.
+In addition, an inline Python check against `ethrex`'s exact `offset[U32_TAIL..]` (`[28..32]`) predicate on `canonical_log.bin` mutated with `data[0] = 0x01` (`offset[0] = 0x0100...00a0`) verified that `ethrex`'s LEVM check returns `True` (accepts) while full 256-bit word comparison returns `False` (rejects). (Compiled Rust binaries were cleaned after testing via `cargo clean`.)
 
-### T2 — Adversarial probes (priority — H4 divergence)
+Note: Full multi-client block-level execution of F1–F3 against live node binaries has not yet been executed in a differential harness (`status: source-code-reviewed`).
 
-- **T2.1 (priority — non-canonical ABI offsets).**
-  Synthetic chain with a deposit contract emitting log
-  data with: length=576, sizes correct, but offsets
-  shifted by 32 bytes (so pubkey at offset 192 instead of
-  160). Expected:
-  - **geth**: silently parses bytes from geth-hardcoded
-    positions; produces possibly different
-    `deposit_request_data`. Includes it in requests hash.
-  - **erigon, besu, ethrex, nethermind**: reject via
-    strict-validation paths. Block rejection.
-  - **4-vs-1 consensus fork.** Reachability D.
-- **T2.2 (priority — wrong size, valid offsets).**
-  Length=576, offsets canonical, but pubkey size=64
-  instead of 48 (with extra padding). Expected: all four
-  strict clients reject; geth silently extracts 48 bytes
-  from its hardcoded position regardless of declared size.
-- **T2.3 (priority — endianness flip on amount).**
-  Canonical ABI but amount field byte-swapped (big-endian
-  instead of little-endian). Per spec, amount is LE.
-  Bytes-as-stored in `deposit_request_data` are the same
-  bytes the contract emitted. Output requests hash is the
-  same; CL-side consensus rejects the deposit (because
-  the amount value is wrong).
-- **T2.4 (length not 576).** All six reject.
+### Executable F-vectors
 
-### T3 — Boundary probes
+#### F1 — Non-canonical ABI offset low bits with canonical field data (5-vs-1 split: `geth`)
 
-- **T3.1 (zero-padded fields valid).** Canonical log with
-  all fields zero. All six produce 192 zero bytes
-  `deposit_request_data`.
-- **T3.2 (max-value fields).** Canonical log with all
-  fields filled with 0xFF. All six produce 192 bytes of
-  0xFF `deposit_request_data`.
+- **Pre-state**: Prague-activated (or Osaka/Amsterdam) custom chain where `DEPOSIT_CONTRACT_ADDRESS` (`0x00000000219ab540356cbb839cbe05303d7705fa`) holds bytecode emitting `DepositEvent` (`topics[0] = 0x649bbc62d0e31342afea4e5cd82d4049e7e1ee912fc0889aa790803be39038c5`) with a custom 576-byte payload; sender account funded with `10^18` wei.
+- **Trigger**: Transaction calling the deposit contract, which executes `LOG1` with `topics[0] = 0x649bbc62...38c5` and 576 bytes of data matching `fixture/malformed_log.bin`:
+  - `[0:32]` = `0x00000000000000000000000000000000000000000000000000000000000000c0` (`192`, non-canonical; spec requires `160`)
+  - `[32:160]` = canonical offsets `{256, 320, 384, 512}`
+  - `[160:576]` = canonical length words `{48, 32, 8, 96, 8}` and fields (`pubkey = 0x01*48`, `creds = 0x02*32`, `amount = 0x0040597307000000`, `sig = 0x03*96`, `index = 0x0700000000000000`).
+- **Per-client expected outcome**:
+  - `geth`: Accepts block; `DepositLogToRequest` ignores `data[0:32]` and extracts 192-byte deposit request.
+  - `besu`: Rejects block (`InvalidDepositLogLayoutException: Invalid pubKey offset: expected 160, but got 192`).
+  - `erigon`: Rejects block (`ErrInvalidDepositLog`).
+  - `reth` (`evm2`): Rejects block (`BlockValidationError::DepositRequestDecode("invalid offset for deposit field 0")`).
+  - `ethrex`: Rejects block (`EvmError::InvalidDepositRequest` -> `ChainError::InvalidBlock`, since low 4 bytes `0x000000c0 != 0x000000a0`).
+  - `nethermind`: Rejects block (`InvalidBlockException`).
+- **Divergence claim**: Block acceptance fork (5 reject vs. `geth` accepts) and differing `header.requestsHash`.
 
-### N1 — Negative controls
+#### F2 — Shifted field layout / invalid size word with `len == 576` (5-vs-1 split: `geth`)
 
-- **N1.1 (no deposits in block).** No logs from deposit
-  contract. All six produce empty deposits list. Same
-  requests hash.
-- **N1.2 (log from contract that's NOT the deposit
-  contract).** Topic matches but address doesn't. All six
-  skip.
-- **N1.3 (log from deposit contract with wrong topic).**
-  Address matches but topic doesn't. All six skip.
+- **Pre-state**: Same as F1.
+- **Trigger**: Transaction emitting a 576-byte `DepositEvent` where either:
+  - **(F2a)** fields are packed in swapped order (e.g., `withdrawal_credentials` at offset `160` and `pubkey` at offset `224`, with offsets `[224, 160, 320, 384, 512]`), or
+  - **(F2b)** offsets are canonical `{160, 256, 320, 384, 512}` but `pubkey_size` at `[160:192]` is `64` instead of `48`.
+- **Per-client expected outcome**:
+  - `geth`: Accepts block; blind-extracts 48 bytes from `[192:240]` and 32 bytes from `[288:320]` (in F2a, extracting `withdrawal_credentials` + padding as `pubkey`, corrupting `deposit_request_data`).
+  - `besu`, `erigon`, `reth` (`evm2`), `ethrex`, `nethermind`: All 5 reject the block.
+- **Divergence claim**: Block acceptance fork and corrupted `deposit_request_data` -> `header.requestsHash` mismatch in `geth` vs. invalid block in the other 5.
+
+#### F3 — High-28-bytes-polluted offset or size word (4-vs-2 split: `geth` + `ethrex`)
+
+- **Pre-state**: Same as F1.
+- **Trigger**: Transaction emitting a 576-byte `DepositEvent` derived from `fixture/canonical_log.bin` with byte `data[0]` flipped from `0x00` to `0x01` (or any non-zero byte in `[0..28]` of any of the 5 offset words or 5 size words):
+  - `[0:32]` = `0x01000000000000000000000000000000000000000000000000000000000000a0` (`2^248 + 160`; trailing 4 bytes `[28..32]` are `0x000000a0 = 160`)
+  - `[32:576]` = identical to `fixture/canonical_log.bin`.
+- **Per-client expected outcome**:
+  - `geth`: Accepts block; `DepositLogToRequest` skips `[0:32]` and emits the 192-byte deposit request into `requestsHash`.
+  - `ethrex` (LEVM): Accepts block; `Deposit::from_abi_byte_array` only checks `offset[28..32] == 160u32.to_be_bytes()`, ignores `data[0] = 0x01`, and emits the 192-byte deposit request into `requestsHash`. (Note: `ethrex`'s `guest-program-v2` stateless verifier rejects via `word_is`, diverging from its own LEVM node.)
+  - `besu`: Rejects block (`InvalidDepositLogLayoutException` via `BigInteger` comparison).
+  - `erigon`: Rejects block (`ErrInvalidDepositLog` via `uint256.SetBytes`).
+  - `reth` (`evm2`): Rejects block (`BlockValidationError::DepositRequestDecode` via `U256::from_be_slice`).
+  - `nethermind`: Rejects block (`InvalidBlockException` via `!word.Slice(0, 28).IsZero()`).
+- **Divergence claim**: **4-vs-2 consensus fork** (`geth` and `ethrex` accept the block with non-empty deposit request in `header.requestsHash`; `besu`, `erigon`, `reth`/`evm2`, and `nethermind` reject the block as invalid).
+
+### Additional coverage matrix (T1 / T3 / N1)
+
+- **T1.1 (canonical valid deposit log)**: Canonical 576-byte payload; all six produce identical 192-byte `deposit_request_data`.
+- **T2.4 (length != 576)**: 575 or 577 bytes; all six reject.
+- **T3.1 / T3.2 (zero / 0xFF data with non-zero trailing padding)**: All six tolerate non-zero ABI padding bytes after `pubkey`, `amount`, and `index`.
+- **N1.1–N1.3 (no deposit logs / wrong emitter address / wrong `topics[0]`)**: All six skip and produce empty deposits.
 
 ## Conclusion
 
-**Dormant divergence confirmed.** 4-vs-1 split on the H4
-axis (ABI offset / size validation strictness):
+**Two overlapping dormant divergences confirmed (`impact: synthetic-state`, `splits: [geth, ethrex]`):**
 
-- **Strict** (erigon, besu, ethrex, nethermind): explicitly
-  validate all 5 offset values against canonical
-  `{160, 256, 320, 384, 512}` AND all 5 size length-prefixes
-  against canonical `{48, 32, 8, 96, 8}`. Rejects malformed
-  logs.
-- **Permissive** (geth): only validates length, not offsets
-  or sizes. Silently extracts bytes from
-  geth-hardcoded positions.
+1. **`geth` (`core/types/deposit.go:28-64`)** still validates only `len(data) == 576` and blind-copies from fixed offsets without checking any ABI offset or size words (**5-vs-1 split** against `besu`, `erigon`, `reth`/`evm2`, `ethrex`, and `nethermind` on F1/F2).
+2. **`ethrex` (`crates/common/types/requests.rs:166-206`)** validates only the trailing 4 bytes (`[28..32]`) of each 32-byte offset word and each 32-byte size word, ignoring the upper 28 bytes `[0..28]`. On any 576-byte log with non-zero high bytes in an offset or size word (F3), both `geth` and `ethrex` accept the block while `besu`, `erigon`, `reth`/`evm2`, and `nethermind` reject it (**4-vs-2 split**).
+3. **`reth` (`evm2 v1.0.0`)** and **`nethermind`** are both fully strict on the 2026-12-13 pins: `evm2::block::ethereum::execution::extract_deposit_data` checks all 32 bytes via `U256::from_be_slice`, and `nethermind`'s refactored `ValidateDepositEventWord` checks all 32 bytes directly without relying on a generic ABI decoder.
 
-In production (mainnet), the canonical deposit contract
-emits the canonical ABI offsets, so all six produce
-identical `deposit_request_data` and identical requests
-hash.
-
-In synthetic scenarios (state tests, custom chains,
-attack-driven synthetic blocks), a non-canonical log would
-produce **different parse results** across clients. Geth
-silently produces output from its hardcoded positions;
-erigon/besu/ethrex/nethermind reject the block.
-
-**Reachability D (state test) or B (custom chain).** Not
-exploitable on mainnet because the deposit contract is
-fixed and verified to emit canonical layout.
-
-The recheck against current checkouts confirms the prior
-result. The prior audit's "ABI-decoder-dependent" caveat
-for nethermind is now resolved: `_abiEncoder.Decode(AbiEncodingStyle.None,
-...)` raises `AbiException` on malformed offsets, AND the
-explicit `ValidateLayout` size-check rejects wrong-size
-fields. Both failure paths throw `InvalidBlockException`.
-nethermind matches the strict camp.
-
-**Recommendation**: geth should add explicit offset+size
-validation in `DepositLogToRequest` to match the other four
-clients' defensive behavior. This is a defense-in-depth
-improvement that doesn't affect mainnet behavior but
-eliminates the synthetic-chain divergence class.
-
-Recommendations for follow-up (out of scope):
-
-1. **Geth defensive update**: add explicit ABI offset and
-   size validation in `core/types/deposit.go:27-64`.
-   Match the four strict clients.
-2. **Spec clarification**: EIP-6110 should explicitly
-   mandate strict ABI offset validation. The spec describes
-   the canonical ABI encoding but doesn't explicitly say
-   clients must REJECT non-canonical encodings.
-3. **EF state-test coverage**: add explicit
-   malformed-deposit-log vectors (wrong offsets, wrong
-   sizes, wrong length) to lock in the strict-validation
-   semantics. Currently the EF tests focus on valid deposit
-   cases.
-4. **Cross-cut audit (next)**: withdrawal/consolidation
-   request bytes layout (EIP-7002/7251). System contract
-   returns variable-length data; clients must parse
-   identically. Same byte-layout-divergence class as this
-   audit.
-
-## Empirical anchor
-
-The audit's three reproduction programs in `fixture/` were
-re-verified at 2026-05-08 against the current vendor
-checkouts:
-
-```
-$ python3 fixture/make_logs.py
-canonical_log.bin (576 bytes): offsets {160, 256, 320, 384, 512}
-malformed_log.bin (576 bytes): offset[0]=192 (T2.1 — non-canonical)
-
-What geth reads from the malformed log (blind extraction at b=192):
-  pubkey: 010101…01 (== PUBKEY: True)
-
-Divergence:
-  geth:   ACCEPTS malformed log (no offset check), extracts correct data
-  erigon/besu/ethrex: REJECT (offset[0]=192 ≠ expected 160)
-
-$ go run fixture/erigon_check.go
-=== Item #106 T2.1: non-canonical ABI offset divergence ===
-canonical log (576 bytes): offset[0]=160 ✓
-malformed log (576 bytes): offset[0]=192 ✗
-
---- geth (core/types/deposit.go:28-64) ---
-Pattern: blind extraction at fixed positions, NO offset validation.
-  canonical → <nil> (len=192)
-  malformed → <nil> (len=192)
-  results identical: true
-  → geth ACCEPTS malformed log.
-
---- erigon (execution/protocol/misc/eip6110.go:64-96) ---
-Pattern: explicit offset + size check before extraction.
-  canonical → <nil>
-  malformed → invalid deposit log: unsupported data layout
-  → erigon REJECTS malformed log.
-
-$ cargo run --manifest-path fixture/Cargo.toml --bin ethrex_check
---- ethrex (strict offset + size validation) ---
-  canonical → OK (192 bytes): 0101...
-  malformed → None (rejected: offset[0]=192 ≠ 160)
-  → ethrex REJECTS malformed log.
-
-=== Divergence confirmed ===
-  geth:   ACCEPT  (no offset check, blind extraction)
-  erigon: REJECT  (explicit offset validation, eip6110.go:74-79)
-  besu:   REJECT  (validateOffsets, DepositLogDecoder.java)
-  ethrex: REJECT  (strict offset+size check, requests.rs:178-188)
-  → consensus fork on blocks with non-canonical deposit ABI offsets
-```
-
-Three independent witnesses confirm the 4-vs-1 split:
-
-1. **`make_logs.py`** — constructs the canonical (offsets
-   `{160, 256, 320, 384, 512}`) and the T2.1 malformed
-   (`offset[0]=192`) 576-byte deposit logs. Confirms the
-   fixture inputs are well-formed for both shapes.
-2. **`erigon_check.go`** — inlines geth's blind-extraction
-   code and erigon's strict offset-check code in the same
-   process, runs both against canonical and malformed inputs.
-   geth returns `nil` (success) on the malformed input;
-   erigon returns
-   `invalid deposit log: unsupported data layout`.
-3. **`ethrex_check.rs`** — same comparison in Rust, inlining
-   ethrex's strict `offset+size` validation loop. Same
-   result: ethrex rejects, geth blind-extracts.
-
-The 4-vs-1 split persists. Status promoted to `final`
-because:
-
-  * Three independent reproduction programs are runnable
-    against the current vendor checkouts.
-  * The dormant divergence is empirically witnessed at the
-    parser layer.
-  * The audit's source-only walk of all six clients accounts
-    for both sides of the split (4 strict: erigon, besu,
-    ethrex, nethermind; 1 permissive: geth — with reth/revm
-    also strict via alloy's canonical decoder).
-  * Reachability is `synthetic-state` (mainnet's deposit
-    contract is fixed and verified to emit canonical
-    layout); the fixture provides a stable regression target
-    for any custom-chain or attack-driven scenario.
-  * The recommendation (geth defensive update to add explicit
-    offset+size validation in `core/types/deposit.go:27-64`)
-    is an ecosystem-level next step.
-
-The 4-vs-1 split is locked in for Prague/Osaka. Resolution
-requires either a geth defensive update or a spec
-clarification — both ecosystem-level next steps recorded
-above.
+Mainnet reachability remains **none** (`synthetic-state`) because mainnet's deposit contract is fixed and verified to emit canonical ABI layouts with zero high bytes. Full differential block execution of F1–F3 across all six clients remains pending (`status: source-code-reviewed`).

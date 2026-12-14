@@ -3,7 +3,7 @@
 // (EIP-4788 at Cancun+, Prague-active).
 //
 // Strategy: drive geth's verbatim header-validator gate from
-// `consensus/beacon/consensus.go:254-272` against the corner
+// `consensus/beacon/consensus.go:253-270` against the corner
 // cases:
 //
 //   * Cancun + present → ACCEPT (gate part)
@@ -41,7 +41,7 @@ import (
 )
 
 // gethCancunGate is a verbatim re-statement of
-// vendor/go-ethereum/consensus/beacon/consensus.go:254-272
+// vendor/go-ethereum/consensus/beacon/consensus.go:253-270
 // (the cancun-specific portion).
 func gethCancunGate(cancun bool, parentBeaconRoot *common.Hash, excessBlobGas, blobGasUsed *uint64) error {
 	if !cancun {
@@ -167,7 +167,7 @@ func main() {
 						fmt.Printf("  FAIL  ProcessBeaconBlockRoot panicked: %v\n", r)
 					}
 				}()
-				core.ProcessBeaconBlockRoot(beaconRoot, evm)
+				core.ProcessBeaconBlockRoot(beaconRoot, evm, nil)
 			}()
 			check(fmt.Sprintf("ProcessBeaconBlockRoot accepts root[%d] = 0x%x… without panic", i, beaconRoot[:4]), true)
 		}
@@ -182,16 +182,15 @@ func main() {
 		// `Optional.empty()`, the consensus validator silently
 		// skips EIP-4788 → beacon-roots storage NOT updated →
 		// state divergence on subsequent blocks.
-		fmt.Println("  NOTE  geth's consensus/beacon/consensus.go:254-272 implements")
+		fmt.Println("  NOTE  geth's consensus/beacon/consensus.go:253-270 implements")
 		fmt.Println("        the strict bidirectional gate (verbatim above).")
-		fmt.Println("  NOTE  besu's CancunPreExecutionProcessor.java:36-45:")
+		fmt.Println("  NOTE  besu's CancunPreExecutionProcessor.java:36-41:")
 		fmt.Println("          .getParentBeaconBlockRoot()")
 		fmt.Println("          .ifPresent(beaconRoot -> process(...))")
 		fmt.Println("        — silent skip on absent. Different from #121 (besu strict)")
-		fmt.Println("        and #108 (besu permissive). Per-field implementation choice.")
-		fmt.Println("  NOTE  nethermind's HeaderValidator lacks ValidateParentBeaconBlockRoot;")
-		fmt.Println("        the strict RLP decoder covers the gap (rejects 19-field Cancun")
-		fmt.Println("        header at decode time before validator is reached).")
+		fmt.Println("        and #108 (besu fixed with RequestsHashPresentValidationRule).")
+		fmt.Println("  NOTE  nethermind added ValidateParentBeaconBlockRoot in HeaderValidator.cs")
+		fmt.Println("        (2026-12-13 pin), closing its May 2026 validator gap.")
 		fmt.Println("  NOTE  Engine API path: engine_newPayloadV3 takes parentBeaconBlockRoot")
 		fmt.Println("        as a third parameter; receiving ELs reconstruct 20-field header")
 		fmt.Println("        before hashing, so blockHash mismatch fires before fork-gating.")

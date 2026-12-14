@@ -105,16 +105,16 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#96](items/096/) | Withdrawal to CREATE2'd address in same block (S8.6) | source-code-reviewed |
 | [#97](items/097/) | BLOBHASH huge-index conversion (S7.1) | final |
 | [#98](items/098/) | BLS12-381 MSM with `k == 1` (S6.3) | final |
-| [#99](items/099/) | `codeHash == 0` in EIP-161 empty-account predicate (S8.2) | final |
+| [#99](items/099/) | `codeHash == 0` in EIP-161 empty-account predicate (S8.2) | source-code-reviewed |
 | [#100](items/100/) | EIP-7702 auth tuple `chain_id == 0` (universal) (S1.4) | final |
 | [#101](items/101/) | EIP-7702 self-delegation nonce ordering (S1.5) | final |
 | [#102](items/102/) | DELEGATECALL into 7702-delegated account (S1.3) | final |
 | [#103](items/103/) | Receipt bloom filter byte-ordering (S8.1) | final |
 | [#104](items/104/) | KZG `verifyKZGProof` with all-zero / edge-case inputs (S6.5) | final |
 | [#105](items/105/) | EIP-7685 requests hash composition | final |
-| [#106](items/106/) | EIP-6110 deposit log ABI parsing | final |
+| [#106](items/106/) | EIP-6110 deposit log ABI parsing | source-code-reviewed |
 | [#107](items/107/) | EIP-7002/7251/8282 request system calls — empty-code check flip | source-code-reviewed |
-| [#108](items/108/) | Block header `requestsHash` fork-gating validation | final |
+| [#108](items/108/) | Block header `requestsHash` fork-gating validation | source-code-reviewed |
 | [#109](items/109/) | EIP-7702 type-4 transaction with empty auth list & CREATE-type-4 | final |
 | [#110](items/110/) | EIP-7702 auth signature low-s rule (EIP-2 enforcement) | final |
 | [#111](items/111/) | EIP-7702 auth signature `y_parity ∈ {0, 1}` enforcement | final |
@@ -127,8 +127,8 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#118](items/118/) | Withdrawals trie RLP encoding (EIP-4895) at Prague | final |
 | [#119](items/119/) | EIP-7702 transaction sigHash + authorization sigHash at Prague | final |
 | [#120](items/120/) | System-call gas accounting at block level at Prague | final |
-| [#121](items/121/) | Block header `withdrawalsRoot` fork-gating at Prague | final |
-| [#122](items/122/) | Block header `parentBeaconBlockRoot` fork-gating at Prague | final |
+| [#121](items/121/) | Block header `withdrawalsRoot` fork-gating at Prague | source-code-reviewed |
+| [#122](items/122/) | Block header `parentBeaconBlockRoot` fork-gating at Prague | source-code-reviewed |
 | [#123](items/123/) | Block header `excessBlobGas` / `blobGasUsed` fork-gating at Prague | final |
 | [#124](items/124/) | Cross-fork `excessBlobGas` calculation at Cancun → Prague transition (EIP-7691) | final |
 | [#125](items/125/) | `MAX_BLOBS_PER_BLOCK` enforcement at Prague (EIP-7691) | final |

@@ -1,611 +1,291 @@
 ---
-status: final
+status: source-code-reviewed
 impact: synthetic-state
-last_update: 2026-05-09
+last_update: 2026-12-14
 builds_on: [54]
 eips: [EIP-161]
-splits: [besu, erigon, reth]
-# main_md_summary: `codeHash=0` in EIP-161 predicate: 3-vs-3 split
-go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v12.0.0-rc.2-0-gd71b53d68
-besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
-revm_version: bd898624
-erigon_version: v3.4.0-646-g2d73b3dcd5
-nethermind_version: 1.38.0-unstable-g1ce5d3101f
+splits: [erigon, reth]
+# main_md_summary: `codeHash=0` in EIP-161 predicate: 2-vs-4 split (`erigon`, `reth` `CacheDB` vs `geth`, `besu`, `ethrex`, `nethermind`)
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 99: `codeHash == 0` in EIP-161 empty-account predicate (S8.2)
 
 ## Summary
 
-EIP-161 defines an empty account as `nonce == 0 && balance
-== 0 && code == empty`. The natural-trie encoding of "no
-code" is `codeHash = keccak("")`. But the trie format
-`[nonce, balance, storageRoot, codeHash]` accepts any
-32-byte value for `codeHash`, including `0x000…000` (the
-zero hash). This is unreachable in mainnet state but can
-arise from custom genesis, state-test fixtures, or
-snap-sync recovery from a malformed peer.
+EIP-161 (`vendor/EIPs/EIPS/eip-161.md`) defines an empty account as having "no code and zero nonce and zero balance". The canonical trie encoding of no code is `codeHash = keccak("")` (`0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470`). However, the MPT account RLP `[nonce, balance, storageRoot, codeHash]` accepts any 32-byte value for `codeHash`, including `0x000…000`. While no mainnet consensus rule produces `codeHash = 0`, it can be injected via custom genesis, state-test fixtures, or malformed state/snap-sync inputs.
 
-The S8.2 hypothesis: an `AccountInfo`-style "is_empty"
-predicate that tests **only** `codeHash == keccak("")`
-diverges from one that **also** treats `codeHash == 0` as
-empty.
+The S8.2 hypothesis tests whether an empty-account predicate checks **only** `codeHash == keccak("")` or **also** treats `codeHash == 0` as empty.
 
-**Confirmed 3-vs-3 split**:
+**Historical May 2026 finding (3-vs-3 split)**:
+In May 2026 (`revm` `bd898624`, `besu` `26.5.0-20`, `erigon` `v3.4.0-646`), three clients treated `codeHash = 0` as empty (`revm` via `is_empty_code_hash() || code_hash.is_zero()`, `erigon` via `EmptyCodeHash || ZeroCodeHash || NilCodeHash`, and `besu` implicitly via `!getCode().isEmpty()`), while three (`geth`, `ethrex`, `nethermind`) compared strictly against `keccak("")`.
 
-| Treats `codeHash == 0` as empty           | Strict against `keccak("")` only           |
-|---------------------------------------------|---------------------------------------------|
-| revm, erigon, besu (implicit via `!hasCode()`) | geth, nethermind, ethrex                   |
+**2026-12-14 re-verification (shifted to 2-vs-4 split)**:
+Re-auditing against the 2026-12-13 pins (where `reth` replaced `revm` with `alloy-rs/evm2` `v1.0.0`) reveals two major changes:
 
-For an account with `(nonce=0, balance=0, codeHash=0)`:
-- revm/erigon/besu: `is_empty() = true` → end-of-tx Finalise
-  drops the account; CALL with value > 0 charges
-  `NEW_ACCOUNT_COST = 25_000` to a non-existent target.
-- geth/nethermind/ethrex: `is_empty() = false` → Finalise
-  retains the account; CALL with value > 0 doesn't charge
-  `NEW_ACCOUNT_COST` (target is "alive" in this view).
+1. **`besu` moved to strict (`no longer splits`)**: `AccountState.hasCode()` in `vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/account/AccountState.java:105-107` changed from `!getCode().isEmpty()` to `!Hash.EMPTY.equals(getCodeHash())`, and `UpdateTrackingAccount.hasCode()` checks `!Hash.EMPTY.equals(oldCodeHash)` when `updatedCode == null`. Besu now treats `codeHash = 0` as non-empty (`isEmpty() == false`).
+2. **`evm2` predicate is strict, but `CacheDB` normalizes `0 -> KECCAK256_EMPTY`**: `AccountInfo::is_empty()` in `vendor/evm2/crates/evm2/src/evm/state/account.rs:147-158` removed `|| self.code_hash.is_zero()` and now checks `self.code_hash == KECCAK256_EMPTY` strictly. However, `CacheDB::get_account` in `vendor/evm2/crates/evm2/src/evm/db/cache.rs:362-364, 435-439` runs `normalize_code_hash`, rewriting `code_hash.is_zero()` to `KECCAK256_EMPTY` on load. Because `reth`'s `BasicBlockExecutor`, witness validation, `PayloadBuilder`, `StateCacheDb`, and `evm2`'s `InMemoryDB`/`eest` execute through `CacheDB`, `reth` still treats `codeHash = 0` as empty on those paths (whereas non-witness `payload_validator` execution bypasses `CacheDB`).
+3. **`erigon` remains permissive at Finalise / CREATE collision**: `CodeHash.IsEmpty()` (`vendor/erigon/execution/types/accounts/key_types.go:221-223`) still treats `ZeroCodeHash` as empty, driving `encodeExistingEmptyRemovals` (end-of-tx Finalise), `deriveEmptyRemoval`, `readCodeHash`, and `hasCreateCollision` (while `TransactionState.Empty` checks `codeHash == accounts.EmptyCodeHash` unless `readCodeHash` warmed `s.reads` first).
 
-State-trie root and gas accounting both diverge under this
-synthetic state. **Reachability D (state-test / custom
-genesis only); not mainnet-reachable** because no consensus
-rule produces `codeHash = 0`.
+| Treats `codeHash == 0` as empty (in whole or via `CacheDB`) | Strict against `keccak("")` only |
+|------------------------------------------------------------|----------------------------------|
+| `erigon`, `reth` (via `evm2::evm::CacheDB` normalization) | `geth`, `besu`, `ethrex`, `nethermind` |
 
-The recheck against current checkouts (geth `v1.17.2-107`,
-erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
-`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
-ethrex `v10.0.0-9`) confirms the prior result: **revm
-unpatched**; the `|| self.code_hash.is_zero()` branch is
-still at `account_info.rs:274`. erigon's three-way
-`EmptyCodeHash || ZeroCodeHash || NilCodeHash` predicate is
-unchanged at `key_types.go:179-181`. geth, nethermind, and
-ethrex remain strict against `keccak("")`. Live
-reproduction in `fixture/` (geth-vs-revm crosscheck).
-
-Osaka introduces no change to EIP-161. Status `fuzzed`,
-impact `synthetic-state`.
+Impact remains `synthetic-state`: unreachable on mainnet, but diverges on crafted synthetic state.
 
 ## Question
 
-For the EIP-161 empty-account predicate at the Fusaka EL
-fork target, do all six clients agree on whether an account
-with `(nonce=0, balance=0, codeHash=0)` is empty?
+For the EIP-161 empty-account predicate on the 2026-12-13 client pins, do all six clients agree on whether an account with `(nonce=0, balance=0, codeHash=0x000…000)` is empty?
 
 Sub-questions:
-1. Does each client's `is_empty` predicate test only the
-   single canonical `keccak("")` value, or also the zero
-   hash?
-2. Does the predicate use the `codeHash` field directly or
-   inspect the actual code bytes (besu's
-   `!hasCode()` approach)?
-3. What's the observable consequence on (a) end-of-tx
-   Finalise's `deleteEmptyObjects` cleanup, (b) CALL gas
-   accounting via `NEW_ACCOUNT_COST`, and (c) CREATE2
-   collision detection?
-4. Is `codeHash = 0` reachable on mainnet under any
-   consensus rule? (No.) Reachable on synthetic state? (Yes
-   — custom genesis, state-test fixtures, snap-sync.)
+1. Does each client's `is_empty` / `empty` / `IsEmpty` predicate test only canonical `keccak("")`, or also the zero hash?
+2. Does any database/cache wrapper normalize `codeHash = 0` to `keccak("")` before the predicate runs, or inspect code bytes instead of `codeHash`?
+3. What is the observable consequence on (a) end-of-tx EIP-161 empty-account deletion, (b) CALL `NEW_ACCOUNT_COST` gas accounting, and (c) CREATE/CREATE2 collision detection?
+4. Is `codeHash = 0` reachable on mainnet under any consensus rule? (No.) Reachable on synthetic state? (Yes — custom genesis, state-test fixtures, malformed DB/snap-sync inputs.)
 
 ## Hypotheses
 
-- **H1.** All six clients implement EIP-161's empty-account
-  predicate (typically called `is_empty()`, `empty()`,
-  `IsEmpty`, or used via `IsDeadAccount`).
-- **H2.** When the predicate evaluates an account with
-  `codeHash = 0`, does it consider the account empty?
-  (Spec is silent.)
-- **H3.** The predicate is used at end-of-tx Finalise
-  (`deleteEmptyObjects` flag) to clear touched-empty
-  accounts. A divergence here directly affects the
-  state-trie root.
-- **H4.** The predicate is also used for CALL gas charging
-  (`NEW_ACCOUNT_COST` when calling a non-existent address).
-  A divergence here affects gas accounting and the receipt
-  root.
-- **H5.** Besu's `isEmpty()` uses `!hasCode()` which
-  inspects the actual code bytes (via the underlying KV
-  store keyed by codeHash), not the codeHash field directly.
-  This is structurally robust to codeHash anomalies.
+- **H1.** All six clients implement EIP-161's empty-account predicate (`empty()`, `isEmpty()`, `Empty`, `is_empty()`, `IsEmpty` / `IsDeadAccount`).
+- **H2.** Clients diverge on whether an account with `(nonce=0, balance=0, codeHash=0)` satisfies the emptiness predicate (either in the predicate itself or via a DB-load normalization layer).
+- **H3.** End-of-tx EIP-161 cleanup deletes touched empty accounts; any divergence directly alters the post-state root.
+- **H4.** `CALL` / `SELFDESTRUCT` `NEW_ACCOUNT_COST` (25,000 gas) and `CREATE`/`CREATE2` collision checks read emptiness / empty-code-hash; divergence alters gas used, receipt roots, or deployment success.
+- **H5.** Checking code bytes (`!getCode().isEmpty()`) rather than `codeHash` avoids codeHash sentinel sensitivity when the code KV store has no entry for `0x000…000`; conversely, comparing `codeHash == keccak("")` treats `0x000…000` as non-empty code.
 
 ## Findings
 
-H1 satisfied across all six. **H2 exposes a 3-vs-3 split**
-between clients that treat `codeHash = 0` as empty (revm,
-erigon, besu) vs. clients that don't (geth, nethermind,
-ethrex). H3, H4, H5 detailed below.
+H1 holds across all six clients. **H2 now yields a 2-vs-4 split (`splits: [erigon, reth]`)**: `geth`, `besu`, `ethrex`, and `nethermind` strictly require `codeHash == keccak("")`; `erigon` treats `ZeroCodeHash` as empty in Finalise, `readCodeHash`, and `hasCreateCollision`; and `evm2`/`reth` has a strict `AccountInfo::is_empty()` predicate but normalizes `codeHash = 0 -> KECCAK256_EMPTY` inside `CacheDB`. H5's code-bytes path in `besu` was replaced by a `Hash.EMPTY.equals(getCodeHash())` check.
 
 ### geth
 
-`vendor/go-ethereum/core/state/state_object.go:91-93`:
+`vendor/go-ethereum/core/state/state_object.go:89-92`:
 
 ```go
 // empty returns whether the account is considered empty.
 func (s *stateObject) empty() bool {
-    return s.data.Nonce == 0 && s.data.Balance.IsZero() && bytes.Equal(s.data.CodeHash, types.EmptyCodeHash.Bytes())
+	return s.data.Nonce == 0 && s.data.Balance.IsZero() && bytes.Equal(s.data.CodeHash, types.EmptyCodeHash.Bytes())
 }
 ```
 
-Strict byte-equality against `types.EmptyCodeHash` (=
-`keccak("")`). For an account with `codeHash = 0x000…000`,
-`bytes.Equal(zeros, EmptyCodeHash.Bytes())` is false, so
-`empty()` returns false → considered NON-empty. ✗ codeHash=0
-treated as non-empty.
+`StateDB.Empty(addr)` (`vendor/go-ethereum/core/state/statedb.go:331-334`) returns `so == nil || so.empty()`. Strict byte-equality against `types.EmptyCodeHash` (`keccak("")`) means `codeHash = 0x000…000` makes `empty()` return `false` (non-empty).
 
-This predicate is used inside `Finalise` at
-`state/statedb.go:815`:
-```go
-if obj.selfDestructed || (deleteEmptyObjects && obj.empty()) {
-    delete(s.stateObjects, obj.address)
-    s.markDelete(addr)
-    // ...
-}
-```
-The `deleteEmptyObjects` flag is true at end-of-tx in
-post-Spurious-Dragon forks. So if an account with
-`codeHash = 0` is touched, geth retains it (different from
-revm/erigon/besu which would delete it). ✓ H3 affected.
+Used in:
+- `StateDB.Finalise` (`vendor/go-ethereum/core/state/statedb.go:850`) and `finaliseAmsterdam` (`statedb.go:946`): `rules.IsEIP158 && obj.empty()` retains the `codeHash = 0` account if touched.
+- `gasCall` (`vendor/go-ethereum/core/vm/gas_table.go:451`): `transfersValue && evm.StateDB.Empty(address)` does **not** charge `CallNewAccountGas`.
+- `evm.create` / `chargeAccountCreation` (`vendor/go-ethereum/core/vm/evm.go:534, 559`): Amsterdam creation state-gas check sees `!Empty(addr)`.
+
+Verdict: **STRICT** (`empty() == false` for `codeHash = 0`).
 
 ### besu
 
-`besu/evm/src/main/java/.../account/AccountState.java:142-144`:
+**Changed since May 2026.** In `besu` `main-rel-v26.12.0-1-g2e4ba6ee8a`, `AccountState.hasCode()` no longer loads bytecode from the KV store (`!getCode().isEmpty()`). Instead, `vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/account/AccountState.java:105-107, 142-144` checks the `codeHash` field directly:
 
 ```java
-default boolean isEmpty() {
+  default boolean hasCode() {
+    return !Hash.EMPTY.equals(getCodeHash());
+  }
+...
+  default boolean isEmpty() {
     return getNonce() == 0 && getBalance().isZero() && !hasCode();
-}
+  }
 ```
 
-`hasCode()` is implemented at line 105-107:
-```java
-default boolean hasCode() {
-    return !getCode().isEmpty();
-}
-```
+All concrete worldstate account wrappers preserve this strict `Hash.EMPTY` comparison when code has not been rewritten in-tx:
+- `UpdateTrackingAccount.hasCode()` (`vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/worldstate/UpdateTrackingAccount.java:222-225`): `return updatedCode == null ? !Hash.EMPTY.equals(oldCodeHash) : updatedCode.getSize() > 0;` — when `oldCodeHash` is `0x000…000` and `updatedCode == null`, `!Hash.EMPTY.equals(oldCodeHash)` is `true`.
+- `JournalAccountV2.hasCode()` (`vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/v2/worldstate/JournalAccountV2.java:204-209`): delegates to `parentAccount.hasCode()` when `code == null`.
+- `BonsaiAccount` (`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/trie/pathbased/bonsai/account/BonsaiAccount.java:48, 289-291`) and `ForestMutableWorldState.WorldStateAccount` (`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/trie/forest/worldview/ForestMutableWorldState.java:233, 303-305`) inherit `AccountState.hasCode()` and `AccountState.isEmpty()`.
+- `PatriciaTrieAccountValue.readFrom` (`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/trie/common/PatriciaTrieAccountValue.java:132-137`) maps RLP `null` (`0x80`) to `Hash.EMPTY`, whereas 32 zero bytes (`0x000…000`) are read via `in.readBytes32()` into `Hash.ZERO`.
 
-`getCode()` resolves the actual code bytes via the
-underlying KV store (keyed by codeHash). For
-`codeHash = 0`:
-- The KV lookup at key `0x000…000` typically returns empty
-  bytes (no entry exists).
-- `getCode().isEmpty()` returns true.
-- `!hasCode()` is true.
-- `isEmpty()` returns true (assuming nonce=0 and balance=0).
-  ✓ codeHash=0 → empty in besu.
+Used in `WorldUpdater.clearAccountsThatAreEmpty()` (`vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/worldstate/WorldUpdater.java:150-153`, invoked at `MainnetTransactionProcessor.java:669-671`), `SpuriousDragonGasCalculator` (`85, 99`), and `AmsterdamGasCalculator` (`393`).
 
-The byte-bytes-not-codeHash approach is **structurally
-robust** to codeHash anomalies — it uses the EVM's view of
-"code" (the actual bytes) rather than the trie field.
-Caveat: this depends on the KV store NOT having a synthetic
-entry at key `0x000…000`. In practice no chain has such an
-entry, so besu treats codeHash=0 as empty. ✓ H5.
+Verdict: **STRICT** (`isEmpty() == false` for `codeHash = 0` — no longer splits from `geth`/`ethrex`/`nethermind`).
 
 ### erigon
 
-`erigon/execution/types/accounts/key_types.go:165-185`:
+`vendor/erigon/execution/types/accounts/key_types.go:205-227`:
 
 ```go
 type CodeHash unique.Handle[common.Hash]
 
-var ZeroCodeHash = InternCodeHash(common.Hash{})
-var NilCodeHash = CodeHash{}
-var EmptyCodeHash = InternCodeHash(empty.CodeHash)
-
-func InternCodeHash(k common.Hash) CodeHash {
-    return CodeHash(unique.Make(k))
-}
-
-func (h CodeHash) IsNil() bool {
-    return h == NilCodeHash
-}
+var (
+	ZeroCodeHash  = InternCodeHash(common.Hash{})
+	NilCodeHash   = CodeHash{}
+	EmptyCodeHash = InternCodeHash(empty.CodeHash)
+)
 
 func (h CodeHash) IsEmpty() bool {
-    return h == EmptyCodeHash || h == ZeroCodeHash || h == NilCodeHash
-}
-
-func (h CodeHash) IsZero() bool {
-    return h == NilCodeHash || h == ZeroCodeHash
+	return h == EmptyCodeHash || h == ZeroCodeHash || h == NilCodeHash
 }
 ```
 
-`IsEmpty` explicitly tests **all three** sentinel values:
-- `EmptyCodeHash` = canonical `keccak("")`,
-- `ZeroCodeHash` = interned `common.Hash{}` (= `0x000…000`),
-- `NilCodeHash` = uninitialized handle (default Go value).
+`Account.IsEmptyCodeHash()` (`vendor/erigon/execution/types/accounts/account.go:588-590`) returns `a.CodeHash.IsEmpty()`. `DeserialiseV3` (`account.go:630-637`) interns 32 zero bytes as `ZeroCodeHash`, while `Account.Empty()` (`account.go:262-264`) checks `a.CodeHash == EmptyCodeHash`.
 
-`erigon/execution/types/accounts/account.go:583-585`:
+Across `vendor/erigon/execution/`, `ZeroCodeHash` is treated as empty in key consensus paths:
+- **End-of-tx Finalise** (`encodeExistingEmptyRemovals`, `vendor/erigon/execution/state/transaction_state.go:2267`):
+  `if !bal.IsZero() || nonce != 0 || !codeHash.IsEmpty() { continue }` — since `ZeroCodeHash.IsEmpty()` is `true`, a touched `(nonce=0, balance=0, codeHash=0)` account is deleted (`writes.SetEmptyRemoval`).
+- **Parallel BAL empty-removal derivation** (`deriveEmptyRemoval`, `vendor/erigon/execution/state/versionmap_access.go:403, 411`): checks `!ch.IsEmpty()` and `!acc.CodeHash.IsEmpty()`.
+- **`readCodeHash`** (`vendor/erigon/execution/state/read_paths.go:1372-1376`): normalizes `v.IsEmpty()` to `accounts.EmptyCodeHash` and caches it in `s.reads`.
+- **`hasCreateCollision`** (`vendor/erigon/execution/vm/evm.go:700`): checks `targetNonce != 0 || !targetCodeHash.IsEmpty()`, treating `ZeroCodeHash` as having no code.
+- **Commitment emission** (`TestEmitTouched_ZeroCodeHashFoldsAsEmpty`, `vendor/erigon/execution/stagedsync/committer_emit_test.go:217-232`): folds `ZeroCodeHash` to `empty.CodeHash`.
 
-```go
-func (a *Account) IsEmptyCodeHash() bool {
-    return a.CodeHash.IsEmpty()
-}
-```
+Intra-client nuance for `TransactionState.Empty(addr)`: `emptyFromWarmReads` and `emptyFromFields` (`vendor/erigon/execution/state/transaction_state.go:768, 790`) test `codeHash == accounts.EmptyCodeHash`. When `Empty(addr)` runs before `GetCodeHash(addr)`, `refreshCodeHash` (`read_paths.go:1418-1422`) returns the raw `ZeroCodeHash`, making `Empty(addr)` return `false`; if `GetCodeHash(addr)` already ran (`readCodeHash` at `read_paths.go:1374-1376`), `s.reads` holds `EmptyCodeHash` and `Empty(addr)` returns `true`.
 
-So an account with `codeHash = 0` returns true from
-`IsEmptyCodeHash()`. Combined with the `nonce=0 &&
-balance=0` check elsewhere in IBS, erigon treats it as
-empty. ✓ codeHash=0 → empty in erigon.
+Verdict: **PERMISSIVE / DIVERGENT** (deletes `codeHash = 0` accounts at Finalise and ignores `codeHash = 0` in `hasCreateCollision`).
 
-This is the most defensive approach of the six — it
-explicitly enumerates three different "no-code" sentinels.
+### evm2
 
-### revm
-
-`revm/crates/state/src/account_info.rs:266-308`:
+**Changed since May 2026 (`revm` replaced by `evm2` `v1.0.0`).** At the `AccountInfo` predicate layer (`vendor/evm2/crates/evm2/src/evm/state/account.rs:146-158`), the legacy `|| self.code_hash.is_zero()` branch from `revm` is gone:
 
 ```rust
-/// Returns if an account is empty.
-///
-/// An account is empty if the following conditions are met.
-/// - code hash is zero or set to the Keccak256 hash of the empty string `""`
-/// - balance is zero
-/// - nonce is zero
-#[inline]
-pub fn is_empty(&self) -> bool {
-    let code_empty = self.is_empty_code_hash() || self.code_hash.is_zero();
-    code_empty && self.balance.is_zero() && self.nonce == 0
-}
-
-// ...
-
-/// Returns true if the code hash is the Keccak256 hash of the empty string `""`.
-#[inline]
-pub fn is_empty_code_hash(&self) -> bool {
-    self.code_hash == KECCAK_EMPTY
-}
-```
-
-The doc comment at line 269 explicitly documents the
-permissive interpretation: "code hash is **zero or** set to
-the Keccak256 hash of the empty string". The disjunction
-`is_empty_code_hash() || self.code_hash.is_zero()` is the
-3-vs-3 split's revm side. ✓ codeHash=0 → empty in revm.
-
-reth uses revm's account-info via standard reuse pattern;
-it inherits the permissive predicate.
-
-### ethrex
-
-`ethrex/crates/common/types/account.rs:377-380`:
-
-```rust
-impl AccountInfo {
+    /// Returns whether this account is empty by the Spurious Dragon definition.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.balance.is_zero() && self.nonce == 0 && self.code_hash == *EMPTY_KECCACK_HASH
+        let empty = self.balance.is_zero() && self.nonce == 0 && self.is_empty_code_hash();
+        #[cfg(feature = "account-ext")]
+        let empty = empty && self.extension.is_empty();
+        empty
+    }
+
+    /// Returns whether the code hash is the empty code hash.
+    #[inline]
+    pub fn is_empty_code_hash(&self) -> bool {
+        self.code_hash == KECCAK256_EMPTY
+    }
+```
+
+`Account::is_existing_dead` (`account.rs:255-257`), `AccountHandle::is_empty_for_new_account_gas` (`account.rs:468-473`), and `State::finalize_transaction` (`vendor/evm2/crates/evm2/src/evm/state/mod.rs:973, 1002-1005`) all use `AccountInfo::is_empty()`.
+
+**However**, at the database-cache layer (`vendor/evm2/crates/evm2/src/evm/db/cache.rs:200-202, 362-364, 435-439`), `CacheDB::get_account` (and `insert_contract_inner`) explicitly normalizes zero code hashes to `KECCAK256_EMPTY`:
+
+```rust
+        // The cache fields are public, so entries written directly can still carry a zero hash.
+        if let Some(info) = &mut account {
+            normalize_code_hash(info);
+        }
+...
+/// Maps a zero code hash, which some databases use for no code, to the empty code hash.
+#[inline]
+fn normalize_code_hash(info: &mut AccountInfo) {
+    if info.code_hash.is_zero() {
+        info.code_hash = KECCAK256_EMPTY;
     }
 }
 ```
 
-Strict equality `self.code_hash == *EMPTY_KECCACK_HASH`. For
-`codeHash = 0`, this is false → `is_empty()` returns false.
-✗ codeHash=0 treated as non-empty.
+(Tested directly by `cache_db_normalizes_zero_code_hash` at `cache.rs:593-613`.)
 
-(Note the `EMPTY_KECCACK_HASH` constant misspells "KECCACK"
-in the source; this is unchanged from the prior audit and
-matches `crates/common/constants.rs`.)
+In `vendor/reth`:
+- `BasicBlockExecutor` (`vendor/reth/crates/evm/evm/src/execute.rs:1064, 1075`), witness generation (`vendor/reth/crates/engine/tree/src/tree/payload_validator.rs:1106`), `PayloadBuilder` (`vendor/reth/crates/ethereum/payload/src/lib.rs:204`), `StateCacheDb` (`vendor/reth/crates/rpc/rpc-eth-types/src/cache/db.rs:21`), and `evm2`'s `eest` runner (`vendor/evm2/crates/eest/src/execute.rs:533`, `blockchaintest/execute.rs:1085`) execute over `CacheDB` / `InMemoryDB`, so `codeHash = 0` is rewritten to `KECCAK256_EMPTY` on load and `is_empty()` evaluates to `true`.
+- By contrast, non-witness block validation (`payload_validator.rs:1110`) and `execute_block_bal` (`payload_validator.rs:1269`) pass `StateProviderDatabase` (`vendor/reth/crates/evm/evm/src/database.rs:66-68`) without `CacheDB`, forwarding `Account::into()` directly into `evm2`'s strict `AccountInfo::is_empty()`.
+
+Verdict: **STRICT at `AccountInfo::is_empty()`, PERMISSIVE / DIVERGENT in `CacheDB`-backed `reth`/`evm2` execution**.
+
+### ethrex
+
+`vendor/ethrex/crates/common/types/account.rs:1132-1136`:
+
+```rust
+impl AccountInfo {
+    pub fn is_empty(&self) -> bool {
+        self.balance.is_zero() && self.nonce == 0 && self.code_hash == *EMPTY_KECCAK_HASH
+    }
+}
+```
+
+(Note: the historical `EMPTY_KECCACK_HASH` misspelling from May 2026 has been corrected to `EMPTY_KECCAK_HASH`.)
+
+`LevmAccount::has_code` and `LevmAccount::is_empty` (`vendor/ethrex/crates/vm/levm/src/account.rs:524-534`) check `self.info.code_hash != *EMPTY_KECCAK_HASH` and `self.info.is_empty()`. `default_hook.rs:198, 207`, `system.rs:233, 1061, 1349`, and `guest-program-v2` (`vendor/ethrex/crates/guest-program-v2/crates/evm/src/state.rs:491-493`) all compare strictly against `EMPTY_KECCAK_HASH`. `AccountState::decode_unfinished` (`account.rs:985-1000`) decodes 32-byte `code_hash` verbatim.
+
+Verdict: **STRICT** (`is_empty() == false` for `codeHash = 0`).
 
 ### nethermind
 
-`nethermind/src/Nethermind/Nethermind.Core/Account.cs:78-86`
-(class):
-
-```csharp
-public bool HasCode => _codeHash is not null;
-// ...
-public Hash256 CodeHash => _codeHash ?? Keccak.OfAnEmptyString;
-public bool IsTotallyEmpty => _storageRoot is null && IsEmpty;
-public bool IsEmpty => _codeHash is null && Balance.IsZero && Nonce.IsZero;
-```
-
-The `_codeHash is null` check is the key. The Account
-constructors at lines 24-72 set `_codeHash = null` only when
-the input is exactly `Keccak.OfAnEmptyString` (line 48, 64):
+`vendor/nethermind/src/Nethermind/Nethermind.Core/Account.cs:48, 64, 85`:
 
 ```csharp
 _codeHash = codeHash == Keccak.OfAnEmptyString ? null : codeHash;
+...
+public bool IsEmpty => _codeHash is null && Balance.IsZero && Nonce == 0;
 ```
 
-For `codeHash = 0x000…000`, this is **not** equal to
-`Keccak.OfAnEmptyString`, so `_codeHash = Hash256(0x000…000)`
-(non-null). The `is null` check fails → `IsEmpty = false`.
-✗ codeHash=0 treated as non-empty.
-
-`Account.cs:140` (struct version):
+And `AccountStruct.IsEmpty` (`Account.cs:142`):
 
 ```csharp
-public bool IsEmpty => Balance.IsZero && Nonce.IsZero && CodeHash == Keccak.OfAnEmptyString.ValueHash256;
+public bool IsEmpty => Balance.IsZero && Nonce == 0 && CodeHash == Keccak.OfAnEmptyString.ValueHash256;
 ```
 
-Direct equality against `Keccak.OfAnEmptyString.ValueHash256`.
-codeHash=0 → fails → `IsEmpty = false`. ✗
+For `codeHash = 0x000…000`, `_codeHash` remains non-null (`0x000…000 != Keccak.OfAnEmptyString`), so both `Account.IsEmpty` and `AccountStruct.IsEmpty` return `false`. `StateProvider.IsDeadAccount` (`vendor/nethermind/src/Nethermind/Nethermind.State/StateProvider.cs:140-144`), `StateProvider.Commit` (`StateProvider.cs:847, 865`), and `WorldState.IsDeadAccount` (`WorldState.cs:493-497`) all use `IsEmpty`. `AccountDecoder.TryReadHash` (`AccountDecoder.cs:307-325`) reads 32-byte hashes verbatim (only `_slimFormat` with `0x80` restores `Keccak.OfAnEmptyString`).
 
-`Nethermind.State.StateProvider`'s `IsDeadAccount(address)`
-returns `account?.IsEmpty ?? true` (treating missing
-accounts as dead but not zero-codeHash accounts).
-Used in EIP-161 contexts (CALL gas, SELFDESTRUCT, CREATE).
+Verdict: **STRICT** (`IsEmpty == false` for `codeHash = 0`).
 
 ## Cross-reference table
 
-| Hypothesis                                          | geth                                              | besu                                                                  | erigon                                                                  | revm                                                            | ethrex                                                              | nethermind                                                                                            |
-|-----------------------------------------------------|----------------------------------------------------|-----------------------------------------------------------------------|--------------------------------------------------------------------------|------------------------------------------------------------------|---------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
-| H1: implements `is_empty`                            | ✓ `state_object.go:91-93`                          | ✓ `AccountState.java:142-144`                                          | ✓ `key_types.go:179-181` + IBS                                          | ✓ `account_info.rs:273-275`                                       | ✓ `account.rs:378-380`                                              | ✓ `Account.cs:85, 140` + `StateProvider.IsDeadAccount`                                                |
-| H2: treats `codeHash == 0` as empty                  | ✗ strict `bytes.Equal(codeHash, EmptyCodeHash)`    | ✓ implicit via `!hasCode()` (code-bytes not codeHash field)            | ✓ explicit `EmptyCodeHash \|\| ZeroCodeHash \|\| NilCodeHash`             | ✓ `is_empty_code_hash() \|\| code_hash.is_zero()`                  | ✗ strict `code_hash == EMPTY_KECCACK_HASH`                          | ✗ class: `_codeHash is null`; struct: `CodeHash == keccak("")`                                        |
-| H3: Finalise impact                                 | ✗ retains codeHash=0 account                       | ✓ deletes (via `!hasCode()`)                                           | ✓ deletes (via `IsEmpty()` covering ZeroCodeHash)                        | ✓ deletes                                                         | ✗ retains                                                            | ✗ retains                                                                                              |
-| H4: CALL gas (`NEW_ACCOUNT_COST`) impact             | ✗ doesn't charge (target alive)                    | ✓ charges (target dead)                                                | ✓ charges                                                                | ✓ charges                                                         | ✗ doesn't charge                                                    | ✗ doesn't charge                                                                                       |
-| H5: structural robustness                            | trie-field-direct                                   | ✓ code-bytes-via-KV (most robust)                                      | trie-field-direct (with three sentinels)                                | trie-field-direct (with two sentinels)                            | trie-field-direct (one sentinel)                                    | trie-field-direct (one sentinel)                                                                       |
+| Hypothesis | geth | besu | erigon | evm2 | ethrex | nethermind |
+|------------|------|------|--------|------|--------|------------|
+| H1: implements `is_empty` | ✓ `state_object.go:90-92` | ✓ `AccountState.java:142-144` | ✓ `key_types.go:221-223`, `transaction_state.go:679, 2267` | ✓ `account.rs:147-158` | ✓ `account.rs:1132-1136` | ✓ `Account.cs:85, 142` |
+| H2: treats `codeHash == 0` as empty | ✗ strict `EmptyCodeHash` | ✗ strict `!Hash.EMPTY.equals(getCodeHash())` (changed from `!getCode().isEmpty()`) | ✓ `CodeHash.IsEmpty()` covers `ZeroCodeHash` | ✗ `AccountInfo::is_empty()` strict; ✓ `CacheDB` normalizes `0 -> KECCAK256_EMPTY` (`cache.rs:435-439`) | ✗ strict `EMPTY_KECCAK_HASH` | ✗ strict `_codeHash is null` / `Keccak.OfAnEmptyString` |
+| H3: Finalise deletion (`T1.1`) | ✗ retains | ✗ retains | ✓ deletes (`encodeExistingEmptyRemovals` at `transaction_state.go:2267`) | ✓ deletes under `CacheDB` (`InMemoryDB`, `BasicBlockExecutor`, witness); ✗ retains if `StateProviderDatabase` bypasses `CacheDB` | ✗ retains | ✗ retains |
+| H4: `NEW_ACCOUNT_COST` / `CREATE2` collision | ✗ alive / collides | ✗ alive / collides | `Empty()`: `false` cold / `true` after `readCodeHash`; `hasCreateCollision`: ✓ no collision (`evm.go:700`) | ✓ dead / no collision under `CacheDB`; ✗ alive / collides without `CacheDB` | ✗ alive / collides | ✗ alive / collides |
+| H5: code-bytes vs codeHash check | codeHash-direct | codeHash-direct (updated from code-bytes in 2026) | codeHash-direct (3 sentinels) | codeHash-direct + `CacheDB` normalization | codeHash-direct | codeHash-direct |
 
-**3-vs-3 split**: revm + erigon + besu (treat as empty) vs.
-geth + nethermind + ethrex (don't).
-
-### Mechanism summary
-
-| Approach                                                  | Clients                       | Robust to `codeHash = 0`? |
-|-----------------------------------------------------------|-------------------------------|----------------------------|
-| Strict `bytes.Equal` / `==` against `keccak("")`         | geth, nethermind, ethrex       | No                          |
-| Disjunction `keccak("")` OR zero hash                    | revm                           | Yes (2 sentinels)           |
-| Disjunction `keccak("")` OR zero OR nil-handle           | erigon                         | Yes (3 sentinels)           |
-| Code-bytes-via-KV store (`!getCode().isEmpty()`)         | besu                           | Yes (uses bytes, not field) |
+**2026-12-13 split**: 2-vs-4 (`splits: [erigon, reth]`, shifted from May 2026's 3-vs-3 `[besu, erigon, reth]`).
 
 ## Empirical tests
 
-### Live reproduction (2026-05-02, `fixture/`)
+### 2026-12-14 probe verification (`items/099/fixture/`)
 
-Three programs prove the predicate divergence directly:
+| Probe | Command | 2026-12-14 Result |
+|-------|---------|-------------------|
+| `predicate_check_geth.go` | `cd vendor/go-ethereum && go run ../../items/099/fixture/predicate_check_geth.go` | **Passed**: confirms `geth` `stateObject.empty()` returns `false` for `0x000...000`, `true` for `keccak("")`, `false` for arbitrary hash against `v1.17.11-40-gd8087aba2`. |
+| `gen_fixture.go` | `cd vendor/go-ethereum && go run ../../items/099/fixture/gen_fixture.go` | **Passed**: builds genesis `STATE_ROOT=0x4df8c5fa6cef18c3f49806a8c433ffdd9268cf67ad496d1f4667884d340e3f04` with `TARGET.codeHash = 0x000...000` and signed tx `0x2f1c0d...2e426`. |
+| `gen_fixture.py` | `python3 items/099/fixture/gen_fixture.py > /dev/null` | **Passed**: emits blockchain-test JSON fixture (`genesisHash=0xf1ea13...bf16`). |
+| `predicate_check.rs` / `evm_run.rs` | `items/099/fixture/Cargo.toml` | **Historical (May 2026)**: targets legacy `vendor/revm`; superseded by `vendor/evm2` `v1.0.0` (`AccountInfo::is_empty` strict; `CacheDB::normalize_code_hash` pinned by upstream unit test `cache_db_normalizes_zero_code_hash` at `vendor/evm2/crates/evm2/src/evm/db/cache.rs:593-613`). |
 
-| Program                       | What it proves                                                                                                                                        | Command                                                       |
-|-------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------|
-| `predicate_check.rs`         | revm `AccountInfo::is_empty(code_hash=0)` → `true`                                                                                                   | `cargo run --bin predicate_check`                              |
-| `predicate_check_geth.go`    | geth `stateObject.empty(codeHash=0)` → `false`                                                                                                       | `go run predicate_check_geth.go` (from go-ethereum/)            |
-| `evm_run.rs`                  | Full SpuriousDragon state transition: TARGET.code_hash=0 touched via CALL, `is_empty=true` in revm post-state → EIP-161 Finalise deletes it; geth retains | `cargo run --bin evm_run`                                       |
+### F-vectors
 
-**Key reproduction subtlety**: revm's
-`InMemoryDB::insert_account_info` normalizes `code_hash=0 →
-KECCAK_EMPTY` at lines 130-132 of
-`revm/crates/database/src/in_memory_db.rs`. A naive EVM test
-masks the divergence. `evm_run.rs` uses a `RawCodeHashDB`
-wrapper that bypasses this normalization, preserving the
-anomalous `codeHash = 0` through EVM execution.
+#### F1 (`T1.1`) — Touched `codeHash = 0` account at end-of-tx Finalise
 
-### T1 — Mainline detection
+- **Pre-state**:
+  - `SENDER` (`0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b`): `balance = 1 ETH`, `nonce = 0`, `codeHash = keccak("")`.
+  - `CALLER` (`0x1000000000000000000000000000000000001000`): `balance = 0`, `nonce = 1`, `code = 0x6000600060006000600073b94f5374fce5edbc8e2a8697c15331677e6ebf0b620ffffff100` (zero-value `CALL` to `TARGET`, `STOP`).
+  - `TARGET` (`0xb94f5374fce5edbc8e2a8697c15331677e6ebf0b`): `balance = 0`, `nonce = 0`, `storageRoot = EMPTY_ROOT`, `codeHash = 0x000...000` (injected at raw trie level; genesis `stateRoot = 0x4df8c5fa6cef18c3f49806a8c433ffdd9268cf67ad496d1f4667884d340e3f04`).
+- **Trigger**: Legacy EIP-155 tx from `SENDER` (`nonce=0`, `to=CALLER`, `gasLimit=100000`, `gasPrice=1`, `value=0`, `chainId=1`, RLP `0xf8608001830186a0941000000000000000000000000000000000001000808025a06b7ac9269a78c074396460f9ab03da066ed0e3a6afca47e05bc1bfd6cd09534fa027374406601d25b8d2b82a52d75c19865ae82dd064baec82bb59acdba085fd14`) under SpuriousDragon+ (`EIP-161` active).
+- **Per-client expected outcome**:
+  - `geth`, `besu`, `ethrex`, `nethermind`: `TARGET` is touched by `CALL(value=0)` and `is_empty(TARGET) == false` -> `TARGET` is retained in post-state.
+  - `erigon`: `encodeExistingEmptyRemovals` (`!codeHash.IsEmpty()`) evaluates `ZeroCodeHash.IsEmpty() == true` -> `TARGET` is deleted from post-state.
+  - `reth` (`evm2` via `CacheDB`): `CacheDB::get_account` normalizes `codeHash = 0 -> KECCAK256_EMPTY`, so `State::finalize_transaction` evaluates `is_empty() == true` -> `TARGET` is deleted (unless executing directly over `StateProviderDatabase` without `CacheDB`).
+- **Divergence claim**: Post-state trie root (`stateRoot`) diverges between the strict group (`TARGET` present) and the permissive group (`TARGET` deleted).
 
-- **T1.1 (priority — codeHash=0 with zero balance/nonce,
-  touched).** Pre-state: account A at `0xdead…` with
-  `(nonce=0, balance=0, codeHash=0,
-  storageRoot=keccak(""))`. Block N tx 1: `CALL(A,
-  value=1) → CALL(A, value=0)` (sends 1 wei to A then has A
-  send back).
-  - revm/erigon/besu: A is empty post-tx → A cleared at
-    end-of-tx Finalise. State-root excludes A.
-  - geth/nethermind/ethrex: A is non-empty → A retained.
-    State-root includes A.
-  - **3-vs-3 split.** Reachability D (custom genesis).
-- **T1.2 (codeHash=0 with non-zero balance).** A has
-  `(nonce=0, balance=100, codeHash=0)`. Per spec: balance
-  > 0 → not empty regardless of codeHash interpretation.
-  All six should agree.
-- **T1.3 (codeHash=0 with non-zero nonce).** Similar to
-  T1.2; nonce > 0 → not empty. All six agree.
+#### F2 (`T2.1`) — `CALL` with non-zero value to `codeHash = 0` target (`NEW_ACCOUNT_COST`)
 
-### T2 — Adversarial probes
+- **Pre-state**: `SENDER` with `1 ETH`, `CALLER` contract executing `CALL(TARGET, value=1 wei)`, and `TARGET` with `(nonce=0, balance=0, codeHash=0x000...000)`.
+- **Trigger**: Tx from `SENDER` to `CALLER` with `gasLimit = 60000`.
+- **Per-client expected outcome**:
+  - `geth`, `besu`, `ethrex`, `nethermind`: `TARGET` is considered alive (`is_empty == false`), so no `NEW_ACCOUNT_COST` (`25_000`) is charged.
+  - `reth` (`evm2` via `CacheDB`): `CacheDB` normalizes `codeHash = 0 -> KECCAK256_EMPTY`, so `is_empty_for_new_account_gas` charges `25_000` gas.
+  - `erigon`: `TransactionState.Empty` returns `false` on cold `refreshCodeHash` (no `25_000` charge), or `true` (`25_000` charge) if `readCodeHash` already populated `s.reads` with `EmptyCodeHash`.
+- **Divergence claim**: Gas used, sender ETH refund, `receiptRoot`, and `stateRoot` diverge.
 
-- **T2.1 (priority — gas-cost divergence on CALL to
-  codeHash=0 address).** Pre-state: A at `0xdead` with
-  `(nonce=0, balance=0, codeHash=0)`. Tx: external EOA does
-  `CALL(A, value=1, ...)`.
-  - revm/erigon/besu: A is dead → 25_000 NEW_ACCOUNT gas
-    charged.
-  - geth/nethermind/ethrex: A is alive → no NEW_ACCOUNT
-    cost.
-  - Different total gas → different post-tx state (sender's
-    gas balance differs). Consensus fork. Reachability D.
-- **T2.2 (CREATE2 collision with codeHash=0 account).**
-  Pre-state: A at predictable CREATE2 address with
-  `(nonce=0, balance=0, codeHash=0,
-  storageRoot=keccak(""))`. Tx attempts CREATE2 at A's
-  address.
-  - Per EIP-684 / EIP-7610: CREATE2 fails if target has
-    `nonce > 0` OR `codeHash != keccak("")`. With codeHash=0,
-    this check fails → CREATE2 fails (in clients that
-    compare directly against `keccak("")`).
-  - revm/erigon/besu's `is_empty()` returns true for this
-    account; if the collision check goes through `is_empty`
-    rather than the EIP-684 hash comparison, behavior could
-    differ. Cross-cuts items #62 and #81.
-- **T2.3 (SELFDESTRUCT to codeHash=0 beneficiary).** Per
-  item #88, beneficiary receives balance. The beneficiary's
-  empty-status affects gas (`NEW_ACCOUNT_COST` if
-  dead-and-receiving-value). Same divergence class as T2.1.
+#### F3 (`T2.2`) — `CREATE2` collision check against `codeHash = 0` account
 
-### T3 — Snap-sync probes
-
-- **T3.1 (synthetic snap-sync leaf with codeHash=0).** A
-  peer serves a state-trie leaf with `codeHash = 0`. The
-  receiving client computes the trie root and compares to
-  the header. If the malformed leaf is part of the
-  canonical state, all clients computing the root agree
-  (RLP encoding is uniform). The divergence emerges on
-  subsequent operations (Finalise, CALL gas) once the leaf
-  is loaded into in-memory state. Same divergence class
-  reachable via attacker-controlled snap-sync traffic.
-
-### N1 — Negative controls
-
-- **N1.1 (codeHash=keccak("")).** Standard empty-code. All
-  six agree (empty).
-- **N1.2 (codeHash=keccak(real_code)).** Account with code.
-  All six agree (NOT empty).
-- **N1.3 (real EOA with empty code).** Account with
-  `(nonce>0, balance=0, codeHash=keccak(""))`. All six: NOT
-  empty (nonce > 0).
-- **N1.4 (state-test with explicit codeHash=0).** EF
-  state-test sets `codeHash=0` explicitly. Tests the
-  divergence directly. Currently absent from the standard
-  EF suite.
+- **Pre-state**: `TARGET` at the deterministic `CREATE2` address of `(CALLER, salt=0, keccak(initcode))` with `(nonce=0, balance=0, codeHash=0x000...000, storageRoot=EMPTY_ROOT)`.
+- **Trigger**: Tx calling `CALLER`, which executes `CREATE2` to that address.
+- **Per-client expected outcome**:
+  - `geth`, `besu`, `ethrex`, `nethermind`: `codeHash != keccak("")` triggers `CREATE2` collision -> deployment fails, returns `0`.
+  - `erigon` (`hasCreateCollision` checks `!targetCodeHash.IsEmpty()`) and `reth` (`evm2` via `CacheDB` normalizing `0 -> KECCAK256_EMPTY`): no collision detected -> `CREATE2` proceeds and deploys code.
+- **Divergence claim**: Deployment success/failure, `stateRoot`, and `receiptRoot` diverge.
 
 ## Conclusion
 
-**Dormant divergence confirmed.** 3-vs-3 split persists
-across the recheck:
+The `codeHash == 0` EIP-161 emptiness divergence remains **active on synthetic state (`impact: synthetic-state`)**, but has **shifted from a 3-vs-3 split in May 2026 to a 2-vs-4 split on the 2026-12-13 client pins**:
 
-| Treats codeHash=0 as empty             | Doesn't treat codeHash=0 as empty |
-|---------------------------------------|------------------------------------|
-| revm, erigon, besu (implicit)         | geth, nethermind, ethrex            |
+- **Remediated in `besu`**: `AccountState.hasCode()` now tests `!Hash.EMPTY.equals(getCodeHash())`, moving `besu` into the strict group alongside `geth`, `ethrex`, and `nethermind`.
+- **Partially remediated at predicate layer in `evm2`, still permissive in `CacheDB`**: `evm2` `v1.0.0` removed `|| self.code_hash.is_zero()` from `AccountInfo::is_empty()`, but `CacheDB::get_account` still normalizes `0 -> KECCAK256_EMPTY` (`normalize_code_hash`), preserving the permissive behavior on `CacheDB`-backed `reth` and `evm2` (`InMemoryDB`) execution paths.
+- **Unchanged in `erigon`**: `CodeHash.IsEmpty()` still treats `ZeroCodeHash` as empty across `encodeExistingEmptyRemovals`, `deriveEmptyRemoval`, `readCodeHash`, and `hasCreateCollision`.
 
-This is **dormant**: codeHash=0 cannot arise from natural
-Ethereum execution, so mainnet state remains uniform across
-clients.
-
-But the divergence is **reachable on synthetic state**
-(custom genesis, state tests, snap-sync attack-leaves):
-- State-trie root diverges via end-of-tx Finalise's
-  `deleteEmptyObjects` cleanup (item #95-style).
-- Gas accounting diverges via `NEW_ACCOUNT_COST` on CALL to
-  a codeHash=0 address.
-- Receipt root diverges (gas-used differs).
-
-**Spec ambiguity**: EIP-161 says "no code" but doesn't
-specify whether this is the codeHash field or the actual
-code bytes. The Yellow Paper's σ[a]_c is the codeHash field;
-empty code maps to `keccak("")`. The implementations have
-made different choices about whether to also recognize the
-zero hash.
-
-**Fixtures verify the predicate divergence directly**
-(`fixture/predicate_check.rs` for revm,
-`fixture/predicate_check_geth.go` for geth, `evm_run.rs`
-for the end-to-end Finalise consequence).
-
-The recheck against current checkouts confirms revm
-**unpatched**: the `|| self.code_hash.is_zero()` branch is
-still at `account_info.rs:274`. erigon's three-way
-`EmptyCodeHash || ZeroCodeHash || NilCodeHash` predicate is
-unchanged at `key_types.go:179-181`. geth, nethermind, and
-ethrex remain strict against `keccak("")`.
-
-Reachability assessment: codeHash=0 is unreachable on
-mainnet under any consensus rule. It is only reachable via
-custom genesis or state-test fixtures (reachability D).
-**Impact `synthetic-state` per the impact ladder**: would
-fork given crafted state with no upstream guard.
-
-No code changes warranted unilaterally — the spec needs to
-clarify, and all six clients should align afterward.
-Defensive recommendation: **all clients should treat both
-`keccak("")` AND zero hash as empty**, to match
-revm/erigon/besu and avoid synthetic-state divergence on
-snap-sync recovery.
-
-Recommendations for follow-up (out of scope):
-
-1. **Spec clarification**: EIP-161 / Yellow Paper should
-   explicitly define whether `codeHash = 0` is treated as
-   empty.
-2. **Geth / nethermind / ethrex defensive update**: add `||
-   codeHash.is_zero()` to the empty predicate to match
-   revm/erigon and converge on the defensive interpretation.
-3. **Besu consistency check**: add a `codeHash` field check
-   to defend against KV-store anomalies where a synthetic
-   entry exists at `keys[0x000…000]`.
-4. **EF state-test coverage**: add explicit codeHash=0
-   vectors to the standard suite. Currently the test corpus
-   uses canonical `keccak("")` exclusively.
-5. **Snap-sync hardening**: clients receiving a state-trie
-   leaf with anomalous codeHash values should validate
-   against the canonical trie root before applying.
-   (Standard practice; verify all six actually do this for
-   codeHash=0 leaves.)
-
-## Empirical anchor
-
-The audit's three reproduction programs were re-verified at
-2026-05-08 against the current vendor checkouts:
-
-```
-$ cd vendor/go-ethereum && go run ../../items/099/fixture/predicate_check_geth.go
-KECCAK_EMPTY = 0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470
-
-geth stateObject.empty() (core/state/state_object.go:91-93):
-  codeHash = 0x000...000 → empty=false
-  codeHash = keccak("")   → empty=true
-  codeHash = keccak(arb)  → empty=false
-
-→ 3-vs-3 split: revm/erigon/besu (permissive) vs geth/nethermind/ethrex (strict)
-
-$ cd items/099/fixture && cargo run --bin predicate_check
-revm AccountInfo::is_empty():
-  code_hash=0x000...000 → true
-  code_hash=keccak("")   → true
-  code_hash=0xdedede...  → false
-
-Assertion passed: revm treats codeHash=0 as empty.
-
-$ cargo run --bin evm_run
-=== Pre-execution TARGET ===
-  code_hash: 0x000...000
-  is_empty:  true
-
-=== TARGET in post-state (state diff) ===
-  code_hash: 0x000...000
-  balance:   0
-  nonce:     0
-  is_empty (revm predicate): true
-  selfdestructed:            false
-
-=== Divergence summary ===
-  revm: is_empty=TRUE  → EIP-161 deletes TARGET from state
-  geth: empty  =FALSE  → EIP-161 retains TARGET in state
-  → post-state roots diverge (3-vs-3 split).
-```
-
-Three independent witnesses confirm the divergence:
-
-1. **`predicate_check_geth.go`** — direct call to geth's
-   `stateObject.empty()` with three distinct codeHash inputs.
-   Returns `false` for `0x000…000`, `true` for `keccak("")`,
-   `false` for an arbitrary hash. Empirically witnesses the
-   strict-byte-equal branch at `core/state/state_object.go:91-93`.
-2. **`predicate_check.rs`** — same three inputs into revm's
-   `AccountInfo::is_empty()`. Returns `true` for both the zero
-   hash AND `keccak("")` (the audit's documented disjunction
-   `is_empty_code_hash() || code_hash.is_zero()` at
-   `account_info.rs:273-275`), `false` for the arbitrary hash.
-3. **`evm_run.rs`** — full SpuriousDragon state-transition
-   end-to-end. Pre-state: TARGET with `codeHash=0`. Tx: CALL
-   chain that touches TARGET. Post-state: revm's predicate
-   returns `is_empty=TRUE` → EIP-161 cleanup deletes TARGET
-   from the state diff. Geth's strict predicate returns
-   `false` → TARGET retained. The state-trie root diverges.
-
-The reproduction programs are **regenerable from source**
-(`fixture/Cargo.toml`, `fixture/Makefile`,
-`fixture/predicate_check.rs` / `evm_run.rs` /
-`predicate_check_geth.go`). The Cargo.toml `path` references
-were updated at 2026-05-08 to `../../../vendor/revm/...`
-(matching the current repo layout); the binaries build and
-run cleanly against the current revm vendor (`bd898624`) and
-geth vendor (`v1.17.2-107-gefd6cdcff`).
-
-The 3-vs-3 split persists. Status promoted to `final` because:
-
-  * Three independent reproduction programs are runnable
-    against the current source.
-  * The predicate-divergence is empirically witnessed at the
-    AccountInfo / stateObject layer (geth + revm) AND at the
-    full state-transition layer (evm_run.rs).
-  * The audit's source-only walk of the remaining four
-    clients (erigon's three-way `EmptyCodeHash || ZeroCodeHash
-    || NilCodeHash`, besu's `!hasCode()` via KV-bytes,
-    nethermind's `_codeHash is null`, ethrex's strict
-    `EMPTY_KECCACK_HASH` equality) accounts for both sides of
-    the split.
-  * Reachability is `synthetic-state` (codeHash=0 cannot arise
-    from natural mainnet execution); the recommendations
-    (spec clarification + defensive predicate updates in geth /
-    nethermind / ethrex) are ecosystem-level next steps, not in
-    this audit's scope.
-
-The 3-vs-3 split (revm/reth, erigon, besu permissive vs.
-geth, nethermind, ethrex strict) is the core finding; it is
-locked in for Prague/Osaka and will only resolve once the
-spec clarifies or all six clients converge on the defensive
-permissive interpretation.
+Because no mainnet consensus rule can produce `codeHash = 0`, mainnet state remains unaffected, while custom genesis, state-test fixtures, or malformed DB/snap-sync state will fork `erigon` and `CacheDB`-backed `reth` from `geth`, `besu`, `ethrex`, and `nethermind`.

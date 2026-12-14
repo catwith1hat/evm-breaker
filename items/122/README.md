@@ -1,800 +1,462 @@
 ---
-status: final
+status: source-code-reviewed
 impact: synthetic-state
-last_update: 2026-05-08
+last_update: 2026-12-14
 builds_on: [108, 121]
 eips: [EIP-4788]
 splits: [besu]
-# main_md_summary: `parentBeaconBlockRoot` absent from header: besu lacks fork-gating check; silently skips EIP-4788, state diverges on subsequent blocks
-go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
-besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
-revm_version: bd898624
-erigon_version: v3.4.0-646-g2d73b3dcd5
-nethermind_version: 1.38.0-unstable-g1ce5d3101f
+# main_md_summary: `parentBeaconBlockRoot` absent from header: besu still lacks fork-gating check (nethermind closed its validator gap on 2026-12-13 pins); besu silently skips EIP-4788, state diverges on subsequent blocks
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 122: Block header `parentBeaconBlockRoot` fork-gating at Prague
 
 ## Summary
 
-EIP-4788 (Cancun+, Prague-active) requires the
-`parentBeaconBlockRoot` block-header field; it seeds the
-EIP-4788 system call that updates the beacon-roots
-storage contract. The audit verifies the same fork-gating
-axes as items #108 (`requestsHash`) and #121
-(`withdrawalsRoot`):
+EIP-4788 (Cancun+, Prague-active; `vendor/EIPs/EIPS/eip-4788.md:46-80, 238-247`) specifies:
 
-1. **H1**: validation of value when present. EIP-4788
-   makes the value opaque (set by CL); no value check at
-   EL.
-2. **H2**: Cancun+ blocks MUST have
-   `parentBeaconBlockRoot`.
-3. **H3**: pre-Cancun blocks MUST NOT have
-   `parentBeaconBlockRoot`.
+> "Beginning at the execution timestamp `FORK_TIMESTAMP`, execution clients **MUST** extend the header schema with an additional field: the `parent_beacon_block_root`. ... When verifying a block, execution clients **MUST** ensure the root value in the block header matches the one provided by the consensus client."
+>
+> "At the start of processing any execution block where `block.timestamp >= FORK_TIMESTAMP` (i.e. before processing any transactions), call `BEACON_ROOTS_ADDRESS` as `SYSTEM_ADDRESS` with the 32-byte input of `header.parent_beacon_block_root`, a gas limit of `30_000_000`, and `0` value."
 
-A permissive client accepts malformed blocks that strict
-clients reject. For `parentBeaconBlockRoot`, the
-permissive case has a deeper consequence than just
-header-hash mismatch: the EIP-4788 system call is silently
-skipped, so the beacon-roots storage contract is NOT
-updated — producing **state divergence on subsequent
-blocks** that read the storage.
+The audit verifies the same fork-gating axes as items #108 (`requestsHash`) and #121 (`withdrawalsRoot`):
 
-**5-vs-1 dormant divergence on H2/H3 — besu uniquely
-permissive on the protocol path**:
+1. **H1**: validation of value when present. EIP-4788 treats the value as opaque at the EL (set by CL); no EL content check beyond genesis `0x0`.
+2. **H2**: Cancun+ blocks MUST have `parentBeaconBlockRoot`.
+3. **H3**: pre-Cancun blocks MUST NOT have `parentBeaconBlockRoot`.
 
-- **Strict at consensus-validator layer** (4): geth
-  `consensus/beacon/consensus.go:254-272`, erigon via
-  `VerifyPresenceOf/AbsenceOfCancunHeaderFields` at
-  `eip4844.go:108-134`, ethrex
-  `validate_cancun_header_fields` /
-  `validate_pre_cancun_header_fields` at
-  `block.rs:762-801`, revm/reth via reth-consensus.
-- **Strict via RLP decoder only** (1): nethermind. The
-  `HeaderValidator` lacks a
-  `ValidateParentBeaconBlockRoot` method (only validates
-  blob-gas, requests-hash, block-access-list-hash); the
-  consensus-validator gap is covered in practice because
-  the block-header RLP decoder enforces the exact
-  per-fork field count, so a 19-field Cancun header
-  (missing `parentBeaconBlockRoot`) fails at decode time
-  before reaching the validator.
-- **Permissive at all layers** (1): besu. The
-  `CancunPreExecutionProcessor.process` at
-  `CancunPreExecutionProcessor.java:36-45` uses
-  `.ifPresent(...)` to silently skip EIP-4788 when
-  `parentBeaconBlockRoot` is absent. The block-header
-  RLP decoder treats post-EIP-1559 fields as optional, so
-  a 19-field Cancun header decodes with
-  `parentBeaconBlockRoot = Optional.empty()` instead of
-  rejecting at decode time. The engine API
-  (`EngineNewPayloadV3.validateParameters`) does check
-  presence for V3+ requests but the protocol path
-  (devp2p block import) does not.
+A permissive client accepts malformed blocks that strict clients reject. For `parentBeaconBlockRoot`, the permissive case has a deeper consequence than header-hash mismatch alone: the EIP-4788 system call is silently skipped, so the beacon-roots storage contract is NOT updated — producing **state divergence on subsequent blocks** that read the storage.
 
-The recheck against current checkouts (geth `v1.17.2-107`,
-erigon `v3.4.0-646`, besu `26.5.0-20`, nethermind
-`1.38.0-unstable`, revm `bd898624` / reth `v2.2.0-26`,
-ethrex `v10.0.0-9`) confirms the prior result. Blockchain-
-test fixture `fixture/test_parentBeaconBlockRoot_missing.json`
-(2026-05-02 run) reproduces the divergence: only besu
-accepts the malformed Cancun block; the other 5 reject
-(4 at consensus validator, 1 at RLP decoder).
+**2026-12-14 re-verification summary — still active 5-vs-1 divergence (`splits: [besu]`)**:
 
-**Engine-API non-exploitability**: the `engine_newPayloadV3`
-API takes `parentBeaconBlockRoot` as a separate third
-parameter (distinct from `ExecutionPayloadV3`). Receiving
-ELs construct the block header by combining the payload
-fields with this third parameter, then verify
-`payload.blockHash` matches the computed hash over the
-complete header. A malicious proposer who omits
-`parentBeaconBlockRoot` from the header would produce a
-`blockHash` over a 19-field header; receiving ELs always
-reconstruct the 20-field header (with the third-parameter
-beacon root) before hashing, so the computed hash never
-matches. **All clients reject on hash mismatch BEFORE the
-fork-gating check fires.**
+- **Strict at consensus-validator layer (5)**:
+  - `geth` (`vendor/go-ethereum/consensus/beacon/consensus.go:253-270`, `consensus/ethash/consensus.go:282-283`)
+  - `erigon` (`vendor/erigon/execution/protocol/misc/eip4844.go:129-154`, called from `merge.go:371-376` and `ethash/rules.go:234-236`)
+  - `reth` / `evm2` (`vendor/reth/crates/ethereum/consensus/src/lib.rs:223-238` + `vendor/reth/crates/consensus/common/src/validation.rs:246-254`; H2 also independently enforced at pre-execution in `vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:272-294` via `BlockValidationError::MissingParentBeaconBlockRoot`)
+  - `ethrex` (`vendor/ethrex/crates/common/types/block.rs:963-965, 1015-1017, 1044-1046`, dispatched from `vendor/ethrex/crates/common/validation.rs:46-59`; H2 also guarded in LEVM `crates/vm/backends/levm/mod.rs:19270-19272`)
+  - `nethermind` (**remediated validator gap since May 2026**): added `ValidateParentBeaconBlockRoot` in `vendor/nethermind/src/Nethermind/Nethermind.Consensus/Validators/HeaderValidator.cs:110, 145-163`, while `HeaderDecoder.cs:74-81` transitioned to `if (fields.HasNext)` optional-field RLP decoding.
+- **Permissive at all protocol/RLP layers (1)**: `besu`.
+  - Although Besu added `RequestsHashPresentValidationRule` (Prague) and `SlotNumberPresentValidationRule` (Amsterdam) in `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetBlockHeaderValidator.java:145-159`, it STILL has no `parentBeaconBlockRoot` presence/absence rule in `MainnetBlockHeaderValidator` or `MainnetProtocolSpecs`.
+  - `BlockHeader.java:353-354, 420-421` still uses optional-field RLP decoding (`parentBeaconBlockRoot = !headerRlp.isEndOfCurrentList() ? headerRlp.readBytes32() : null`), and `CancunPreExecutionProcessor.process` (`CancunPreExecutionProcessor.java:36-41`, inherited by `PraguePreExecutionProcessor.java:58`) still uses `.getParentBeaconBlockRoot().ifPresent(...)` to silently skip EIP-4788 when `parentBeaconBlockRoot` is absent.
 
-The block-hash check is therefore an **implicit
-enforcement mechanism** for `parentBeaconBlockRoot`
-presence on the engine-API path: any post-Cancun block
-header that omits the field produces a different hash,
-making it impossible to broadcast a block that passes the
-hash check with the field absent.
+**Historical May 2026 context**: On the May 2026 pins (`geth v1.17.2-107`, `erigon v3.4.0-646`, `besu 26.5.0-20`, `nethermind 1.38.0-unstable`, `revm bd898624` / `reth v2.2.0-26`, `ethrex v10.0.0-9`), the split was already 5-vs-1 (`besu` permissive), with `nethermind` rejecting only at the strict field-count RLP decoder rather than in `HeaderValidator`. A live blockchain-test run against `items/122/fixture/test_parentBeaconBlockRoot_missing.json` (2026-05-02) confirmed only `besu` accepted the malformed 19-field Cancun block. On the 2026-12-13 pins, `nethermind` upgraded to full validator-layer strictness, `reth` migrated from `revm` to `evm2 v1.0.0` (which enforces H2 inside `evm2` itself as well as H2/H3 in `reth-ethereum-consensus`), and `besu` remains uniquely permissive.
 
-The divergence exists and is confirmed (besu lacks the H2
-check in its protocol-level header validator). It is
-visible via blockchain-test imports (RLP path) and in the
-code. It cannot propagate through the engine API on a
-live network. Status `fuzzed`, impact `synthetic-state`
-— would fork given crafted state with no upstream guard,
-but unreachable through canonical CL/engine-API on
-mainnet.
+**Engine-API non-exploitability**: `engine_newPayloadV3` (and V4+) takes `parentBeaconBlockRoot` as a separate third parameter outside `ExecutionPayloadV3`. Receiving ELs construct the header by combining payload fields with this parameter, then verify `payload.blockHash` matches the hash over the complete header (`vendor/go-ethereum/beacon/engine/types.go:462`, `vendor/besu/.../EngineNewPayloadV3.java:97-111, 146`, `vendor/nethermind/.../ExecutionPayloadV3.cs:49`, `vendor/reth/crates/ethereum/evm/src/lib.rs:562`). Any proposer omitting `parentBeaconBlockRoot` produces a 19-field header hash that never matches the EL's reconstructed 20-field header hash, so all clients reject on hash mismatch before fork-gating runs. Impact therefore remains `synthetic-state`.
 
 ## Question
 
-For block header `parentBeaconBlockRoot` fork-gating at
-the Fusaka EL fork target, do all six clients agree on:
+For block header `parentBeaconBlockRoot` fork-gating across Cancun+ / Prague / Osaka EL fork targets, do all six clients agree on:
 
-1. No value validation at the EL (the value is opaque,
-   set by CL)?
-2. Rejecting Cancun+ blocks lacking
-   `parentBeaconBlockRoot`?
-3. Rejecting pre-Cancun blocks with
-   `parentBeaconBlockRoot` present?
+1. No value validation at the EL (the value is opaque, set by CL)?
+2. Rejecting Cancun+ blocks lacking `parentBeaconBlockRoot`?
+3. Rejecting pre-Cancun blocks with `parentBeaconBlockRoot` present?
 
 ## Hypotheses
 
-- **H1.** All six accept any `parentBeaconBlockRoot`
-  value when present (no value validation at EL).
-- **H2.** All six reject Cancun+ blocks lacking
-  `parentBeaconBlockRoot`.
-- **H3.** All six reject pre-Cancun blocks with
-  `parentBeaconBlockRoot`.
-- **H4.** Per items #108 / #121, the strict/permissive
-  set varies by field. Predict: this audit reveals a
-  different split.
+- **H1.** All six accept any `parentBeaconBlockRoot` value when present (no value validation at EL, aside from Cancun genesis `0x0`).
+- **H2.** All six reject Cancun+ blocks lacking `parentBeaconBlockRoot`.
+- **H3.** All six reject pre-Cancun blocks with `parentBeaconBlockRoot`.
+- **H4.** Per items #108 / #121, the strict/permissive set varies by field. Predict: this audit reveals a different split.
 
 ## Findings
 
-H1 satisfied (no value validation at EL). **H2 partially
-satisfied (5/6 strict in practice)**, **H3 partially
-satisfied (5/6 strict in practice)**. H4 confirmed.
+H1 satisfied (no value validation at EL). **H2 partially satisfied (5/6 strict)**, **H3 partially satisfied (5/6 strict)**. H4 confirmed: `besu` remains the sole permissive client on `parentBeaconBlockRoot`.
 
 ### geth
 
-`vendor/go-ethereum/consensus/beacon/consensus.go:254-272`:
+`vendor/go-ethereum/consensus/beacon/consensus.go:252-270`:
 
 ```go
-// Verify the existence / non-existence of cancun-specific header fields
-cancun := chain.Config().IsCancun(header.Number, header.Time)
-if !cancun {
-    switch {
-    case header.ExcessBlobGas != nil:
-        return fmt.Errorf("invalid excessBlobGas: have %d, expected nil", *header.ExcessBlobGas)
-    case header.BlobGasUsed != nil:
-        return fmt.Errorf("invalid blobGasUsed: have %d, expected nil", *header.BlobGasUsed)
-    case header.ParentBeaconRoot != nil:
-        return fmt.Errorf("invalid parentBeaconRoot, have %#x, expected nil", *header.ParentBeaconRoot)
-    }
-} else {
-    if header.ParentBeaconRoot == nil {
-        return errors.New("header is missing beaconRoot")
-    }
-    if err := eip4844.VerifyEIP4844Header(chain.Config(), parent, header); err != nil {
-        return err
-    }
-}
+	// Verify the existence / non-existence of cancun-specific header fields
+	cancun := chain.Config().IsCancun(header.Number, header.Time)
+	if !cancun {
+		switch {
+		case header.ExcessBlobGas != nil:
+			return fmt.Errorf("invalid excessBlobGas: have %d, expected nil", *header.ExcessBlobGas)
+		case header.BlobGasUsed != nil:
+			return fmt.Errorf("invalid blobGasUsed: have %d, expected nil", *header.BlobGasUsed)
+		case header.ParentBeaconRoot != nil:
+			return fmt.Errorf("invalid parentBeaconRoot, have %#x, expected nil", *header.ParentBeaconRoot)
+		}
+	} else {
+		if header.ParentBeaconRoot == nil {
+			return errors.New("header is missing beaconRoot")
+		}
+		if err := eip4844.VerifyEIP4844Header(chain.Config(), parent, header); err != nil {
+			return err
+		}
+	}
 ```
 
-- ✓ H2 (Cancun+ required): line 266-268 explicit check.
-- ✓ H3 (pre-Cancun disallowed): line 262-263.
+- `vendor/go-ethereum/core/types/block.go:98` and `gen_header_rlp.go`: `ParentBeaconRoot *common.Hash` carries `rlp:"optional"`, so RLP decode yields `nil` when omitted; the consensus header validator rejects it.
+- `vendor/go-ethereum/consensus/ethash/consensus.go:282-283` and `consensus/clique/clique.go:309-310` also reject `header.ParentBeaconRoot != nil` pre-Cancun.
+- `vendor/go-ethereum/core/state_processor.go:399-431`: `ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM, blockAccessList *bal.ConstructionBlockAccessList)` (note: gained the 3rd `blockAccessList` parameter in Amsterdam/EIP-7928 since May 2026) forwards `beaconRoot[:]` directly as calldata with no content validation (H1).
+- ✓ H2 (Cancun+ required): `consensus/beacon/consensus.go:264-266`.
+- ✓ H3 (pre-Cancun disallowed): `consensus/beacon/consensus.go:260-261`.
 
-**geth strict bidirectional** at the beacon engine
-header validator.
+**geth strict bidirectional** at the beacon engine header validator.
 
 ### besu
 
-`besu/ethereum/core/src/main/java/.../mainnet/blockhash/CancunPreExecutionProcessor.java:36-45`:
+`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/blockhash/CancunPreExecutionProcessor.java:32-41` (inherited by `PraguePreExecutionProcessor.java:32, 58`):
 
 ```java
-@Override
-public Void process(
-    final BlockProcessingContext context,
-    final Optional<AccessLocationTracker> accessLocationTracker) {
-  ProcessableBlockHeader currentBlockHeader = context.getBlockHeader();
-  currentBlockHeader
-      .getParentBeaconBlockRoot()
-      .ifPresent(beaconRoot -> process(context, beaconRoot, accessLocationTracker));
-  return null;
-}
+  @Override
+  public Void process(
+      final BlockProcessingContext context,
+      final Optional<AccessLocationTracker> accessLocationTracker) {
+    ProcessableBlockHeader currentBlockHeader = context.getBlockHeader();
+    currentBlockHeader
+        .getParentBeaconBlockRoot()
+        .ifPresent(beaconRoot -> process(context, beaconRoot, accessLocationTracker));
+    return null;
+  }
 ```
 
-**Permissive.** Uses `.ifPresent(...)` — silently skips
-if `parentBeaconBlockRoot` is absent. No error raised.
+**Still permissive on the 2026-12-13 pin.** Uses `.ifPresent(...)` — silently skips EIP-4788 if `parentBeaconBlockRoot` is absent. No error raised.
 
-The engine API path
-(`EngineNewPayloadV3.validateParameters` at
-`EngineNewPayloadV3.java`) DOES validate
-`parentBeaconBlockRoot` presence for V3+ requests:
+RLP header decoding in `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/core/BlockHeader.java:353-354` (and `420-421`) reads post-EIP-1559 trailing fields optionally:
 
 ```java
-} else if (maybeBeaconBlockRootParam.isEmpty()) {
-    return ValidationResult.invalid(
-        RpcErrorType.INVALID_PARENT_BEACON_BLOCK_ROOT_PARAMS,
-        "Missing parent beacon block root field");
-}
+    final Bytes32 parentBeaconBlockRoot =
+        !headerRlp.isEndOfCurrentList() ? headerRlp.readBytes32() : null;
 ```
 
-But this is engine-API-specific. For mainnet block import
-via the protocol path (header validator → block
-processor), besu does NOT enforce H2 / H3 at the
-block-validation level.
+So a 19-field Cancun header decodes cleanly with `getParentBeaconBlockRoot() == Optional.empty()`.
 
-**besu permissive on H2/H3** at both the RLP decode and
-protocol path. besu's block-header RLP decoder uses
-optional-field semantics for post-EIP-1559 fields: a
-19-field Cancun header is decoded with
-`parentBeaconBlockRoot = Optional.empty()`, then the
-consensus validator silently skips EIP-4788 via
-`.ifPresent(...)`. Same pattern as #108 (requestsHash).
-Different from #121 (withdrawalsRoot strict).
+In `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetBlockHeaderValidator.java:108-159` and `MainnetProtocolSpecs.java:687, 752, 843, 944-945, 1188-1189`:
+
+- `noBlobBlockHeaderValidator` (Shanghai, `MainnetBlockHeaderValidator.java:129-135`) adds only `NoBlobRule` (`header.getBlobGasUsed().isEmpty() && header.getExcessBlobGas().isEmpty()`, `NoBlobRule.java:26`), with no `parentBeaconBlockRoot` absence check (`mergeBlockHeaderValidator` for Paris lacks even `NoBlobRule`).
+- `blobAwareBlockHeaderValidator` (Cancun, `:137-143`) adds only `BlobGasValidationRule` (`excessBlobGas`/`blobGasUsed` presence & calculation, `BlobGasValidationRule.java:47-50`), with no `parentBeaconBlockRoot` presence check.
+- `requestsAwareBlockHeaderValidator` (Prague/Osaka, `:145-151`) adds `RequestsHashPresentValidationRule` (added since May 2026), and `slotNumberAwareBlockHeaderValidator` (Amsterdam, `:153-159`) adds `SlotNumberPresentValidationRule`, yet neither checks `parentBeaconBlockRoot`.
+
+The Engine API path (`vendor/besu/ethereum/api/src/main/java/org/hyperledger/besu/ethereum/api/jsonrpc/internal/methods/engine/EngineNewPayloadV3.java:97-107, 146`) requires parameter index 2 (`parentBeaconBlockRootParameter`) via `requestContext.getRequiredParameter(2, Bytes32.class, FAIL_ON_UNKNOWN_BUT_NULL)` and injects it into `.parentBeaconBlockRoot(...)` before block-hash verification.
+
+**besu remains permissive on H2/H3** at both RLP decode and protocol header validation — same pattern as May 2026, even though Besu added `RequestsHashPresentValidationRule` and `SlotNumberPresentValidationRule` in the interim.
 
 ### erigon
 
-`erigon/execution/protocol/misc/eip4844.go:108-134`:
+`vendor/erigon/execution/protocol/misc/eip4844.go:128-154`:
 
 ```go
 // VerifyPresenceOfCancunHeaderFields checks that the fields introduced in Cancun (EIP-4844, EIP-4788) are present.
 func VerifyPresenceOfCancunHeaderFields(header *types.Header) error {
-    if header.BlobGasUsed == nil {
-        return errors.New("header is missing blobGasUsed")
-    }
-    if header.ExcessBlobGas == nil {
-        return errors.New("header is missing excessBlobGas")
-    }
-    if header.ParentBeaconBlockRoot == nil {
-        return errors.New("header is missing parentBeaconBlockRoot")
-    }
-    return nil
+	if header.BlobGasUsed == nil {
+		return errors.New("header is missing blobGasUsed")
+	}
+	if header.ExcessBlobGas == nil {
+		return errors.New("header is missing excessBlobGas")
+	}
+	if header.ParentBeaconBlockRoot == nil {
+		return errors.New("header is missing parentBeaconBlockRoot")
+	}
+	return nil
 }
 
 // VerifyAbsenceOfCancunHeaderFields checks that the header doesn't have any fields added in Cancun (EIP-4844, EIP-4788).
 func VerifyAbsenceOfCancunHeaderFields(header *types.Header) error {
-    if header.BlobGasUsed != nil {
-        return fmt.Errorf("invalid blobGasUsed before fork: have %v, expected 'nil'", header.BlobGasUsed)
-    }
-    if header.ExcessBlobGas != nil {
-        return fmt.Errorf("invalid excessBlobGas before fork: have %v, expected 'nil'", header.ExcessBlobGas)
-    }
-    if header.ParentBeaconBlockRoot != nil {
-        return fmt.Errorf("invalid parentBeaconBlockRoot before fork: have %v, expected 'nil'", header.ParentBeaconBlockRoot)
-    }
-    return nil
+	if header.BlobGasUsed != nil {
+		return fmt.Errorf("invalid blobGasUsed before fork: have %v, expected 'nil'", header.BlobGasUsed)
+	}
+	if header.ExcessBlobGas != nil {
+		return fmt.Errorf("invalid excessBlobGas before fork: have %v, expected 'nil'", header.ExcessBlobGas)
+	}
+	if header.ParentBeaconBlockRoot != nil {
+		return fmt.Errorf("invalid parentBeaconBlockRoot before fork: have %v, expected 'nil'", header.ParentBeaconBlockRoot)
+	}
+	return nil
 }
 ```
 
-Invoked from `merge.go:339-344`:
+Invoked from `vendor/erigon/execution/protocol/rules/merge/merge.go:371-376`:
 
 ```go
-if !chain.Config().IsCancun(header.Time) {
-    return misc.VerifyAbsenceOfCancunHeaderFields(header)
-}
-if err := misc.VerifyPresenceOfCancunHeaderFields(header); err != nil {
-    return err
-}
+	if !config.IsCancun(header.Time) {
+		return misc.VerifyAbsenceOfCancunHeaderFields(header)
+	}
+	if err := misc.VerifyCancunHeaderFields(config, parent, header); err != nil {
+		return err
+	}
 ```
+
+(`VerifyCancunHeaderFields` calls `VerifyPresenceOfCancunHeaderFields` at `eip4844.go:111`; `ethash/rules.go:234-236` also calls `VerifyAbsenceOfCancunHeaderFields`.) RLP decoding (`vendor/erigon/execution/types/block.go:492-502`) reads optional trailing fields (`if !s.MoreDataInList() { h.ParentBeaconBlockRoot = nil; return s.ListEnd() }`), so enforcement is at the consensus validator.
 
 - ✓ H2 + H3.
 
 **erigon strict bidirectional.**
 
-### revm
+### evm2
 
-reth (the harness over revm) handles header validation
-via `reth-consensus`. Cancun required-field checks
-include `parentBeaconBlockRoot`. ✓ H1, H2, H3 via reth.
+`reth` replaced `bluealloy/revm` with `alloy-rs/evm2` (`v1.0.0`). Both layers enforce strict validation:
+
+1. **EVM / block-execution layer (`vendor/evm2`)**:
+   `vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:272-294` (`pre_execution_system_call_state_changes`, invoked by `EthBlockExecutor::apply_pre_execution_changes` at `vendor/evm2/crates/evm2/src/block/ethereum/mod.rs:479-487`):
+
+   ```rust
+   if spec_id.enables(SpecId::CANCUN) {
+       let parent_beacon_block_root = system_calls
+           .parent_beacon_block_root
+           .ok_or(BlockValidationError::MissingParentBeaconBlockRoot)?;
+
+       if block_number == 0 {
+           if !parent_beacon_block_root.is_zero() {
+               return Err(BlockValidationError::CancunGenesisParentBeaconBlockRootNotZero {
+                   parent_beacon_block_root,
+               }
+               .into());
+           }
+       } else {
+           let _ = execute_system_call(
+               evm,
+               block_state,
+               stream_state,
+               on_state_update,
+               BEACON_ROOTS_ADDRESS,
+               parent_beacon_block_root.0.into(),
+           )?;
+       }
+   }
+   ```
+
+   Unlike `revm` (which delegated header presence checks to the harness) or `besu`'s `.ifPresent(...)` skip, `evm2` itself explicitly errors with `BlockValidationError::MissingParentBeaconBlockRoot` if `parent_beacon_block_root` is `None` at Cancun+ (H2). When present on non-genesis blocks, any 32-byte value is passed through to `BEACON_ROOTS_ADDRESS` (H1). Note that `evm2`'s standalone `eest` blockchain-test harness (`vendor/evm2/crates/eest/src/blockchaintest/execute.rs:592-594`) runs `executor.apply_pre_execution_changes()`, so missing `parent_beacon_block_root` at Cancun+ is rejected even in standalone `evm2` test execution; `eest`'s `validate_block_header` (`execute.rs:970-1014`) does not check H3 pre-Cancun `parent_beacon_block_root`, which is enforced by `reth` consensus below.
+
+2. **Consensus-validator layer (`vendor/reth`)**:
+   `vendor/reth/crates/ethereum/consensus/src/lib.rs:223-238`:
+
+   ```rust
+   // Ensures that EIP-4844 fields are valid once cancun is active.
+   if self.chain_spec.is_cancun_active_at_timestamp(header.timestamp()) {
+       if !self.skip_blob_gas_used_check {
+           validate_4844_header_standalone(
+               header,
+               self.chain_spec
+                   .blob_params_at_timestamp(header.timestamp())
+                   .unwrap_or_else(BlobParams::cancun),
+           )?;
+       }
+   } else if header.blob_gas_used().is_some() {
+       return Err(ConsensusError::BlobGasUsedUnexpected)
+   } else if header.excess_blob_gas().is_some() {
+       return Err(ConsensusError::ExcessBlobGasUnexpected)
+   } else if header.parent_beacon_block_root().is_some() {
+       return Err(ConsensusError::ParentBeaconBlockRootUnexpected)
+   }
+   ```
+
+   And `validate_4844_header_standalone` in `vendor/reth/crates/consensus/common/src/validation.rs:246-254`:
+
+   ```rust
+   pub fn validate_4844_header_standalone<H: BlockHeader>(
+       header: &H,
+       blob_params: BlobParams,
+   ) -> Result<(), ConsensusError> {
+       let blob_gas_used = header.blob_gas_used().ok_or(ConsensusError::BlobGasUsedMissing)?;
+
+       if header.parent_beacon_block_root().is_none() {
+           return Err(ConsensusError::ParentBeaconBlockRootMissing)
+       }
+   ```
+
+   (`skip_blob_gas_used_check` defaults to `false` in `EthBeaconConsensus::new` at `lib.rs:66`; `vendor/reth/crates/ethereum/evm/src/lib.rs:562` forwards `payload.sidecar.parent_beacon_block_root()` to `evm2`.)
+
+- ✓ H1, H2 (`reth` consensus + `evm2` pre-execution), H3 (`reth` consensus).
+
+**reth / evm2 strict bidirectional.**
 
 ### ethrex
 
-`ethrex/crates/common/types/block.rs:762-801`:
+`vendor/ethrex/crates/common/validation.rs:46-59` dispatches per-fork header validation in `validate_block_pre_execution`:
+- Prague+: `validate_prague_header_fields` (`vendor/ethrex/crates/common/types/block.rs:950-999`)
+- Cancun: `validate_cancun_header_fields` (`vendor/ethrex/crates/common/types/block.rs:1003-1031`)
+- Pre-Cancun: `validate_pre_cancun_header_fields` (`vendor/ethrex/crates/common/types/block.rs:1035-1060`)
+
+From `vendor/ethrex/crates/common/types/block.rs:963-965, 1015-1017, 1044-1046`:
 
 ```rust
-pub fn validate_cancun_header_fields(
-    header: &BlockHeader,
-    parent_header: &BlockHeader,
-    chain_config: &ChainConfig,
-) -> Result<(), InvalidBlockHeaderError> {
-    if header.excess_blob_gas.is_none() {
-        return Err(InvalidBlockHeaderError::ExcessBlobGasNotPresent);
-    }
-    if header.blob_gas_used.is_none() {
-        return Err(InvalidBlockHeaderError::BlobGasUsedNotPresent);
-    }
-    validate_excess_blob_gas(header, parent_header, chain_config)?;
+// In validate_prague_header_fields (line 963-965) and validate_cancun_header_fields (line 1015-1017):
     if header.parent_beacon_block_root.is_none() {
         return Err(InvalidBlockHeaderError::ParentBeaconBlockRootNotPresent);
     }
-    if header.requests_hash.is_some() {
-        return Err(InvalidBlockHeaderError::RequestsHashPresent);
-    }
-    Ok(())
-}
 
-/// Validates that only the required field are present for a pre Cancun block
-/// Also validates excess_blob_gas value against parent's header
-pub fn validate_pre_cancun_header_fields(
-    header: &BlockHeader,
-) -> Result<(), InvalidBlockHeaderError> {
-    if header.excess_blob_gas.is_some() {
-        return Err(InvalidBlockHeaderError::ExcessBlobGasPresent);
-    }
-    if header.blob_gas_used.is_some() {
-        return Err(InvalidBlockHeaderError::BlobGasUsedPresent);
-    }
+// In validate_pre_cancun_header_fields (line 1044-1046):
     if header.parent_beacon_block_root.is_some() {
         return Err(InvalidBlockHeaderError::ParentBeaconBlockRootPresent);
     }
-    if header.requests_hash.is_some() {
-        return Err(InvalidBlockHeaderError::RequestsHashPresent);
-    }
-    Ok(())
-}
 ```
 
-`validate_prague_header_fields` at `:738-758` calls the
-same `parent_beacon_block_root.is_none()` check (item
-#121 covered the missing `withdrawals_root` check in this
-function; the `parent_beacon_block_root` check is
-present).
+Additionally, LEVM's `beacon_root_contract_call` (`vendor/ethrex/crates/vm/backends/levm/mod.rs:19270-19272`) independently guards H2 with `.ok_or_else(|| EvmError::Header("parent_beacon_block_root field is missing".to_string()))?`.
 
-- ✓ H2: explicit
-  `parent_beacon_block_root.is_none() → error`.
-- ✓ H3: explicit
-  `parent_beacon_block_root.is_some() → error` in
-  `validate_pre_cancun_header_fields`.
+- ✓ H2: explicit `parent_beacon_block_root.is_none() → ParentBeaconBlockRootNotPresent`.
+- ✓ H3: explicit `parent_beacon_block_root.is_some() → ParentBeaconBlockRootPresent`.
 
-**ethrex strict bidirectional** for
-`parentBeaconBlockRoot`. (Different from #121 where
-ethrex was permissive on `withdrawals_root` because that
-field is Shanghai-specific and not covered by these
-fork-gated header validators.)
+**ethrex strict bidirectional** for `parentBeaconBlockRoot`.
 
 ### nethermind
 
-`nethermind/src/Nethermind/Nethermind.Consensus/Validators/HeaderValidator.cs`:
+**Changed since May 2026 — consensus-validator gap remediated.**
 
-`HeaderValidator` has explicit fork-gated checks for:
+In May 2026 (`1.38.0-unstable`), `HeaderValidator.cs` lacked `ValidateParentBeaconBlockRoot`, and Nethermind rejected 19-field Cancun headers only because its RLP header decoder enforced per-fork field counts.
 
-- `ValidateBlobGasFields` — strict on `BlobGasUsed` and
-  `ExcessBlobGas` for EIP-4844.
-- `ValidateBlockAccessListHash` — strict for EIP-7928.
-- `ValidateRequestsHash` (per item #108) — strict for
-  EIP-7685.
-- **NO `ValidateParentBeaconBlockRoot`** — no
-  presence/absence check at the consensus validator
-  layer.
+On the 2026-12-13 pin (`2.4.0-preview-g73e998f1ba`):
+1. `vendor/nethermind/src/Nethermind/Nethermind.Serialization.Rlp/HeaderDecoder.cs:74-81` now decodes trailing header fields optionally via `if (fields.HasNext)`:
+   ```csharp
+   if (fields.HasNext) blockHeader.BaseFeePerGas = fields.DecodeUInt256<TCanonicalChecks>();
+   if (fields.HasNext) blockHeader.WithdrawalsRoot = fields.DecodeKeccak();
+   if (fields.HasNext) blockHeader.BlobGasUsed = fields.DecodeULong<TCanonicalChecks>();
+   if (fields.HasNext) blockHeader.ExcessBlobGas = fields.DecodeULong<TCanonicalChecks>();
+   if (fields.HasNext) blockHeader.ParentBeaconBlockRoot = fields.DecodeKeccakOrNull();
+   if (fields.HasNext) blockHeader.RequestsHash = fields.DecodeKeccakOrNull();
+   if (fields.HasNext) blockHeader.BlockAccessListHash = fields.DecodeKeccakOrNull();
+   if (fields.HasNext) blockHeader.SlotNumber = fields.DecodeULong<TCanonicalChecks>();
+   ```
+2. `vendor/nethermind/src/Nethermind/Nethermind.Consensus/Validators/HeaderValidator.cs:110, 145-163` now explicitly invokes `ValidateParentBeaconBlockRoot(header, spec, ref error)`:
+   ```csharp
+   protected virtual bool ValidateParentBeaconBlockRoot(BlockHeader header, IReleaseSpec spec, ref string? error)
+   {
+       if (spec.IsBeaconBlockRootAvailable)
+       {
+           if (header.ParentBeaconBlockRoot is null)
+           {
+               if (_logger.IsWarn) _logger.Warn("ParentBeaconBlockRoot field is not set.");
+               error = BlockErrorMessages.MissingParentBeaconBlockRoot;
+               return false;
+           }
+       }
+       else if (header.ParentBeaconBlockRoot is not null)
+       {
+           if (_logger.IsWarn) _logger.Warn("ParentBeaconBlockRoot field should not have value.");
+           error = BlockErrorMessages.ParentBeaconBlockRootNotEnabled;
+           return false;
+       }
+       return true;
+   }
+   ```
+3. `vendor/nethermind/src/Nethermind/Nethermind.Blockchain/BeaconBlockRoot/BeaconBlockRootHandler.cs:28-30` retains its defensive `header.ParentBeaconBlockRoot is not null` guard, which is now unreachable with `null` on validated Cancun+ blocks.
+4. Engine API (`vendor/nethermind/src/Nethermind/Nethermind.Consensus/Producers/PayloadAttributes.cs:340` and `Nethermind.Merge.Plugin/Data/ExecutionPayloadV3.cs:49`) also validates/assigns `ParentBeaconBlockRoot`.
 
-`Nethermind.Blockchain/BeaconBlockRoot/BeaconBlockRootHandler.cs:22-33`:
+- ✓ H2 (Cancun+ required): `HeaderValidator.cs:147-154`.
+- ✓ H3 (pre-Cancun disallowed): `HeaderValidator.cs:156-161`.
 
-```csharp
-public (Address? toAddress, AccessList? accessList) BeaconRootsAccessList(Block block, IReleaseSpec spec, bool includeStorageCells = false)
-{
-    const int HistoryBufferLength = 8191;
-
-    BlockHeader? header = block.Header;
-    bool canInsertBeaconRoot = spec.IsBeaconBlockRootAvailable
-                              && !header.IsGenesis
-                              && header.ParentBeaconBlockRoot is not null;
-
-    Address? eip4788ContractAddress = canInsertBeaconRoot ?
-        spec.Eip4788ContractAddress ?? Eip4788Constants.BeaconRootsAddress :
-        null;
-
-    if (eip4788ContractAddress is null || !stateProvider.AccountExists(eip4788ContractAddress))
-    {
-        return (null, null);
-    }
-    // ...
-}
-```
-
-If `ParentBeaconBlockRoot is null` at Cancun+,
-`canInsertBeaconRoot = false` → silently skip the system
-call. No error raised. **Permissive at the
-consensus-validator layer on H2.**
-
-**However**: nethermind's RLP block-header decoder is
-**strict** about field counts. A 19-field Cancun header
-(missing `parentBeaconBlockRoot`) fails to decode before
-the consensus validator is reached. Confirmed by running
-`Nethermind.Test.Runner --blockTest` against the item122
-fixture: nethermind rejects the block (PASS), but at the
-deserialization layer rather than the validator layer.
-
-The engine-API path (`PayloadAttributes.cs`) DOES
-validate:
-
-```csharp
->= PayloadAttributesVersions.V3 when ParentBeaconBlockRoot is null =>
-    $"{nameof(ParentBeaconBlockRoot)} must be provided",
-```
-
-Same engine-API-only pattern as besu.
-
-**nethermind strict in practice (via RLP decoder),
-permissive at consensus validator layer.**
+**nethermind is now strict bidirectional at the consensus-validator layer.**
 
 ## Cross-reference table
 
-| Hypothesis                                                      | revm/reth                              | geth                                                                         | erigon                                                                                  | ethrex                                                                                                              | nethermind                                                                                              | besu                                                                                          |
-|-----------------------------------------------------------------|-----------------------------------------|------------------------------------------------------------------------------|------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------|
-| H1: no EL value validation                                       | ✓                                       | ✓                                                                            | ✓                                                                                        | ✓                                                                                                                    | ✓                                                                                                       | ✓                                                                                              |
-| H2: Cancun+ required                                             | ✓ reth-consensus                        | ✓ `consensus.go:266-268` "header is missing beaconRoot"                       | ✓ `eip4844.go:116-118` "missing parentBeaconBlockRoot"                                   | ✓ `block.rs:774-776` `ParentBeaconBlockRootNotPresent`                                                              | ✓ via strict RLP decoder (consensus validator gap; decoder rejects 19-field Cancun header)               | **✗ NOT enforced** (`.ifPresent(...)` skip + optional-field RLP decoder)                       |
-| H3: pre-Cancun disallowed                                        | ✓                                       | ✓ `consensus.go:262-263` "invalid parentBeaconRoot"                            | ✓ `eip4844.go:130-132` "invalid parentBeaconBlockRoot before fork"                       | ✓ `block.rs:794-796` `ParentBeaconBlockRootPresent`                                                                 | ✓ via strict RLP decoder                                                                                | **✗ NOT enforced** (decoder + validator both silent)                                            |
-| Layer of strict enforcement (where applicable)                   | consensus validator                     | consensus validator                                                          | consensus validator                                                                       | consensus validator                                                                                                  | RLP decoder (only)                                                                                       | none                                                                                           |
+| Hypothesis                                    | reth / evm2                                                                                                     | geth                                                                  | erigon                                                                 | ethrex                                                                               | nethermind                                                          | besu                                                                                  |
+|-----------------------------------------------|-----------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------|------------------------------------------------------------------------|--------------------------------------------------------------------------------------|---------------------------------------------------------------------|---------------------------------------------------------------------------------------|
+| H1: no EL value validation                    | ✓                                                                                                               | ✓                                                                     | ✓                                                                      | ✓                                                                                    | ✓                                                                   | ✓                                                                                     |
+| H2: Cancun+ required                          | ✓ `reth` `validation.rs:252-254` (`ParentBeaconBlockRootMissing`) + `evm2` `execution.rs:273-275`              | ✓ `consensus.go:264-266` (`header is missing beaconRoot`)            | ✓ `eip4844.go:136-138` (`header is missing parentBeaconBlockRoot`)     | ✓ `block.rs:963-965, 1015-1017` (`ParentBeaconBlockRootNotPresent`)                  | ✓ `HeaderValidator.cs:147-154` (`MissingParentBeaconBlockRoot`)     | **✗ NOT enforced** (`.ifPresent(...)` skip + optional-field RLP decoder)              |
+| H3: pre-Cancun disallowed                     | ✓ `reth` `lib.rs:236-238` (`ParentBeaconBlockRootUnexpected`)                                                   | ✓ `consensus.go:260-261` (`invalid parentBeaconRoot`)                | ✓ `eip4844.go:150-152` (`invalid parentBeaconBlockRoot before fork`)   | ✓ `block.rs:1044-1046` (`ParentBeaconBlockRootPresent`)                              | ✓ `HeaderValidator.cs:156-161` (`ParentBeaconBlockRootNotEnabled`)  | **✗ NOT enforced** (no `parentBeaconBlockRoot` absence check in validator or decoder) |
+| Layer of strict enforcement (where applicable)| consensus validator (`reth`) + pre-execution (`evm2` H2)                                                        | consensus validator                                                   | consensus validator                                                    | consensus validator (+ LEVM H2 guard)                                                | consensus validator (upgraded from RLP-only in May 2026)            | none                                                                                  |
 
-### Strictness tiers
+### Strictness tiers (2026-12-13 pins)
 
-| Tier                                                | Clients                                    |
-|-----------------------------------------------------|---------------------------------------------|
-| Strict at consensus-validator layer                 | geth, erigon, ethrex, revm/reth             |
-| Strict via RLP decoder only (validator gap)         | nethermind                                  |
-| Permissive at all layers                             | besu                                        |
-
-### Cross-class consistency profile (#108, #121, #122)
-
-| Field                           | Strict                                               | Permissive                                          |
-|---------------------------------|------------------------------------------------------|------------------------------------------------------|
-| `requestsHash` (#108)           | erigon, nethermind, revm/reth                        | geth (H3), besu, ethrex (H3)                         |
-| `withdrawalsRoot` (#121)        | geth, erigon, besu, nethermind, revm/reth           | ethrex (H2)                                          |
-| `parentBeaconBlockRoot` (#122)  | geth, erigon, ethrex, revm/reth, nethermind¹         | besu (only)                                          |
-
-¹ nethermind strict in practice via RLP decoder, with a
-gap at the consensus validator layer.
-
-| Client      | requestsHash         | withdrawalsRoot        | parentBeaconBlockRoot          |
-|-------------|----------------------|-------------------------|--------------------------------|
-| revm/reth   | ✓ strict             | ✓ strict                | ✓ strict                        |
-| geth        | partial (H3 only)    | ✓ strict                | ✓ strict                        |
-| erigon      | ✓ strict             | ✓ strict                | ✓ strict                        |
-| besu        | ✗ permissive         | ✓ strict                | ✗ permissive                   |
-| nethermind  | ✓ strict             | ✓ strict                | ✓ strict (via RLP decoder)      |
-| ethrex      | partial (H3 perm.)   | ✗ permissive (H2)       | ✓ strict                        |
-
-**Findings**:
-
-- **erigon and revm/reth are universally strict** across
-  all three audited fields.
-- **geth, besu, ethrex each have at least one permissive
-  field** — but the permissive set differs per client.
-- **nethermind is effectively strict across all three
-  fields** (RLP decoder covers the parentBeaconBlockRoot
-  gap that the consensus validator misses).
-- No two of the consensus-validator-permissive clients
-  share the same permissive set. This is a
-  per-implementation-choice pattern — each client author
-  has different blind spots; there's no shared
-  abstraction forcing consistency.
+| Tier                                | Clients                                      |
+|-------------------------------------|----------------------------------------------|
+| Strict at consensus-validator layer | geth, erigon, ethrex, reth / evm2, nethermind|
+| Permissive at all layers            | besu                                         |
 
 ## Empirical tests
 
-### Live reproduction (2026-05-02, `fixture/`)
+### Live fixture reproduction (historical May 2026 run, `items/122/fixture/`)
 
-Fixture `fixture/test_parentBeaconBlockRoot_missing.json`
-— a Cancun block whose RLP header has 19 fields (all
-through `excessBlobGas`, `parentBeaconBlockRoot`
-intentionally omitted). All Cancun+ fields use
-optional-field RLP semantics in clients that implement it
-(geth-style `rlp:"optional"`), so the field decodes as
-null; clients without optional semantics reject at the
-field-count check.
+Fixture `items/122/fixture/test_parentBeaconBlockRoot_missing.json` (generated by `items/122/fixture/gen_fixture.py`, verified importable with `python3` on 2026-12-14) — a Cancun block whose RLP header has 19 fields (all through `excessBlobGas`, `parentBeaconBlockRoot` intentionally omitted). On the 2026-05-02 six-client runner execution:
 
-| Client      | Runner                            | Result    | Mechanism                                                                                                  |
-|-------------|------------------------------------|-----------|-------------------------------------------------------------------------------------------------------------|
-| geth        | `build/bin/evm blocktest`         | **PASS**  | rejected — `"header is missing beaconRoot"` (`consensus/beacon/consensus.go:266-268`)                       |
-| erigon      | `build/bin/evm blocktest`         | **PASS**  | rejected — `"missing parentBeaconBlockRoot"` (`protocol/misc/eip4844.go:116-118`)                            |
-| revme/reth  | `revme blockchaintest`            | **PASS**  | rejected (consensus harness)                                                                                |
-| ethrex      | `ef_tests/blockchain cargo test`  | **PASS**  | rejected — `ParentBeaconBlockRootNotPresent` (`common/types/block.rs:774-776`)                              |
-| nethermind  | `Nethermind.Test.Runner --blockTest` | **PASS** | rejected at RLP decode (strict field-count decoder, not consensus validator)                                 |
-| **besu**    | `evmtool block-test`              | **FAIL**  | **accepted** — "Block 1 Failed to be rejected"; optional-field decoder sets field to null, `.ifPresent(...)` skips EIP-4788 silently |
+| Client     | Runner                               | Result   | May 2026 mechanism (2026-12-13 status note)                                                                               |
+|------------|--------------------------------------|----------|---------------------------------------------------------------------------------------------------------------------------|
+| geth       | `build/bin/evm blocktest`            | **PASS** | rejected — `"header is missing beaconRoot"` (unchanged at `consensus/beacon/consensus.go:264-266`)                        |
+| erigon     | `build/bin/evm blocktest`            | **PASS** | rejected — `"header is missing parentBeaconBlockRoot"` (unchanged at `protocol/misc/eip4844.go:136-138`)                  |
+| revme/reth | `revme blockchaintest`               | **PASS** | rejected (2026-12-13: `reth` `validate_4844_header_standalone` and `evm2` `MissingParentBeaconBlockRoot` both reject)    |
+| ethrex     | `ef_tests/blockchain cargo test`     | **PASS** | rejected — `ParentBeaconBlockRootNotPresent` (unchanged at `common/types/block.rs:1015-1017`)                             |
+| nethermind | `Nethermind.Test.Runner --blockTest` | **PASS** | May 2026 rejected at RLP decode; 2026-12-13 rejects at `HeaderValidator.ValidateParentBeaconBlockRoot`                    |
+| **besu**   | `evmtool block-test`                 | **FAIL** | **accepted** — optional-field decoder sets `null`, `.ifPresent(...)` skips EIP-4788 silently (unchanged on 2026-12-13)    |
+
+### Go probe against `vendor/go-ethereum` (2026-12-14 run)
+
+Running the May 2026 `items/122/probe/check_beacon_root_gating.go` unmodified against `vendor/go-ethereum` (`v1.17.11-40-gd8087aba2`) initially failed compilation because EIP-7928 added a third `*bal.ConstructionBlockAccessList` parameter to `core.ProcessBeaconBlockRoot` (`vendor/go-ethereum/core/state_processor.go:399`):
+
+```
+# command-line-arguments
+../../items/122/probe/check_beacon_root_gating.go:170:45: not enough arguments in call to core.ProcessBeaconBlockRoot
+	have (common.Hash, *vm.EVM)
+	want (common.Hash, *vm.EVM, *bal.ConstructionBlockAccessList)
+```
+
+After updating the call site in `items/122/probe/check_beacon_root_gating.go:170` to pass `nil` (valid for the probe's pre-Amsterdam `PragueTime = 0` chain config, where `evm.GetRules().IsAmsterdam` is `false`), `cd vendor/go-ethereum && go run ../../items/122/probe/check_beacon_root_gating.go` passed 10/10 checks:
+
+```
+[Case A / H1] Cancun + parentBeaconBlockRoot present (any 32-byte value)
+  PASS  ACCEPT (any value passes — H1: no EL value validation)
+  PASS  ACCEPT for arbitrary 32-byte value (no value-set restriction)
+  PASS  ACCEPT for all-zero 32-byte value (no value-set restriction)
+
+[Case B / H2] Cancun + parentBeaconBlockRoot absent → "header is missing beaconRoot"
+  PASS  REJECT "header is missing beaconRoot" (got: header is missing beaconRoot)
+
+[Case C / H3] pre-Cancun + parentBeaconBlockRoot present → "invalid parentBeaconRoot"
+  PASS  REJECT "invalid parentBeaconRoot" (got: invalid parentBeaconRoot, have 0xdeadbeef00000000000000000000000000000000000000000000000000000000, expected nil)
+
+[Case D / N1.2] pre-Cancun + parentBeaconBlockRoot absent → ACCEPT
+  PASS  ACCEPT (canonical pre-Cancun)
+
+[H1 explicit] core.ProcessBeaconBlockRoot accepts any 32-byte value (no EL validation)
+  PASS  ProcessBeaconBlockRoot accepts root[0] = 0xdeadbeef… without panic
+  PASS  ProcessBeaconBlockRoot accepts root[1] = 0xfeedface… without panic
+  PASS  ProcessBeaconBlockRoot accepts root[2] = 0x00000000… without panic
+  PASS  ProcessBeaconBlockRoot accepts root[3] = 0xffffffff… without panic
+
+Done. Checks: 10  Failures: 0
+```
 
 ### F-vectors
 
 #### F1 — Cancun+ block missing `parentBeaconBlockRoot` (RLP-import path)
 
-- **Pre-state**: any canonical Cancun-or-Prague chain at
-  the relevant fork timestamp.
-- **Trigger**: synthetic block with 19-field RLP header
-  (all fields up through `excessBlobGas`,
-  `parentBeaconBlockRoot` intentionally omitted).
+- **Pre-state**: any canonical Cancun-or-Prague chain at the relevant fork timestamp.
+- **Trigger**: synthetic block with 19-field RLP header (all fields up through `excessBlobGas`, `parentBeaconBlockRoot` intentionally omitted — concrete RLP in `items/122/fixture/test_parentBeaconBlockRoot_missing.json`).
 - **Per-client expected outcome**:
-  - geth: reject —
-    `consensus/beacon/consensus.go:266-268` "header is
-    missing beaconRoot".
-  - erigon: reject —
-    `eip4844.go:116-118` "missing
-    parentBeaconBlockRoot".
-  - besu: **accept** — optional-field RLP decoder sets
-    field to `Optional.empty()`;
-    `CancunPreExecutionProcessor` skips EIP-4788 via
-    `.ifPresent(...)`. EIP-4788 system call NOT
-    executed — beacon-roots storage NOT updated.
-  - nethermind: reject (RLP decoder — wrong field count).
-  - ethrex: reject —
-    `block.rs:774-776` `ParentBeaconBlockRootNotPresent`.
-  - revm/reth: reject (consensus harness).
-- **Divergence claim**: 5-vs-1 split. Header hash for the
-  synthetic 19-field-header block computed by besu
-  matches the proposer's; the other 5 reject. Plus
-  state-propagation impact: on besu, the EIP-4788
-  beacon-roots storage is NOT updated for this block, so
-  any subsequent block reading the storage observes
-  unexpected state. Reachability D (state-test or
-  attacker-controlled synthetic block).
+  - geth: reject — `consensus/beacon/consensus.go:264-266` `"header is missing beaconRoot"`.
+  - erigon: reject — `execution/protocol/misc/eip4844.go:136-138` `"header is missing parentBeaconBlockRoot"`.
+  - besu: **accept** — optional-field RLP decoder sets field to `Optional.empty()`; `CancunPreExecutionProcessor` skips EIP-4788 via `.ifPresent(...)`. EIP-4788 system call NOT executed — beacon-roots storage NOT updated.
+  - nethermind: reject — `HeaderValidator.cs:147-154` `BlockErrorMessages.MissingParentBeaconBlockRoot`.
+  - ethrex: reject — `common/types/block.rs:963-965, 1015-1017` `ParentBeaconBlockRootNotPresent`.
+  - reth / evm2: reject — `reth` `validation.rs:252-254` `ParentBeaconBlockRootMissing` (and `evm2` `execution.rs:273-275` `MissingParentBeaconBlockRoot`).
+- **Divergence claim**: 5-vs-1 split (`splits: [besu]`). Header hash for the synthetic 19-field-header block computed by besu matches the proposer's; the other 5 reject. On besu, the EIP-4788 beacon-roots storage is NOT updated for this block, so subsequent blocks reading the storage observe stale state.
 
 #### F2 — pre-Cancun block carrying `parentBeaconBlockRoot`
 
-- **Pre-state**: a Shanghai-or-earlier chain at the
-  relevant timestamp.
-- **Trigger**: synthetic block with header that includes
-  `parentBeaconBlockRoot` despite pre-Cancun fork.
+- **Pre-state**: a Paris-or-Shanghai chain at the relevant timestamp.
+- **Trigger**: synthetic block with header that includes `parentBeaconBlockRoot` despite pre-Cancun fork (at Paris, `mergeBlockHeaderValidator` does not run `NoBlobRule`; at Shanghai, `NoBlobRule` catches non-empty blob fields if populated, but no rule checks `parentBeaconBlockRoot`).
 - **Per-client expected outcome**:
-  - geth: reject —
-    `consensus.go:262-263` "invalid parentBeaconRoot".
-  - erigon: reject —
-    `eip4844.go:130-132` "invalid parentBeaconBlockRoot
-    before fork".
-  - besu: **accept**.
-  - nethermind: reject (RLP decoder — wrong field count
-    for pre-Cancun fork).
-  - ethrex: reject —
-    `validate_pre_cancun_header_fields` at
-    `block.rs:794-796`
-    `ParentBeaconBlockRootPresent`.
-  - revm/reth: reject.
-- **Divergence claim**: 5-vs-1 split. Reachability D;
-  pre-Cancun scenarios are not relevant to current
-  mainnet but matter for chain-replay / state-test
-  fixtures.
+  - geth: reject — `consensus/beacon/consensus.go:260-261` `"invalid parentBeaconRoot"`.
+  - erigon: reject — `execution/protocol/misc/eip4844.go:150-152` `"invalid parentBeaconBlockRoot before fork"`.
+  - besu: **accept** (if blob fields do not trigger `NoBlobRule`, e.g., Paris).
+  - nethermind: reject — `HeaderValidator.cs:156-161` `BlockErrorMessages.ParentBeaconBlockRootNotEnabled`.
+  - ethrex: reject — `common/types/block.rs:1044-1046` `ParentBeaconBlockRootPresent`.
+  - reth / evm2: reject — `reth` `lib.rs:236-238` `ParentBeaconBlockRootUnexpected`.
+- **Divergence claim**: 5-vs-1 split on synthetic pre-Cancun blocks.
 
 #### F3 — State propagation across a permissive-accepted block
 
-- **Pre-state**: Cancun+ chain, beacon-roots storage
-  contract pre-deployed.
+- **Pre-state**: Cancun+ chain, beacon-roots storage contract (`0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`) pre-deployed.
 - **Trigger sequence**:
-  1. Block N: F1's malformed block with
-     `parentBeaconBlockRoot = nil`. besu accepts; others
-     reject.
-  2. Block N+1 (canonical): a contract reads beacon-root
-     storage for the slot of block N.
+  1. Block N: F1's malformed block omitting `parentBeaconBlockRoot`. `besu` accepts; the other 5 reject.
+  2. Block N+1 (canonical): a contract reads beacon-root storage for the timestamp slot of block N.
 - **Per-client expected outcome**:
-  - On besu: storage at the relevant slot is **stale**
-    (was not updated for block N because EIP-4788 was
-    skipped). Contract reads the prior block's value.
-  - On strict clients: block N was rejected, so block N+1
-    cannot be on the same chain.
-- **Divergence claim**: state-divergence on subsequent
-  blocks. **Deeper than header-hash mismatch** —
-  propagates into smart-contract state observable by
-  any contract reading the beacon-roots contract. This is
-  the unique consequence of the parentBeaconBlockRoot gap
-  vs. the requestsHash / withdrawalsRoot gaps.
+  - On besu: storage at `block_N.timestamp % 8191` and `+ 8191` is **stale** (was not updated for block N because EIP-4788 was skipped). Contract reads a prior block's value or zero.
+  - On strict clients: block N was rejected, so block N+1 cannot be built on the same chain.
+- **Divergence claim**: state-root divergence on subsequent blocks observable by any contract reading the EIP-4788 beacon-roots contract.
 
 ## Conclusion
 
-**Dormant divergence on H2/H3 fork-gating strictness for
-`parentBeaconBlockRoot`** at Cancun+:
+**Active dormant 5-vs-1 divergence (`splits: [besu]`) confirmed on 2026-12-13 client pins.**
 
-- **Strict at consensus-validator layer**: geth, erigon,
-  ethrex, revm/reth.
-- **Strict via RLP decoder (consensus validator gap)**:
-  nethermind.
-- **Permissive at all layers**: besu (uniquely).
+- **Strict at consensus-validator layer (5)**: `geth`, `erigon`, `ethrex`, `reth` / `evm2`, and `nethermind` (which closed its May 2026 validator gap by adding `HeaderValidator.ValidateParentBeaconBlockRoot`).
+- **Permissive at all layers (1)**: `besu` (uniquely). Even after adding `RequestsHashPresentValidationRule` and `SlotNumberPresentValidationRule` in `MainnetBlockHeaderValidator.java`, `besu` still has no presence/absence rule for `parentBeaconBlockRoot` and still skips EIP-4788 silently via `.ifPresent(...)` in `CancunPreExecutionProcessor.java:36-41`.
 
-In production (canonical CL → EL flow), no divergence
-because the CL always produces correctly-fork-gated
-blocks. In synthetic / adversarial scenarios, the strict
-clients and nethermind reject malformed blocks; besu
-accepts them silently — the EIP-4788 system call is
-skipped, producing **state divergence on subsequent
-blocks** (deeper than header-hash mismatch).
-
-Live-verified (2026-05-02) via blockchain test fixture
-run against all six clients. Besu was the only client
-that accepted the malformed block; all others rejected
-(geth/erigon/ethrex/revme at the consensus validator,
-nethermind at the RLP decoder).
-
-**Engine-API non-exploitability**: the
-`engine_newPayloadV3` API takes
-`parentBeaconBlockRoot` as a separate third parameter,
-distinct from `ExecutionPayloadV3`. Receiving ELs
-construct the block header by combining the payload
-fields with this third parameter, then verify
-`payload.blockHash` matches the computed hash over the
-complete header. A malicious proposer who omits
-`parentBeaconBlockRoot` from the header would produce a
-`blockHash` over a 19-field header; receiving ELs always
-reconstruct the 20-field header (with the third-parameter
-beacon root) before hashing, so the computed hash never
-matches. **All clients reject on hash mismatch BEFORE the
-fork-gating check fires.**
-
-The block-hash check is therefore an **implicit
-enforcement mechanism** for `parentBeaconBlockRoot`
-presence on the engine-API path: any post-Cancun block
-header that omits the field produces a different hash,
-making it impossible to broadcast a block that passes the
-hash check with the field absent.
-
-The divergence exists and is confirmed (besu lacks the H2
-check in its protocol-level header validator). It is
-visible via blockchain-test imports (RLP path) and in the
-code. It cannot propagate through the engine API on a
-live network. The practical implication is
-defence-in-depth: besu is one layer thinner than the
-other clients, but the engine-API hash check
-compensates.
-
-**Cross-class observation**: items #108, #121, #122 each
-produce a different strictness split. No client is
-universally strict across all three at the
-consensus-validator layer except erigon and revm/reth.
-Nethermind is universally strict in practice (RLP decoder
-covers the consensus-validator gap for
-`parentBeaconBlockRoot`). Each permissive client author
-has different blind spots — there's no shared abstraction
-forcing consistency.
-
-The recheck against current checkouts confirms the prior
-result: implementations are unchanged. besu's
-`CancunPreExecutionProcessor.process` `.ifPresent(...)`
-skip remains; nethermind's `HeaderValidator` still lacks
-a `ValidateParentBeaconBlockRoot` method (the gap is only
-covered by the RLP decoder).
-
-Reachability: **D (state test) or B (custom Cancun-era
-chain)**. Per the impact ladder: `synthetic-state` —
-would fork given crafted state with no upstream guard,
-but unreachable through canonical CL/engine-API on
-mainnet.
-
-Recommendations for follow-up (out of scope):
-
-1. **Besu defensive update**: add explicit
-   `ParentBeaconBlockRootRule` (Cancun+ required) and
-   `NoParentBeaconBlockRootRule` (pre-Cancun disallowed)
-   to `headervalidationrules/`, wire into
-   `MainnetBlockHeaderValidator.noBlobBlockHeaderValidator`
-   (Shanghai pre-Cancun) and `blobAwareBlockHeaderValidator`
-   (Cancun+). Defence-in-depth — closes the
-   protocol-path gap and is symmetric to the existing
-   `WithdrawalsValidator` strategies.
-2. **Nethermind defensive update**: add
-   `ValidateParentBeaconBlockRoot` to `HeaderValidator.cs`
-   (parallel to `ValidateRequestsHash` and
-   `ValidateBlobGasFields`). Currently the
-   consensus-validator gap is covered by the strict RLP
-   decoder, so no state-level divergence is reachable on
-   the standard wire path; adding the validator-layer
-   check would add defence-in-depth (covering paths that
-   bypass RLP decoding, e.g., internal block construction
-   or future engine-API edits).
-3. **EF state-test coverage**: add explicit fork-gating
-   vectors for `parentBeaconBlockRoot` at Cancun+ and
-   pre-Cancun to the standard suite.
-4. **Systematic header-field-fork-gating audit suite**:
-   the recurring pattern across #108, #121, #122
-   strongly suggests a generative test that for each
-   new-at-fork-X header field tests:
-   - At fork X: required (block missing → reject).
-   - Pre-fork X: disallowed (block having → reject).
-5. **Cross-client consistency check**: compare each
-   client's set of fork-gated header-field validations.
-   Identify gaps. Submit defensive PRs to permissive
-   clients.
-
-### Adjacent untouched Prague-active consensus paths
-
-1. **`excessBlobGas` and `blobGasUsed` (Cancun fields)
-   fork-gating** — verified strict in all six per the
-   code fragments observed (`ValidateBlobGasFields` in
-   nethermind, `VerifyPresenceOfCancunHeaderFields` in
-   erigon, geth's explicit check). Probably no
-   divergence here, but worth a brief verification audit.
-2. **`baseFeePerGas` (London field)** — required at all
-   post-London forks. Probably uniform strict (it's been
-   around long enough).
-3. **`difficulty` and `nonce` requirements at PoS** —
-   must be `0` post-merge.
-4. **Block size limits at Prague** — total RLP block byte
-   cap.
-5. **Type-1/2/3 tx sigHash** (cross-fork pattern).
-6. **secp256k1 curve-arithmetic edge cases**.
-
-## Empirical anchor
-
-Re-verified at 2026-05-08 against `vendor/go-ethereum`
-`v1.17.2-107-gefd6cdcff` via
-`probe/check_beacon_root_gating.go`. The probe drives
-geth's verbatim header-validator gate from
-`consensus/beacon/consensus.go:254-272` and cross-cuts
-item #120 by invoking `core.ProcessBeaconBlockRoot` with
-arbitrary 32-byte values:
-
-```
-$ cd vendor/go-ethereum && go run \
-    ../../items/122/probe/check_beacon_root_gating.go
-
-[Case A / H1] Cancun + present (any 32-byte value)
-  PASS  ACCEPT 0xdeadbeef…  (no value validation at EL)
-  PASS  ACCEPT 0xff…ff       (arbitrary value)
-  PASS  ACCEPT all-zero hash (no minimum-value restriction)
-
-[Case B / H2] Cancun + absent → "header is missing beaconRoot"
-[Case C / H3] pre-Cancun + present → "invalid parentBeaconRoot"
-[Case D / N1.2] pre-Cancun + absent → ACCEPT
-
-[H1 explicit] core.ProcessBeaconBlockRoot accepts 4 arbitrary
-              32-byte values (0xdeadbeef…, 0xfeedface…, 0x00…00,
-              0xff…ff) without panic — confirms no EL value
-              validation, the value is opaque to EL
-
-[source absence]
-  besu's CancunPreExecutionProcessor.java:36-45 uses
-  .getParentBeaconBlockRoot().ifPresent(...) — silent skip
-  on absent (no else-arm)
-  nethermind's HeaderValidator lacks ValidateParentBeaconBlockRoot
-  — strict RLP decoder covers the gap
-
-Done. Checks: 10  Failures: 0
-```
-
-Notable structural witnesses:
-
-  * **Verbatim gate** of geth's header-validator block from
-    `consensus/beacon/consensus.go:254-272` (the
-    Cancun-specific portion). Geth strict bidirectional —
-    rejects "header is missing beaconRoot" at H2 and
-    "invalid parentBeaconRoot" at H3.
-  * **H1 anchor**: 3 different 32-byte values (deadbeef,
-    feedface-zero, zero-hash) all pass the gate. The EL
-    never validates the value's content — opaque, set by
-    CL. This locks in H1.
-  * **Cross-cut with #120 (system call)**: 4 different
-    32-byte values (deadbeef, feedface, all-zero, all-0xff)
-    are passed to `core.ProcessBeaconBlockRoot` against a
-    real `state.StateDB` with a STOP stub at
-    `params.BeaconRootsAddress` — all succeed without
-    panic. Confirms the system call accepts any 32-byte
-    value (the EL doesn't validate beacon root content).
-  * **Source-absence cross-references**:
-    - **Besu's permissive gap**: `.ifPresent(...)` skip in
-      `CancunPreExecutionProcessor.process` at
-      `CancunPreExecutionProcessor.java:36-45` — no
-      else-arm, silent EIP-4788 skip when
-      `parentBeaconBlockRoot` is absent. Different from
-      #121 (besu strict) and same as #108 (besu permissive).
-      Per-field implementation choice.
-    - **Nethermind's RLP-decoder coverage**: the consensus
-      validator lacks `ValidateParentBeaconBlockRoot`, but
-      the strict RLP decoder rejects 19-field Cancun
-      headers at decode time before the validator is
-      reached.
-    - **Engine API non-exploitability**:
-      `engine_newPayloadV3` takes `parentBeaconBlockRoot`
-      as a third parameter; receiving ELs reconstruct the
-      20-field header before hashing, so any proposer
-      omitting the field produces a `blockHash` mismatch
-      that fires before the fork-gating check.
-
-The probe drives live geth symbols:
-`core.ProcessBeaconBlockRoot`, `core.CanTransfer`,
-`core.Transfer`, `vm.NewEVM`, `vm.BlockContext`,
-`vm.Config`, `state.New`, `state.StateDB.SetCode`,
-`params.BeaconRootsAddress`, `params.MainnetChainConfig`,
-`tracing.CodeChangeUnspecified`. Drift in any of them at
-vendor bumps breaks the probe.
-
-Status promoted to `final`. The 5-vs-1 split persists at
-the source-absence level (besu permissive at all layers;
-nethermind strict via RLP decoder only); geth's strict
-bidirectional behavior is empirically witnessed
-end-to-end across all 4 corner cases plus cross-cut H1
-verification with the system-call path. Reachability
-remains `synthetic-state` — engine-API non-exploitability
-holds because `parentBeaconBlockRoot` is a third
-parameter to V3+ payloads that receiving ELs reconstruct
-into the header before hash verification.
-
-Cross-class observation: items #108, #121, #122 each
-produce a different strictness split:
-  * `requestsHash`: geth (H3-only), besu, ethrex (H3) permissive
-  * `withdrawalsRoot`: ethrex (H2) permissive
-  * `parentBeaconBlockRoot`: besu permissive at all layers
-  * Universally strict at consensus-validator: erigon, revm/reth.
-  * Universally strict in practice: + nethermind (RLP decoder
-    covers parentBeaconBlockRoot gap).
+In canonical CL → EL flow (`engine_newPayloadV3`+), `parentBeaconBlockRoot` is passed as a separate RPC parameter and reconstructed into the 20-field header by every EL before `blockHash` verification, so a malformed block omitting the field fails the hash check before fork-gating runs. The bug therefore cannot propagate through canonical Engine API traffic on mainnet and remains classified as `synthetic-state` (reachable via RLP block import / blockchain-test fixtures / custom synthetic blocks), where `besu`'s silent EIP-4788 skip produces state divergence on subsequent blocks.
