@@ -1,18 +1,19 @@
 ---
-status: final
+status: source-code-reviewed
 impact: custom-chain
-last_update: 2026-05-08
+last_update: 2026-12-14
 builds_on: []
 eips: [EIP-4788, EIP-2935, EIP-7002, EIP-7251]
 splits: [besu, erigon, ethrex, geth, nethermind]
-# main_md_summary: EIP-4788 system-call halt-on-revert: only reth strict-rejects per spec; geth/erigon/ethrex/nethermind tolerate; besu crashes
-go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v10.0.0-9-g274fb64411
-besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
-revm_version: bd898624
-erigon_version: v3.4.0-646-g2d73b3dcd5
-nethermind_version: 1.38.0-unstable-g1ce5d3101f
+# main_md_summary: EIP-4788 system-call halt-on-revert: remediated upstream — besu (processUnchecked) and reth (evm2) now accept BEACON_ROOTS_ADDRESS reverts/halts, aligning all 6 clients on tolerant acceptance
+remediated: true
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 86: EIP-4788 beacon-root system-call halt-handling divergence at Prague/Osaka
@@ -20,10 +21,11 @@ nethermind_version: 1.38.0-unstable-g1ce5d3101f
 ## Summary
 
 Six-client audit of the EIP-4788 parent-beacon-block-root
-system-call plumbing at the Prague/Osaka (Fusaka EL) target.
-EIP-4788 dispatches a system call from
-`SYSTEM_ADDRESS = 0xff...fe` to the beacon-roots contract at
-`0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02` on every
+system-call plumbing at the Prague/Osaka (Fusaka EL) target,
+re-verified against the **2026-12-13** client pins (where `reth`
+replaced `revm` with `alloy-rs/evm2` v1.0.0). EIP-4788 dispatches a
+system call from `SYSTEM_ADDRESS = 0xff...fe` to the beacon-roots
+contract at `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02` on every
 post-Cancun block, with `gas_limit = 30_000_000`, `value = 0`,
 `gas_price = 0`, and `calldata = header.parent_beacon_block_root`
 (32 bytes). The deployed contract bytecode is byte-identical
@@ -31,38 +33,55 @@ across all six clients (`3373fff...0500`) and encodes
 `HISTORY_BUFFER_LENGTH = 8191` directly via two `PUSH3 0x001fff`
 opcodes.
 
-Address, sender, gas-limit, calldata, gating, and ring-buffer
-constant identity all hold across the six clients. **The
-divergence is in halt-handling.** When the system call halts
-or reverts, clients fall into three behaviour groups:
+### Historical May 2026 divergence vs. 2026-12-13 remediation
 
-| Behaviour                                  | Clients                       | Code                                                                 |
-|--------------------------------------------|--------------------------------|----------------------------------------------------------------------|
-| **Tolerant — silently accept block**       | geth, erigon, ethrex          | result discarded / logged-and-continued / not inspected              |
-| **Strict — reject block**                  | reth (revm harness in `revme`)| reth's block-test harness fails on system-call halt                  |
-| **Crashes**                                | besu                           | `RuntimeException` from `SystemCallProcessor.process` uncaught       |
+In the **May 2026** audit (on `revm` / May 2026 client pins), address,
+sender, gas-limit, calldata, gating, and ring-buffer constant
+identity all held, while **halt/revert handling diverged** across
+three groups when `BEACON_ROOTS_ADDRESS` reverted or halted:
 
-Live reproduction with `fixture/test_4788_revert.json`
-(synthetic genesis where the beacon-root contract is replaced
-with a single-byte `REVERT` opcode) confirmed the 3-vs-2 split
-at 2026-05-02. Re-verified 2026-05-06 with current source: the
-behaviour is unchanged.
+| Behaviour (May 2026)                       | Clients (May 2026)             | 2026-12-13 status                                                                 |
+|--------------------------------------------|--------------------------------|-----------------------------------------------------------------------------------|
+| **Tolerant — accept block**                | geth, erigon, ethrex, nethermind | **Unchanged** (still tolerant: accept block, discard/warn on failure)             |
+| **Strict — reject block**                  | reth (`revm` / `revme`)        | **Remediated → Tolerant** (`evm2` exempts `BEACON_ROOTS_ADDRESS` & `HISTORY_STORAGE_ADDRESS`) |
+| **Crashes**                                | besu                           | **Remediated → Tolerant** (`CancunPreExecutionProcessor` now calls `processUnchecked`) |
 
-The deployed mainnet 4788 bytecode cannot halt or revert on a
-valid SYSTEM_ADDRESS call with 32-byte calldata (two SSTOREs
-worst-case cost ~44k gas, well below 30M; the `CALLER ==
-SYSTEM_ADDRESS` write branch is non-revertible by construction).
-So the divergence is **dormant on mainnet** but reachable on
-any **custom chain** that deploys a different 4788 contract,
-or via deliberately-crafted state-test fixtures. Not a mainnet
-fork risk today; a real consensus crack on devnets / forks /
-OP-Stack variants that modify 4788. Status `fuzzed`, impact
-`custom-chain`. Osaka introduces no change to the plumbing.
+Live reproduction in May 2026 with `items/086/fixture/test_4788_revert.json`
+(synthetic genesis where the beacon-root contract is replaced with a
+single-byte `REVERT` opcode) confirmed the three-way split at
+2026-05-02 / 2026-05-08.
+
+**On the 2026-12-13 pins, the divergence is completely remediated
+upstream (0 active splitters remain):**
+
+- **besu** replaced `processor.process(...)` (which threw an uncaught
+  `RuntimeException` on revert/halt) with `processor.processUnchecked(...)`
+  in `CancunPreExecutionProcessor.java:49-51` (`// EIP-4788: a missing
+  or failing beacon roots contract does not invalidate the block`).
+- **reth / evm2** replaced `revm` with `alloy-rs/evm2` v1.0.0. In
+  `vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:459-462`,
+  `execute_system_call` now explicitly accepts reverts and halts for
+  `BEACON_ROOTS_ADDRESS` and `HISTORY_STORAGE_ADDRESS`, and `reth`'s
+  `system_call_failures_follow_contract_policy` test
+  (`vendor/reth/crates/ethereum/evm/src/execution.rs:480-519`) asserts
+  that `BEACON_ROOTS_ADDRESS` with `REVERT` or `INVALID` succeeds
+  (`result.unwrap()`). *(The standalone `evm2` EEST fixture runner in
+  `vendor/evm2/crates/eest/src/execute.rs:502` still asserts
+  `executed.result().is_success()`, but `reth` block execution does not
+  use that crate.)*
+- **geth, erigon, ethrex, and nethermind** remain tolerant on
+  `BEACON_ROOTS_ADDRESS` revert, OOG/halt, and empty/missing code.
+
+All six clients now agree on tolerant acceptance when
+`BEACON_ROOTS_ADDRESS` reverts, OOGs, or has empty code. Historical
+`impact: custom-chain` and `splits: [besu, erigon, ethrex, geth, nethermind]`
+are retained in front matter with `remediated: true`.
 
 ## Question
 
 For the EIP-4788 beacon-roots system call at the Fusaka EL
-fork target, do all six clients agree on:
+fork target (and re-verified on the 2026-12-13 pins), do all six
+clients agree on:
 
   1. Bytecode identity: the byte-identical deployed runtime
      code at `0x000F3df...02`?
@@ -74,9 +93,9 @@ fork target, do all six clients agree on:
      or padding?
   6. Gate identity: invoke iff (post-Cancun) AND (non-genesis)
      AND (parent_beacon_block_root present)?
-  7. Halt/revert handling: when the system call halts/reverts,
-     what happens — silently ignore, log-and-continue, or fail
-     the block?
+  7. Halt/revert/OOG/empty-code handling: when the system call
+     reverts, OOGs/halts, or targets empty/missing code, what happens
+     — silently ignore, log-and-continue, fail the block, or crash?
   8. Ring-buffer constant identity: `HISTORY_BUFFER_LENGTH = 8191`
      encoded only in the deployed bytecode (not as a separate
      client-side constant that could drift)?
@@ -89,11 +108,12 @@ fork target, do all six clients agree on:
 - **H1.** Bytecode identity holds.
 - **H2-H6.** Address, sender, gas-limit, calldata, and gate
   identity all hold.
-- **H7.** Halt/revert handling **diverges** across three
-  groups: tolerant (geth/erigon/ethrex), strict-reject
-  (reth/revm harness in revme), and crash (besu). Live
-  reproduction with a synthetic REVERT-bytecode fixture
-  confirmed this.
+- **H7.** *(Historical May 2026)* Halt/revert handling **diverged**
+  across three groups: tolerant (geth/erigon/ethrex/nethermind),
+  strict-reject (reth/revm harness), and crash (besu). *(2026-12-13
+  re-verification)* Both `besu` and `reth` (`evm2`) moved to tolerant
+  handling, resolving H7 across all six clients for revert, OOG/halt,
+  and empty/missing code.
 - **H8.** `HISTORY_BUFFER_LENGTH = 8191` is encoded in
   bytecode in five clients; nethermind ALSO encodes it in
   C# constants (`HistoryBufferLength = 8191` in the
@@ -106,62 +126,92 @@ fork target, do all six clients agree on:
 ### geth
 
 geth's beacon-roots system call lives in
-`core/state_processor.go:245-269`:
+`vendor/go-ethereum/core/state_processor.go:399-431`, invoked from
+`PreExecution` at `:186-189`:
 
 ```go
-// ProcessBeaconBlockRoot applies the EIP-4788 system call to the beacon block root
-// contract. This method is exported to be used in tests.
-func ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM) {
-    if tracer := evm.Config.Tracer; tracer != nil {
-        onSystemCallStart(tracer, evm.GetVMContext())
-        if tracer.OnSystemCallEnd != nil {
-            defer tracer.OnSystemCallEnd()
-        }
-    }
-    msg := &Message{
-        From:      params.SystemAddress,
-        GasLimit:  30_000_000,
-        GasPrice:  common.Big0,
-        GasFeeCap: common.Big0,
-        GasTipCap: common.Big0,
-        To:        &params.BeaconRootsAddress,
-        Data:      beaconRoot[:],
-    }
-    evm.SetTxContext(NewEVMTxContext(msg))
-    evm.StateDB.AddAddressToAccessList(params.BeaconRootsAddress)
-    _, _, _ = evm.Call(msg.From, *msg.To, msg.Data, vm.NewGasBudget(30_000_000), common.U2560)
-    if evm.StateDB.AccessEvents() != nil {
-        evm.StateDB.AccessEvents().Merge(evm.AccessEvents)
-    }
-    evm.StateDB.Finalise(true)
+// PreExecution (vendor/go-ethereum/core/state_processor.go:186-189)
+// EIP-4788
+if beaconRoot != nil {
+	ProcessBeaconBlockRoot(*beaconRoot, evm, blockAccessList)
+}
+
+// ProcessBeaconBlockRoot (vendor/go-ethereum/core/state_processor.go:399-431)
+func ProcessBeaconBlockRoot(beaconRoot common.Hash, evm *vm.EVM, blockAccessList *bal.ConstructionBlockAccessList) {
+	if tracer := evm.Config.Tracer; tracer != nil {
+		onSystemCallStart(tracer, evm.GetVMContext())
+		if tracer.OnSystemCallEnd != nil {
+			defer tracer.OnSystemCallEnd()
+		}
+	}
+	gasLimit, gasBudget := systemCallGasBudget(evm)
+	msg := &Message{
+		From:      params.SystemAddress,
+		GasLimit:  gasLimit,
+		GasPrice:  uint256.NewInt(0),
+		GasFeeCap: uint256.NewInt(0),
+		GasTipCap: uint256.NewInt(0),
+		To:        &params.BeaconRootsAddress,
+		Data:      beaconRoot[:],
+	}
+	evm.SetTxContext(NewEVMTxContext(msg))
+	evm.StateDB.Prepare(evm.GetRules(), common.Address{}, common.Address{}, nil, nil, nil)
+	evm.StateDB.SetTxContext(common.Hash{}, 0, 0)
+	evm.StateDB.AddAddressToAccessList(params.BeaconRootsAddress)
+
+	// Apply pending delegations only on success. In theory, the system
+	// contracts are not expected to run SETSELFDELEGATE at all.
+	_, _, err := evm.Call(msg.From, *msg.To, msg.Data, gasBudget, common.U2560)
+	if err == nil {
+		evm.StateDB.ApplyPendingDelegations()
+	}
+	accessList := evm.StateDB.Finalise(evm.GetRules())
+	if evm.GetRules().IsAmsterdam {
+		blockAccessList.Merge(accessList)
+	}
 }
 ```
 
-**The result of `evm.Call` is silently discarded** via `_, _, _ = evm.Call(...)`.
-This is intentional — contrast with `ProcessParentBlockHash`
-(EIP-2935) at `:271-299` which `panic(err)` on error.
+`systemCallGasBudget` (`:383-395`) sets `gasLimit = 30_000_000` with
+zero state-gas budget pre-Amsterdam (Cancun/Prague/Osaka), and adds
+`SystemMaxSStoresPerCall * CostPerStateByte * StorageCreationSize`
+under EIP-8037 (Amsterdam+).
 
-Constants at `params/protocol_params.go:211-212`:
+**The error from `evm.Call` is still ignored** at `:423-426` (only
+skipping `ApplyPendingDelegations()` when `err != nil`, and
+`ProcessBeaconBlockRoot` has no error return). Inside `evm.Call`
+(`vendor/go-ethereum/core/vm/evm.go:296-333`):
+
+- **Revert / OOG / halt**: `err != nil` causes
+  `evm.StateDB.RevertToSnapshot(snapshot)` (`:329-332`);
+  `ProcessBeaconBlockRoot` returns normally and the block is accepted.
+- **Empty / missing code**: if `!evm.StateDB.Exist(addr)` and
+  `IsEIP158 && value.IsZero()` (`:296-300`), `evm.Call` returns
+  `nil, gas, nil` without creating an account; if the account exists
+  with `len(code) == 0` (`:315-316`), `evm.Call` returns `ret, err = nil, nil`.
+  Block is accepted.
+
+Constants at `vendor/go-ethereum/params/protocol_params.go:249-253`:
 
 ```go
+SystemAddress      = common.HexToAddress("0xfffffffffffffffffffffffffffffffffffffffe")
 BeaconRootsAddress = common.HexToAddress("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02")
 BeaconRootsCode    = common.FromHex("3373fffffffffffffffffffffffffffffffffffffffe14604d57602036146024575f5ffd5b5f35801560495762001fff810690815414603c575f5ffd5b62001fff01545f5260205ff35b5f5ffd5b62001fff42064281555f359062001fff015500")
 ```
 
-`params.SystemAddress = 0xff...fe`.
-
-Halt-handling: **silent — the block continues regardless of what
-the system call returned**. The fixture probe (REVERT bytecode
-at the contract address) is accepted by geth as a valid block.
+2026-12-13 behaviour: **tolerant** on revert, OOG/halt, and empty code.
 
 ### besu
 
-besu's beacon-roots system call dispatches via
-`CancunPreExecutionProcessor.process` →
-`SystemCallProcessor.process`. `CancunPreExecutionProcessor.java`:
+In May 2026, `CancunPreExecutionProcessor` called
+`processor.process(...)`, which only caught
+`SystemCallNoCodeAtAddressException` and let `RuntimeException`
+escape on revert/halt, failing the block / crashing `evmtool`.
+
+On the 2026-12-13 pin, **besu has fixed this**.
+`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/blockhash/CancunPreExecutionProcessor.java:28-58`:
 
 ```java
-// CancunPreExecutionProcessor.java:33-65
 public class CancunPreExecutionProcessor extends FrontierPreExecutionProcessor {
   Address BEACON_ROOTS_ADDRESS =
       Address.fromHexString("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02");
@@ -183,251 +233,277 @@ public class CancunPreExecutionProcessor extends FrontierPreExecutionProcessor {
       final Optional<AccessLocationTracker> accessLocationTracker) {
     SystemCallProcessor processor =
         new SystemCallProcessor(context.getProtocolSpec().getTransactionProcessor());
-    try {
-      processor.process(BEACON_ROOTS_ADDRESS, context, beaconRootsAddress, accessLocationTracker);
-    } catch (SystemCallNoCodeAtAddressException e) {
-      // According to EIP-4788, fail silently if no code exists
-      LOG.warn("Invalid system call address: {}", BEACON_ROOTS_ADDRESS);
-    }
+    // EIP-4788: a missing or failing beacon roots contract does not invalidate the block
+    processor.processUnchecked(
+        BEACON_ROOTS_ADDRESS, context, beaconRootsAddress, accessLocationTracker);
   }
 }
 ```
 
-**Only `SystemCallNoCodeAtAddressException` is caught.** Any
-other exception — including `RuntimeException` from
-`SystemCallProcessor.process` on halt/revert — propagates up
-and **fails the block** (or crashes the harness, as observed
-in the fixture).
-
-`SystemCallProcessor.java:106-123`:
+`SystemCallProcessor.processUnchecked` and `execute` in
+`vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/systemcall/SystemCallProcessor.java:123-198`:
 
 ```java
-if (frame.getState() == MessageFrame.State.COMPLETED_SUCCESS) {
-    systemCallUpdater.commit();
-    blockUpdater.commit();
-    return frame.getOutputData();
-}
-
-// The call must execute to completion
-LOG.error(
-    "System call did not execute to completion - haltReason: {}, address: {}, frame state: {}",
-    frame.getExceptionalHaltReason().orElse(ExceptionalHaltReason.NONE),
-    callAddress,
-    frame.getState());
-String errorMessage =
-    frame
-        .getExceptionalHaltReason()
-        .map(haltReason -> "System call halted: " + haltReason.getDescription())
-        .orElse("System call did not execute to completion");
-throw new RuntimeException(errorMessage);
+  public void processUnchecked(
+      final Address callAddress,
+      final BlockProcessingContext context,
+      final Bytes inputData,
+      final Optional<AccessLocationTracker> accessLocationTracker) {
+    execute(callAddress, context, inputData, accessLocationTracker)
+        .ifPresentOrElse(
+            frame -> {
+              if (frame.getState() != MessageFrame.State.COMPLETED_SUCCESS) {
+                LOG.warn(
+                    "System call failed - haltReason: {}, address: {}",
+                    frame.getExceptionalHaltReason().orElse(ExceptionalHaltReason.NONE),
+                    callAddress);
+              }
+            },
+            () -> LOG.warn("Invalid system call, no code at address {}", callAddress));
+  }
 ```
 
-Any frame state other than `COMPLETED_SUCCESS` → throw
-`RuntimeException`. Combined with the narrow catch in
-`CancunPreExecutionProcessor`, this means halt/revert escapes
-the system-call frame and **terminates block processing**.
+Inside `execute(...)` (`:146-198`):
+- **Empty / missing code**: `maybeContract == null || maybeContract.getCode().isEmpty()`
+  (`:160-163`) returns `Optional.empty()`, `processUnchecked` logs
+  `LOG.warn`, and no exception is thrown.
+- **Revert / OOG / halt**: `frame.getState()` is `REVERT` or
+  `EXCEPTIONAL_HALT`, so `execute` skips `systemCallUpdater.commit(); blockUpdater.commit();`
+  (`:193-196`), `processUnchecked` logs `LOG.warn`, and returns normally.
 
-In the live `test_4788_revert.json` reproduction, besu's
-`evmtool block-test` runner crashes on the uncaught
-`RuntimeException` propagating through `AbstractBlockProcessor`.
+Constants: `SYSTEM_CALL_GAS_LIMIT = 30_000_000L` (`:55`),
+`SYSTEM_ADDRESS = 0xff...fe` (`:65-66`). Note that `PraguePreExecutionProcessor`
+(`PraguePreExecutionProcessor.java:32-66`) extends
+`CancunPreExecutionProcessor` (`super.process(...)`) and likewise uses
+`processUnchecked` for EIP-2935.
+
+2026-12-13 behaviour: **tolerant** on revert, OOG/halt, and empty code
+(remediated from May 2026 crash/reject).
 
 ### erigon
 
 erigon's beacon-roots system call lives in
-`execution/protocol/misc/eip4788.go:27-40`:
+`vendor/erigon/execution/protocol/misc/eip4788.go:27-42`, invoked from
+`Merge.Initialize` in
+`vendor/erigon/execution/protocol/rules/merge/merge.go:473-477`:
 
 ```go
-func ApplyBeaconRootEip4788(parentBeaconBlockRoot *common.Hash, syscall rules.SystemCall, tracer *tracing.Hooks) {
-    if tracer != nil && tracer.OnSystemCallStart != nil {
-        tracer.OnSystemCallStart()
-    }
+// vendor/erigon/execution/protocol/rules/merge/merge.go:473-477
+	if config.IsCancun(header.Time) && header.ParentBeaconBlockRoot != nil {
+		misc.ApplyBeaconRootEip4788(header.ParentBeaconBlockRoot, func(addr accounts.Address, data []byte) ([]byte, error) {
+			return syscall(addr, data, state, header, false /* constCall */)
+		}, tracer, vmContext)
+	}
 
-    if tracer != nil && tracer.OnSystemCallEnd != nil {
-        defer tracer.OnSystemCallEnd()
-    }
+// vendor/erigon/execution/protocol/misc/eip4788.go:27-42
+func ApplyBeaconRootEip4788(
+	parentBeaconBlockRoot *common.Hash,
+	syscall rules.SystemCall,
+	tracer *tracing.Hooks,
+	vmctx *tracing.VMContext,
+) {
+	tracer.EmitSystemCallStart(vmctx)
+	if tracer != nil && tracer.OnSystemCallEnd != nil {
+		defer tracer.OnSystemCallEnd()
+	}
 
-    _, err := syscall(params.BeaconRootsAddress, parentBeaconBlockRoot.Bytes())
-    if err != nil {
-        log.Warn("Failed to call beacon roots contract", "err", err)
-    }
+	_, err := syscall(params.BeaconRootsAddress, parentBeaconBlockRoot[:])
+	if err != nil {
+		log.Warn("Failed to call beacon roots contract", "err", err)
+	}
 }
 ```
 
-**Result captured but only logged on error — block continues.**
-The `_` for the return-value bytes is discarded; only `err`
-is checked, and the only response is `log.Warn`.
+The underlying `SysCallContract` / `sysCallContract` in
+`vendor/erigon/execution/protocol/block_exec.go:248-323` uses
+`SysCallGasLimit = uint64(30_000_000)` (`:52`; plus Amsterdam EIP-8037
+state-gas reservoir `params.StateGasSystemMaxSstores` at `:302-306`),
+`params.SystemAddress`, `value = 0`, `isFree = true`, and invokes
+`evm.Call(...)` (`vendor/erigon/execution/vm/evm.go:292`).
 
-Constants at `execution/protocol/params/protocol.go:235`:
+- **Revert / OOG / halt**: `evm.Call` reverts its snapshot on error and
+  returns `err != nil`; `ApplyBeaconRootEip4788` logs `log.Warn` and
+  returns nothing (`Merge.Initialize` returns `nil`), so the block is
+  accepted.
+- **Empty / missing code**: `evm.Call` returns `err == nil` with empty
+  output and no state change; block is accepted.
 
-```go
-var BeaconRootsAddress = accounts.InternAddress(common.HexToAddress("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02"))
-```
+Constants at `vendor/erigon/execution/protocol/params/protocol.go:273-276`:
+`SystemAddress = 0xff...fe`, `BeaconRootsAddress = 0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`.
 
-Halt-handling: **tolerant (logs warning, continues)**. Fixture
-probe is accepted by erigon as a valid block.
+2026-12-13 behaviour: **tolerant** (logs warning, continues) on revert,
+OOG/halt, and empty code.
 
-### revm
+### evm2
 
-revm provides only the primitive
-`crates/handler/src/system_call.rs:41-69`:
+`reth` replaced `revm` with `alloy-rs/evm2` v1.0.0; `reth`'s
+`EthBlockExecutor` (`vendor/reth/crates/ethereum/evm/src/executor.rs:61,173-175`)
+delegates `apply_pre_execution_changes` directly to
+`evm2::block::ethereum::EthBlockExecutor`, which invokes
+`pre_execution_system_call_state_changes` in
+`vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:261-308`:
 
 ```rust
-/// The system address used for system calls.
-pub const SYSTEM_ADDRESS: Address = address!("0xfffffffffffffffffffffffffffffffffffffffe");
+// vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:272-294
+    if spec_id.enables(SpecId::CANCUN) {
+        let parent_beacon_block_root = system_calls
+            .parent_beacon_block_root
+            .ok_or(BlockValidationError::MissingParentBeaconBlockRoot)?;
 
-pub trait SystemCallTx: Sized {
-    fn new_system_tx(system_contract_address: Address, data: Bytes) -> Self {
-        Self::new_system_tx_with_caller(SYSTEM_ADDRESS, system_contract_address, data)
+        if block_number == 0 {
+            if !parent_beacon_block_root.is_zero() {
+                return Err(BlockValidationError::CancunGenesisParentBeaconBlockRootNotZero {
+                    parent_beacon_block_root,
+                }
+                .into());
+            }
+        } else {
+            let _ = execute_system_call(
+                evm,
+                block_state,
+                stream_state,
+                on_state_update,
+                BEACON_ROOTS_ADDRESS,
+                parent_beacon_block_root.0.into(),
+            )?;
+        }
     }
-    // ...
-}
+```
 
-impl SystemCallTx for TxEnv {
-    fn new_system_tx_with_caller(
-        caller: Address,
-        system_contract_address: Address,
-        data: Bytes,
-    ) -> Self {
-        TxEnv::builder()
-            .caller(caller)
-            .data(data)
-            .kind(TxKind::Call(system_contract_address))
-            .gas_limit(30_000_000)
-            .build()
-            .unwrap()
+And `execute_system_call` (`:450-480`) now explicitly exempts
+`BEACON_ROOTS_ADDRESS` and `HISTORY_STORAGE_ADDRESS` from
+failure-on-revert/halt:
+
+```rust
+// vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:450-480
+fn execute_system_call<T: EvmTypes>(
+    evm: &mut Evm<'_, T>,
+    block_state: &mut BlockState,
+    stream_state: bool,
+    on_state_update: &mut impl FnMut(StateUpdate),
+    address: Address,
+    data: Bytes,
+) -> Result<TxResult<T>, BlockExecutionError> {
+    let executed = evm.system_call(SystemTx::new(address, data)).map_err(map_handler_error)?;
+    // History and beacon-root calls accept reverts and halts, unlike request-producing calls.
+    if !executed.result().is_success()
+        && !matches!(address, BEACON_ROOTS_ADDRESS | HISTORY_STORAGE_ADDRESS)
+    {
+        let reason = executed.result().stop;
+        let _ = executed.discard();
+        return Err(/* ... */);
     }
+    let outcome = executed.detach();
+    Ok(commit_detached_transaction(evm, block_state, stream_state, on_state_update, outcome))
 }
 ```
 
-The doc comment at line 1-21 spells out the harness contract:
-the EIP-4788 system call must be performed via
-`evm.system_call(beacon_contract, beacon_root)`. The harness
-(reth or revme) decides what to do with the result.
+In `vendor/evm2/crates/evm2/src/evm/system.rs:29-41, 124-200`,
+`SystemTx::new` sets `caller = SYSTEM_ADDRESS` (`0xff...fe`) and
+`gas_limit = SYSTEM_CALL_GAS_LIMIT` (`30_000_000`); `execute_system_call`
+calls `self.state.prewarm(&system_contract_address)` (`:152`) and seeds
+the EIP-8037 reservoir only when `EvmFeatures::EIP8037` is active (`:164-168`).
 
-`reth`'s harness is **strict** — it rejects blocks where the
-system call halts or reverts. `revme`'s `block-test` runner
-similarly rejects (confirmed in the fixture reproduction).
+- **Revert / OOG / halt**: `Evm::system_call` catches EVM reverts and
+  exceptional halts (`InstrStop::OutOfGas`, `InvalidOpcode`, `Revert`),
+  rolls back the frame changes, and returns `Ok(ExecutedTx)` with
+  `result().is_success() == false`. `execute_system_call` skips the
+  error branch for `BEACON_ROOTS_ADDRESS`, detaches the empty state
+  delta, and accepts the block. This is explicitly verified in `reth`'s
+  unit test `system_call_failures_follow_contract_policy`
+  (`vendor/reth/crates/ethereum/evm/src/execution.rs:480-519`), which
+  deploys `REVERT` (`[PUSH0, PUSH0, REVERT]`) and `INVALID` at
+  `BEACON_ROOTS_ADDRESS` and asserts `result.unwrap()` (whereas
+  `WITHDRAWAL_REQUEST_ADDRESS` and `CONSOLIDATION_REQUEST_ADDRESS`
+  assert `result.unwrap_err()`).
+- **Empty / missing code**: `prepare_initial_frame`
+  (`vendor/evm2/crates/evm2/src/ethereum/mod.rs:587-592`) loads empty
+  bytecode without creating a missing non-value account, and
+  `execute_initial_frame` completes with `is_success() == true` and no
+  state changes; block is accepted.
 
-This places revm/reth in the strict group alongside besu's
-behaviour-equivalent strictness, but without the
-crash-on-uncaught-exception failure mode (revm's strictness is
-explicit reject, not propagated panic).
+*(Note: `vendor/evm2/crates/eest/src/execute.rs:495-504` — a standalone
+EEST fixture-execution harness crate inside `evm2` — still has
+`assert!(executed.result().is_success(), "pre-block system call failed: {address}");`,
+which is a test-runner assertion and is not used by `reth`.)*
+
+2026-12-13 behaviour: **tolerant** on revert, OOG/halt, and empty code
+(remediated from May 2026 `revm` strict-reject).
 
 ### ethrex
 
 ethrex's beacon-roots system call lives in
-`crates/vm/backends/levm/mod.rs:2129-2156`:
+`vendor/ethrex/crates/vm/backends/levm/mod.rs:19258-19284`, invoked from
+`prepare_block` at `:19531-19533`:
 
 ```rust
-// SYSTEM CONTRACTS
-pub fn beacon_root_contract_call(
-    block_header: &BlockHeader,
-    db: &mut GeneralizedDatabase,
-    vm_type: VMType,
-    crypto: &dyn Crypto,
-) -> Result<(), EvmError> {
-    if let VMType::L2(_) = vm_type {
-        return Err(EvmError::InvalidEVM(
-            "beacon_root_contract_call should not be called for L2 VM".to_string(),
-        ));
+// prepare_block (vendor/ethrex/crates/vm/backends/levm/mod.rs:19531-19533)
+        if block_header.parent_beacon_block_root.is_some() && fork >= Fork::Cancun {
+            Self::beacon_root_contract_call(block_header, db, vm_type, crypto)?;
+        }
+
+// beacon_root_contract_call (vendor/ethrex/crates/vm/backends/levm/mod.rs:19258-19284)
+    pub fn beacon_root_contract_call(
+        block_header: &BlockHeader,
+        db: &mut GeneralizedDatabase,
+        vm_type: VMType,
+        crypto: &dyn Crypto,
+    ) -> Result<(), EvmError> {
+        if let VMType::L2(_) = vm_type {
+            return Err(EvmError::InvalidEVM(
+                "beacon_root_contract_call should not be called for L2 VM".to_string(),
+            ));
+        }
+
+        let beacon_root = block_header.parent_beacon_block_root.ok_or_else(|| {
+            EvmError::Header("parent_beacon_block_root field is missing".to_string())
+        })?;
+
+        generic_system_contract_levm(
+            block_header,
+            Bytes::copy_from_slice(beacon_root.as_bytes()),
+            db,
+            BEACON_ROOTS_ADDRESS.address,
+            SYSTEM_ADDRESS,
+            vm_type,
+            crypto,
+        )?;
+        Ok(())
     }
-
-    let beacon_root = block_header.parent_beacon_block_root.ok_or_else(|| {
-        EvmError::Header("parent_beacon_block_root field is missing".to_string())
-    })?;
-
-    generic_system_contract_levm(
-        block_header,
-        Bytes::copy_from_slice(beacon_root.as_bytes()),
-        db,
-        BEACON_ROOTS_ADDRESS.address,
-        SYSTEM_ADDRESS,
-        vm_type,
-        crypto,
-    )?;
-    Ok(())
-}
 ```
 
-The result of `generic_system_contract_levm(...)` is
-**discarded via `?`** — only `EvmError` propagates;
-`report.result` is never inspected.
+In `generic_system_contract_levm` (`:19543-19644`):
+- `gas_limit` is `SYS_CALL_GAS_LIMIT = 30_000_000`
+  (`vendor/ethrex/crates/vm/levm/src/constants.rs:21`), with intrinsic
+  gas zeroed for `is_system_call: true`.
+- The empty-code rejection guard at `:19604-19613` checks
+  `PRAGUE_SYSTEM_CONTRACTS` (`WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS`,
+  `CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS`) and
+  `AMSTERDAM_REQUEST_PREDEPLOYS` (`vendor/ethrex/crates/vm/system_contracts.rs:91-102`).
+  `BEACON_ROOTS_ADDRESS` is **not** in either list.
+- `beacon_root_contract_call` discards the returned `ExecutionReport`
+  via `?; Ok(())`, in deliberate contrast to `read_withdrawal_requests`
+  (`:19369-19375`) and `dequeue_consolidation_requests` (`:19400-19406`),
+  which match `TxResult::Revert` and return `Err(EvmError::SystemContractCallFailed(...))`.
+- **Revert / OOG / halt**: `VM::execute()` (`vendor/ethrex/crates/vm/levm/src/vm.rs:3804, 4209, 4224, 6163-6189`)
+  returns `Ok(ExecutionReport { result: TxResult::Revert(...), ... })`
+  on `REVERT`, `OutOfGas`, and exceptional halts; `beacon_root_contract_call`
+  ignores `report.result` and returns `Ok(())`.
+- **Empty / missing code**: `VM::execute()` takes `is_simple_transfer_fast_path()`
+  (`:2650-2670`) with `TxResult::Success` and no state changes; block is accepted.
 
-Contrast with ethrex's EIP-7002 withdrawal-requests handler at
-the same file (`mod.rs:2181-2209`):
-
-```rust
-pub(crate) fn read_withdrawal_requests(...) -> Result<ExecutionReport, EvmError> {
-    // ...
-    let report = generic_system_contract_levm(...)?;
-
-    match report.result {
-        TxResult::Success => Ok(report),
-        // EIP-7002 specifies that a failed system call invalidates the entire block.
-        TxResult::Revert(vm_error) => Err(EvmError::SystemContractCallFailed(format!(
-            "REVERT when reading withdrawal requests with error: {vm_error:?}. According to EIP-7002, the revert of this system call invalidates the block.",
-        ))),
-    }
-}
-```
-
-The 7002 path explicitly inspects `report.result` and rejects
-on `Revert`. The 4788 path does NOT — confirming the
-intentional spec interpretation that EIP-4788 is tolerant of
-revert while EIP-7002 / EIP-7251 are not.
-
-Halt-handling for 4788: **tolerant (result not inspected)**.
-Fixture probe is accepted by ethrex as a valid block.
+2026-12-13 behaviour: **tolerant** (result not inspected) on revert,
+OOG/halt, and empty code.
 
 ### nethermind
 
 nethermind's beacon-roots system call lives in
-`Nethermind.Blockchain/BeaconBlockRoot/BeaconBlockRootHandler.cs`:
+`vendor/nethermind/src/Nethermind/Nethermind.Blockchain/BeaconBlockRoot/BeaconBlockRootHandler.cs:14-86`,
+invoked from `BlockProcessor.ApplyPreExecutionChanges`
+(`vendor/nethermind/src/Nethermind/Nethermind.Consensus/Processing/BlockProcessor.cs:254`):
 
 ```csharp
-public class BeaconBlockRootHandler(ITransactionProcessor processor, IWorldState stateProvider) : IBeaconBlockRootHandler
-{
-    private const long GasLimit = 30_000_000L;
-
-    AccessList? IHasAccessList.GetAccessList(Block block, IReleaseSpec spec)
-        => BeaconRootsAccessList(block, spec, includeStorageCells: true).accessList;
-
-    public (Address? toAddress, AccessList? accessList) BeaconRootsAccessList(Block block, IReleaseSpec spec, bool includeStorageCells = false)
-    {
-        const int HistoryBufferLength = 8191;
-
-        BlockHeader? header = block.Header;
-        bool canInsertBeaconRoot = spec.IsBeaconBlockRootAvailable
-                                  && !header.IsGenesis
-                                  && header.ParentBeaconBlockRoot is not null;
-
-        Address? eip4788ContractAddress = canInsertBeaconRoot ?
-            spec.Eip4788ContractAddress ?? Eip4788Constants.BeaconRootsAddress :
-            null;
-
-        if (eip4788ContractAddress is null || !stateProvider.AccountExists(eip4788ContractAddress))
-        {
-            return (null, null);
-        }
-
-        AccessList.Builder builder = new AccessList.Builder()
-            .AddAddress(eip4788ContractAddress);
-
-        if (includeStorageCells)
-        {
-            // https://eips.ethereum.org/EIPS/eip-4788
-            // Set the storage value at header.timestamp % HISTORY_BUFFER_LENGTH to be header.timestamp
-            ulong slotIndex = header.Timestamp % HistoryBufferLength;
-            UInt256 slot256 = slotIndex;
-            builder.AddStorage(in slot256);
-            // Set the storage value at header.timestamp % HISTORY_BUFFER_LENGTH + HISTORY_BUFFER_LENGTH to be calldata[0:32]
-            slot256 = slotIndex + HistoryBufferLength;
-            builder.AddStorage(in slot256);
-        }
-
-        return (eip4788ContractAddress, builder.Build());
-    }
-
+// BeaconBlockRootHandler.cs:63-82
     public void StoreBeaconRoot(Block block, IReleaseSpec spec, ITxTracer tracer)
     {
         (Address? toAddress, AccessList? accessList) = BeaconRootsAccessList(block, spec, includeStorageCells: false);
@@ -435,329 +511,183 @@ public class BeaconBlockRootHandler(ITransactionProcessor processor, IWorldState
         if (toAddress is not null)
         {
             BlockHeader? header = block.Header;
-            Transaction transaction = new()
-            {
-                Value = UInt256.Zero,
-                Data = header.ParentBeaconBlockRoot.Bytes.ToArray(),
-                To = toAddress,
-                SenderAddress = Address.SystemUser,
-                GasLimit = GasLimit,
-                GasPrice = UInt256.Zero,
-                AccessList = accessList
-            };
-
-            transaction.Hash = transaction.CalculateHash();
+            // EIP-8037 adds a state reservoir without reducing the 30M execution budget.
+            // Retain the pre-fork intrinsic charge to avoid changing pre-Amsterdam consensus behavior.
+            Transaction transaction = spec.IsEip8037Enabled
+                ? new SystemCall { GasLimit = Eip8037Constants.SystemCallGasLimit }
+                : new Transaction { GasLimit = LegacyGasLimit };
+            transaction.Data = header.ParentBeaconBlockRoot.Bytes.ToArray();
+            transaction.To = toAddress;
+            transaction.SenderAddress = Address.SystemUser;
+            transaction.AccessList = accessList;
 
             processor.Execute(transaction, tracer);
         }
     }
-}
 ```
 
-`processor.Execute(transaction, tracer)` is invoked but its
-return value is **not inspected**. Halt/revert in the system
-call typically results in the underlying ITransactionProcessor
-returning a non-success state, but `StoreBeaconRoot` ignores
-the return path.
+Key properties verified on the 2026-12-13 pin:
+1. `processor.Execute(transaction, tracer)` (`SystemTransactionProcessor`
+   in `vendor/nethermind/src/Nethermind/Nethermind.Evm/TransactionProcessing/SystemTransactionProcessor.cs:59-67`)
+   returns a `TransactionResult` that `StoreBeaconRoot` **does not inspect**.
+   - **Revert / OOG / halt**: `ExecuteEvmCall` rolls back state changes
+     and `FinalizeTransaction` returns `TransactionResult.Ok`; no
+     exception is thrown and block processing continues.
+   - **Empty / missing code**: `BeaconRootsAccessList` (`:36-39`)
+     returns `(null, null)` if `!stateProvider.AccountExists(eip4788ContractAddress)`,
+     skipping `processor.Execute` entirely; if the account exists with
+     empty code, `TransactionProcessorBase` routes through
+     `ExecuteSimpleTransfer` (`TransactionProcessor.cs:362-365`) with
+     zero value (no-op). Block is accepted in both cases.
+2. `HistoryBufferLength = 8191` (`BeaconBlockRootHandler.cs:25`)
+   matches the bytecode's `62001fff` constant, and
+   `Eip4788Constants.BeaconRootsAddress` (`Nethermind.Core/Eip4788Constants.cs:19`)
+   matches `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`.
 
-Two notable nethermind specifics:
-
-1. **`HistoryBufferLength = 8191`** is replicated as a C# constant
-   at line 24, used to compute access-list slot keys
-   (`slotIndex = timestamp % HistoryBufferLength`,
-   `slotIndex + HistoryBufferLength`). If this constant ever
-   drifted from the bytecode-encoded `8191`, nethermind's
-   access list would under-cover storage slots, producing a
-   gas-accounting fork. Inspected: matches bytecode (verified
-   via the `62001fff` PUSH3 opcodes in the canonical
-   bytecode).
-2. **Account-existence gate** at line 35:
-   `if (eip4788ContractAddress is null || !stateProvider.AccountExists(eip4788ContractAddress))`
-   short-circuits to `(null, null)`. If the account doesn't
-   exist, no system call is attempted. Different from besu's
-   `SystemCallNoCodeAtAddressException` path (which fires when
-   the account exists but has empty code) — nethermind's
-   account-exists check is structurally upstream.
-
-Halt-handling: **tolerant by omission** — `processor.Execute`
-return value not inspected. Fixture probe is accepted.
+2026-12-13 behaviour: **tolerant** (return value ignored) on revert,
+OOG/halt, and empty/missing code.
 
 ## Cross-reference table
 
-Hypotheses on rows; clients on columns. Cell shows the verified-equivalent finding.
+Hypotheses on rows; clients on columns (verified on 2026-12-13 pins).
 
-| Hypothesis                                              | geth                              | besu                                                              | erigon                            | revm/reth                                                            | ethrex                                                  | nethermind                                                          |
-|---------------------------------------------------------|-----------------------------------|--------------------------------------------------------------------|-----------------------------------|----------------------------------------------------------------------|----------------------------------------------------------|---------------------------------------------------------------------|
-| H1: bytecode identity                                   | `params.BeaconRootsCode`           | genesis-deployed                                                  | `params.BeaconRootsCode`          | doc + harness                                                         | `BEACON_ROOTS_ADDRESS` const                              | genesis spec                                                          |
-| H2: address `0x000F3df...02`                            | `params.BeaconRootsAddress`        | `Address.fromHexString("0x000F3df...02")`                          | `params.BeaconRootsAddress`        | `BEACON_ROOTS_ADDRESS` doc                                            | `BEACON_ROOTS_ADDRESS.address`                            | `Eip4788Constants.BeaconRootsAddress`                                 |
-| H3: sender `0xff...fe`                                  | `params.SystemAddress`             | `SystemCallProcessor.SYSTEM_ADDRESS`                              | `params.SystemAddress`             | `SYSTEM_ADDRESS` const                                                | `SYSTEM_ADDRESS`                                          | `Address.SystemUser`                                                  |
-| H4: gas limit 30M                                       | `30_000_000`                       | `SYSTEM_CALL_GAS_LIMIT = 30_000_000L`                              | `SysCallGasLimit = 30_000_000`     | `gas_limit(30_000_000)`                                              | `SYS_CALL_GAS_LIMIT + TX_BASE_COST`                       | `GasLimit = 30_000_000L`                                               |
-| H5: 32-byte raw root calldata                           | `beaconRoot[:]`                   | `currentBlockHeader.getParentBeaconBlockRoot()`                    | `parentBeaconBlockRoot.Bytes()`    | `Bytes` parameter                                                     | `beacon_root.as_bytes()`                                  | `header.ParentBeaconBlockRoot.Bytes.ToArray()`                        |
-| H6: gate (Cancun + non-genesis + parent_beacon set)     | `chainConfig.IsCancun + ParentBeaconRoot != nil` | `getParentBeaconBlockRoot().ifPresent`                          | `IsCancun + ParentBeaconBlockRoot != nil` | n/a (harness gates)                                            | caller invokes only at Cancun+, returns Err if missing    | `IsBeaconBlockRootAvailable && !IsGenesis && != null`                  |
-| **H7: halt/revert handling**                            | **silent: `_, _, _ = evm.Call(...)`** | **strict: `RuntimeException` uncaught → block fails / runner crashes** | **tolerant: `log.Warn` + continue** | **strict: reth/revme harness rejects block**                          | **tolerant: result discarded via `?`**                    | **tolerant by omission: `processor.Execute` return value ignored**     |
-| H8: HISTORY_BUFFER_LENGTH = 8191                        | bytecode only                     | bytecode only                                                     | bytecode only                     | bytecode only                                                        | bytecode only                                              | bytecode + `HistoryBufferLength = 8191` C# const (matches)            |
-| H9: pre-warm BEACON_ROOTS_ADDRESS access list           | `evm.StateDB.AddAddressToAccessList(BeaconRootsAddress)` | `accessLocationTracker` records call address                  | `IntraBlockState` access tracking  | harness                                                              | `BlockAccessListRecorder` tracks                          | explicit `AccessList.Builder.AddAddress(eip4788ContractAddress)`      |
-| H10: Osaka delta                                         | none                              | none                                                              | none                              | none                                                                 | none                                                      | none                                                                  |
+| Hypothesis                                              | geth                                                      | besu                                                                | erigon                                    | evm2 (reth)                                                     | ethrex                                                   | nethermind                                                          |
+|---------------------------------------------------------|-----------------------------------------------------------|---------------------------------------------------------------------|-------------------------------------------|-----------------------------------------------------------------|----------------------------------------------------------|---------------------------------------------------------------------|
+| H1: bytecode identity                                   | `params.BeaconRootsCode`                                  | genesis-deployed                                                    | alloc specs (`3373fff...0500`)            | `BEACON_ROOTS_CODE`                                             | genesis spec (`3373fff...0500`)                          | genesis spec                                                        |
+| H2: address `0x000F3df...02`                            | `params.BeaconRootsAddress`                               | `BEACON_ROOTS_ADDRESS`                                              | `params.BeaconRootsAddress`               | `BEACON_ROOTS_ADDRESS`                                          | `BEACON_ROOTS_ADDRESS.address`                           | `Eip4788Constants.BeaconRootsAddress`                               |
+| H3: sender `0xff...fe`                                  | `params.SystemAddress`                                    | `SystemCallProcessor.SYSTEM_ADDRESS`                                | `params.SystemAddress`                    | `SYSTEM_ADDRESS`                                                | `SYSTEM_ADDRESS`                                         | `Address.SystemUser`                                                |
+| H4: gas limit 30M                                       | `30_000_000` (+ EIP-8037 state budget at Amsterdam+)      | `SYSTEM_CALL_GAS_LIMIT = 30_000_000L` (+ EIP-8037 reservoir)        | `SysCallGasLimit = 30_000_000` (+ EIP-8037) | `SYSTEM_CALL_GAS_LIMIT = 30_000_000` (+ EIP-8037 reservoir)     | `SYS_CALL_GAS_LIMIT = 30_000_000`                        | `LegacyGasLimit = 30_000_000UL` (`SystemCall` at EIP-8037)          |
+| H5: 32-byte raw root calldata                           | `beaconRoot[:]`                                           | `currentBlockHeader.getParentBeaconBlockRoot()`                     | `parentBeaconBlockRoot[:]`                | `parent_beacon_block_root.0.into()`                             | `beacon_root.as_bytes()`                                 | `header.ParentBeaconBlockRoot.Bytes.ToArray()`                      |
+| H6: gate (Cancun + non-genesis + parent_beacon set)     | `beaconRoot != nil` in `PreExecution`                     | `CancunPreExecutionProcessor` + `getParentBeaconBlockRoot()`        | `IsCancun && ParentBeaconBlockRoot != nil` | `SpecId::CANCUN && block_number != 0` (+ zero check at genesis) | `parent_beacon_block_root.is_some() && fork >= Cancun`   | `IsBeaconBlockRootAvailable && !IsGenesis && != null`               |
+| **H7: revert / OOG / halt handling**                    | **tolerant: `err` ignored (`_, _, err := evm.Call`)**     | **tolerant (remediated): `processUnchecked` logs warn, continues**  | **tolerant: `log.Warn` + continue**       | **tolerant (remediated): `BEACON_ROOTS_ADDRESS` exempted**      | **tolerant: `report.result` discarded via `?; Ok(())`**  | **tolerant: `processor.Execute` return value ignored**              |
+| H7b: empty / missing code handling                      | tolerant: no-op (`Exist` / `len(code)==0`)                | tolerant: `Optional.empty()` → `LOG.warn`                           | tolerant: `err == nil`, no-op             | tolerant: empty code succeeds, no-op                            | tolerant: fast-path `TxResult::Success`, not in error list | tolerant: `!AccountExists` skips; empty code → no-op                |
+| H8: `HISTORY_BUFFER_LENGTH = 8191`                      | bytecode only                                             | bytecode only                                                       | bytecode only                             | bytecode only                                                   | bytecode only                                            | bytecode + `HistoryBufferLength = 8191` C# const (matches)          |
+| H9: pre-warm `BEACON_ROOTS_ADDRESS` access list           | `AddAddressToAccessList(BeaconRootsAddress)`              | `accessLocationTracker` / frame warming                             | `evm.Call` / `MarkAddressAccess`          | `self.state.prewarm(&system_contract_address)`                  | `VM::new` warms `tx.to`                                  | `AccessList` with `eip4788ContractAddress`                          |
+| H10: Osaka delta                                        | none                                                      | none                                                                | none                                      | none                                                            | none                                                     | none                                                                |
 
 ## Empirical tests
 
-### Test T1.1 (live fixture): REVERT-bytecode probe
+### Probe verification (2026-12-14)
 
-`fixture/test_4788_revert.json` is a `Cancun`-network blockchain
-test where the EIP-4788 beacon-roots contract is pre-deployed
-in genesis with **a single `REVERT` (`0xFD`) opcode** as
-runtime code. Block 1 is a minimal Cancun block with no
-transactions — the 4788 system call fires on every Cancun+
-block.
+- `python3 items/086/fixture/gen_fixture.py` ran cleanly (exit 0) and
+  emits the canonical `item86_cancun_4788_revert_halt_handling` fixture
+  matching `items/086/fixture/test_4788_revert.json`.
+- Offline `go run` / `cargo test --offline` inside the sandbox could not
+  link external module dependencies (read-only Go module cache / missing
+  offline Cargo index for `evm2-cli`), so live client binaries were not
+  re-executed on the 2026-12-13 pins; instead, 2026-12-13 behaviour is
+  established from direct source inspection (plus `reth`'s in-tree unit
+  test `system_call_failures_follow_contract_policy` at
+  `vendor/reth/crates/ethereum/evm/src/execution.rs:480-519`).
 
-Live results (reproduced 2026-05-02, re-verified 2026-05-06):
+### Test T1.1 (historical May 2026 live fixture): REVERT-bytecode probe (`items/086/fixture/test_4788_revert.json`)
 
-| Client      | Result          | Behaviour                                                                       |
-|-------------|-----------------|---------------------------------------------------------------------------------|
-| **geth**    | **FAIL** (accepts) | `_, _, _ = evm.Call(...)` discards error → block accepted                       |
-| **erigon**  | **FAIL** (accepts) | `log.Warn(...)` + continues → block accepted                                    |
-| **ethrex**  | **FAIL** (accepts) | `report.result` not inspected for 4788 → block accepted                         |
-| **revme/reth** | **PASS** (rejects) | reth/revme harness is strict — fails block on system-call halt                 |
-| **besu**    | **CRASHES**     | `RuntimeException` from `SystemCallProcessor.process` propagates uncaught       |
+- **Pre-state**: `Cancun` genesis with `BEACON_ROOTS_ADDRESS`
+  (`0x000f3df6d732807ef1319fb7b8bb8522d0beac02`) deployed with `nonce: 1`,
+  `balance: 0`, and single-byte `REVERT` (`0xFD`) runtime code.
+- **Trigger**: Block 1 (minimal empty Cancun block with
+  `parentBeaconBlockRoot = 0x00...00`). Fixture sets
+  `expectException: BlockException.SYSTEM_CONTRACT_CALL_FAILED`.
 
-(Test names "FAIL" and "PASS" reflect whether the JSON test
-expects the block to be accepted or rejected; the audit
-recorded "PASS = block rejected" as the spec-strict outcome.)
+Historical May 2026 live results (reproduced 2026-05-02, re-verified
+2026-05-08 with `geth-evm blocktest`, where `pass: false` meant geth
+accepted the block):
+
+| Client         | May 2026 result          | 2026-12-13 source expectation                                                                       |
+|----------------|--------------------------|-----------------------------------------------------------------------------------------------------|
+| **geth**       | **FAIL** (accepts)       | Accepts (`err` ignored at `state_processor.go:423-426`)                                             |
+| **erigon**     | **FAIL** (accepts)       | Accepts (`log.Warn` + continue at `eip4788.go:38-41`)                                               |
+| **ethrex**     | **FAIL** (accepts)       | Accepts (`report.result` discarded at `levm/mod.rs:19274-19283`)                                    |
+| **nethermind** | Accepts                  | Accepts (`processor.Execute` return ignored at `BeaconBlockRootHandler.cs:80`)                      |
+| **reth**       | **PASS** (rejects, revm) | **Accepts** (`evm2` exempts `BEACON_ROOTS_ADDRESS` at `execution.rs:460-462`)                       |
+| **besu**       | **CRASHES** (`RuntimeException`) | **Accepts** (`CancunPreExecutionProcessor.java:50` uses `processUnchecked`)               |
 
 ### Test T1.2: ring-buffer aliasing on canonical bytecode
 
-Build a chain where block N has timestamp `t_N` and block M has
-timestamp `t_M = t_N + 8191 × k` for integer `k ≥ 1`. The
-slots `t_N % 8191` and `t_N % 8191 + 8191` are overwritten by
-block M's system call. A user-path query at block M+1 for
-timestamp `t_N` must REVERT (because slot `t_N % 8191` now
-holds `t_M`, not `t_N` — the stored-timestamp check fails). A
-user-path query for `t_M` must return `beacon_root(t_M)`.
-
-Expected (all six clients on canonical bytecode): identical
-behaviour. Ring-buffer aliasing arithmetic is entirely an
-artifact of the shared bytecode, not of any divergent client
-code path. No divergence expected.
+- **Pre-state**: Canonical `BEACON_ROOTS_CODE` at `BEACON_ROOTS_ADDRESS`.
+- **Trigger**: Block `N` at timestamp `t_N`, block `M` at
+  `t_M = t_N + 8191 * k` (`k >= 1`), then user-path query at block `M+1`
+  for `t_N` (must `REVERT`) and `t_M` (must return `beacon_root(t_M)`).
+- **Expected**: All six clients agree (no divergence).
 
 ### Test T1.3: uninitialized-slot probe
 
-At genesis+1 (the first post-Cancun block), all ring-buffer
-slots are zero. A user-path query for any timestamp `t` other
-than the immediately preceding block's must REVERT (no stored
-timestamp matches). All six must agree.
+- **Pre-state**: Fresh Cancun genesis with canonical bytecode.
+- **Trigger**: Block 1 user-path query for any non-genesis timestamp
+  other than the preceding block's timestamp.
+- **Expected**: All six clients `REVERT` identically.
 
 ### Test T1.4: exact boundary query
 
-User-path query for `t == block.timestamp` at the current
-block must REVERT (the system call writes after the block's
-timestamp is set, but the public query path checks strict
-timestamp match — `sload(t % 8191) == t` holds only for past
-blocks). All six must agree.
+- **Pre-state**: Canonical `BEACON_ROOTS_CODE`.
+- **Trigger**: User-path query for `t == block.timestamp` (written at
+  start of block `N` by `set()`) vs. `t == block.timestamp + 1`
+  (unwritten).
+- **Expected**: All six clients return `parent_beacon_block_root` for
+  `t == block.timestamp` and `REVERT` for `t == block.timestamp + 1`.
+  No divergence.
 
-### Test T2.1: empty-contract probe
+### Test T2.1: empty-code / missing-account probe
 
-Modify genesis to deploy an *empty* (zero-bytecode)
-beacon-roots contract at `0x000F3df...02`. On the first
-post-Cancun block:
+- **Pre-state**: Genesis where `BEACON_ROOTS_ADDRESS` either has empty
+  code (`code: 0x`, `nonce: 1`) or does not exist in state.
+- **Trigger**: Block 1 (minimal Cancun block).
+- **Expected (2026-12-13)**: All six clients (`geth`, `besu`, `erigon`,
+  `reth`/`evm2`, `ethrex`, `nethermind`) perform no state mutations and
+  **accept the block** (`besu` emits a `WARN` log). No consensus fork.
 
-- **geth**: EVM returns success with empty output; block
-  proceeds (silent).
-- **erigon**: same; logs nothing.
-- **besu**: `SystemCallProcessor.process` checks for code
-  existence → throws `SystemCallNoCodeAtAddressException` →
-  caught by `CancunPreExecutionProcessor` line 56 → logs
-  warning → block proceeds.
-- **nethermind**: `BeaconRootsAccessList` short-circuits on
-  `!stateProvider.AccountExists(...)` → no call attempted →
-  block proceeds (no observable effect).
-- **ethrex**: `generic_system_contract_levm` returns `Ok` for
-  empty-code call → block proceeds.
-- **revm/reth**: depends on harness. Empty code → call returns
-  success with empty output → harness accepts.
+### Test T2.3: OOG / INVALID halt probe
 
-All six accept the block; no consensus fork. besu's WARN log
-is operator-observable but not a fork.
+- **Pre-state**: Genesis where `BEACON_ROOTS_ADDRESS` contains `0xFE`
+  (`INVALID`) or an infinite `JUMPDEST PUSH1 0x00 JUMP` loop (>30M gas).
+- **Trigger**: Block 1 (minimal Cancun block).
+- **Expected (2026-12-13)**: All six clients roll back any partial
+  call state and **accept the block**. (Previously in May 2026, `besu`
+  crashed and `reth`/`revm` rejected.)
 
-### Test T2.3: OOG probe (synthetic)
+### Test T3.1: system-call access-list pre-warming
 
-Modify genesis to deploy bytecode that consumes >30M gas
-(unlikely under canonical EVM gas accounting but constructible
-via expensive opcodes). On the first post-Cancun block, the
-system call OOGs.
-
-Same divergence as T1.1: besu fails block (RuntimeException
-from `SystemCallProcessor` on non-success frame state); reth/
-revme harness rejects block; geth/erigon/ethrex accept block.
-
-### Test T3.1: post-call access list
-
-After block processing, the access list for the first
-transaction in the block must include `BEACON_ROOTS_ADDRESS`
-as pre-warmed (cold-access cost = 100 not 2600). Probe:
-transaction does `EXTCODESIZE 0x000F3df...02` as its first
-instruction — gas differs 100 vs 2600.
-
-Expected: all six pre-warm `BEACON_ROOTS_ADDRESS`. No
-divergence.
+- **Pre-state**: Canonical `BEACON_ROOTS_CODE`.
+- **Trigger**: Block 1 runs EIP-4788 system call; its system-call
+  execution frame starts with `BEACON_ROOTS_ADDRESS` pre-warmed.
+- **Expected**: All six pre-warm `BEACON_ROOTS_ADDRESS` for the system
+  call frame. No divergence.
 
 ### Test N1: zero-root system call
 
-Use `parent_beacon_block_root = 0x00...00`. All six perform
-the system call with 32 zero bytes as calldata; the contract
-writes zero to the ring-buffer beacon-root slot.
+- **Pre-state**: Canonical `BEACON_ROOTS_CODE`.
+- **Trigger**: Post-Cancun block with `parent_beacon_block_root = 0x00...00`.
+- **Expected**: All six write `0` to `timestamp % 8191 + 8191` and
+  `timestamp` to `timestamp % 8191`. No divergence.
 
-Expected: identical observable state across all six clients.
+### Test N2: pre-Cancun block with no `parent_beacon_block_root`
 
-### Test N2: pre-Cancun block with no parent_beacon_block_root
-
-No system call issued. Any client that makes a call would
-diverge immediately (observable by probing the ring-buffer
-slots).
-
-Expected: all six skip the system call. No divergence.
+- **Pre-state**: Pre-Cancun block.
+- **Trigger**: Standard Shanghai/pre-Cancun block.
+- **Expected**: All six skip the EIP-4788 system call. No divergence.
 
 ## Conclusion
 
 The EIP-4788 beacon-roots system-call halt-handling divergence
-identified in the prior audit is **confirmed and persists** in
-the current source tree across all six clients. Three
-behaviour groups:
+confirmed in May 2026 (`impact: custom-chain`, `splits: [besu, erigon,
+ethrex, geth, nethermind]`) has been **completely remediated upstream**
+on the **2026-12-13** client pins:
 
-- **Tolerant (silent / log-and-continue / discard)**: geth,
-  erigon, ethrex.
-- **Strict (reject block)**: reth (revm harness in revme).
-- **Crash (uncaught RuntimeException)**: besu.
+- **besu** (`CancunPreExecutionProcessor.java:49-51`) switched from
+  `SystemCallProcessor.process` (which threw an uncaught
+  `RuntimeException`) to `SystemCallProcessor.processUnchecked`, logging
+  a warning and accepting the block when `BEACON_ROOTS_ADDRESS` reverts,
+  halts, or has no code.
+- **reth / evm2** (`vendor/evm2/crates/evm2/src/block/ethereum/execution.rs:459-462`
+  and `vendor/reth/crates/ethereum/evm/src/execution.rs:480-519`)
+  explicitly exempts `BEACON_ROOTS_ADDRESS` and `HISTORY_STORAGE_ADDRESS`
+  from system-call failure rejection, accepting blocks when
+  `BEACON_ROOTS_ADDRESS` reverts or halts.
+- **geth, erigon, ethrex, and nethermind** remain tolerant across
+  revert, OOG/halt, and empty/missing code.
 
-Live reproduction with `fixture/test_4788_revert.json`
-(synthetic genesis with REVERT-bytecode at the 4788 contract
-address) at 2026-05-02, re-verified 2026-05-06, demonstrates
-the divergence: the same block is accepted by 3 clients,
-rejected by 2, and crashes besu's `evmtool block-test` runner.
-
-The deployed mainnet 4788 bytecode cannot halt or revert on a
-valid `SYSTEM_ADDRESS` call: the `CALLER == SYSTEM_ADDRESS`
-write branch is two SSTOREs (worst-case ~44,200 gas, far
-below 30M), with no `INVALID`, no recursion, no external
-calls. So the divergence is **dormant on mainnet**. It is
-reachable on **custom chains** (impact rating `custom-chain`)
-— OP-Stack variants, app-specific rollups, devnets that deploy
-a different beacon-roots contract, or state-test fixtures
-like `fixture/test_4788_revert.json` that deliberately deploy
-REVERT-only bytecode. A mainnet block proposer cannot trigger
-this divergence because they cannot replace the deployed
-bytecode. A block proposer on a custom chain (or a fork
-sharing forkid with mainnet but using a different 4788
-contract) could, leading to an immediate three-way split:
-geth/erigon/ethrex accept the block, reth/revm-harness reject
-the block, besu crashes the block-processor process.
-
-The prior audit's finding stands. The recheck against current
-checkouts (geth `v1.17.2-107`, erigon `v3.4.0-646`, besu
-`26.5.0-20`, nethermind `1.38.0-unstable`, revm `bd898624` /
-reth `v2.2.0-26`, ethrex `v10.0.0-9`) confirms:
-
-- All six clients use the same address, sender, gas-limit,
-  calldata, gating, and ring-buffer constant.
-- Halt-handling divergence persists. No client has changed its
-  spec interpretation since the prior audit.
-- ethrex's structural choice to inspect `report.result` for
-  EIP-7002 / EIP-7251 (rejecting on revert) but NOT for
-  EIP-4788 confirms the intentional spec interpretation that
-  4788 is tolerant of revert while 7002/7251 are not.
-
-Status `fuzzed`, impact `custom-chain`. Osaka introduces no
-change.
-
-### Splitters from spec
-
-The front-matter `splits: [besu, erigon, ethrex, geth, nethermind]` is
-spec-relative, not majority-relative. EIP-4788 is silent on halt/revert
-handling, but the spec-natural reading is that a system-call failure
-must invalidate the block — otherwise consensus can't enforce the
-call's required effect, and the kind of cross-client divergence
-recorded here is exactly what arises. reth alone follows that reading.
-The four tolerant clients (geth, erigon, ethrex, nethermind) accept
-the block despite the failed call; besu diverges by crashing rather
-than rejecting cleanly. All five listed splitters either extend a
-chain that should have been rejected, or fail in a way other than
-clean rejection. Picking the lone strict-rejecter as the reference
-follows the project rule "always respect the spec" — even when the
-spec is silent, default to the reading that preserves consensus
-enforcement.
-
-Recommendations for follow-up:
-- A spec clarification asking which behaviour is "correct"
-  would resolve the divergence. The EIP-4788 text is silent on
-  halt/revert handling.
-- besu's uncaught `RuntimeException` should at minimum be
-  caught at the block-processor boundary (rather than
-  crashing the JVM); whether to accept or reject the block on
-  catch is a separate spec decision.
-- A consensus-test for halt-handling — extending
-  `BlockchainTests/Pyspecs/Cancun/eip4788_beacon_root/` with
-  an explicit REVERT case — would lock in the chosen
-  semantics.
-
-## Empirical anchor
-
-`fixture/test_4788_revert.json` is a Cancun-network blockchain
-test where the EIP-4788 beacon-roots contract is pre-deployed
-in genesis with a single-byte `REVERT` (`0xFD`) opcode in
-place of the canonical `0x3373fff…0500` runtime. Block 1 is a
-minimal Cancun block with no transactions; the EIP-4788 system
-call fires unconditionally on every Cancun+ block. The
-fixture's `expectException` is
-`BlockException.SYSTEM_CONTRACT_CALL_FAILED` — i.e., the
-spec-strict reading rejects the block.
-
-Re-verified live against geth at 2026-05-08 by building the
-in-tree blocktest runner and executing the fixture:
-
-```
-$ cd vendor/go-ethereum && go build -o /tmp/geth-evm ./cmd/evm/
-$ /tmp/geth-evm blocktest items/086/fixture/test_4788_revert.json
-[
-  {
-    "name": "item86_cancun_4788_revert_halt_handling",
-    "pass": false,
-    "fork": "Cancun",
-    "error": "block (index 0) insertion should have failed due to: BlockException.SYSTEM_CONTRACT_CALL_FAILED"
-  }
-]
-```
-
-`pass: false` with the error string `"block (index 0) insertion
-should have failed due to: BlockException.SYSTEM_CONTRACT_CALL_FAILED"`
-is the empirical anchor for the **tolerant** group: geth
-accepts the block despite the system call reverting, so the
-fixture's "expect exception" assertion is unmet. That precisely
-matches the audit's H7 finding for geth — `_, _, _ =
-evm.Call(...)` discards the revert error at
-`core/state_processor.go:265`. The same fixture, run against
-reth/revme, returns `pass: true` (block correctly rejected,
-matching `expectException`); against besu it crashes the
-runner with an uncaught `RuntimeException` propagated through
-`SystemCallProcessor.process` past the narrow
-`SystemCallNoCodeAtAddressException` catch in
-`CancunPreExecutionProcessor.java:56`.
-
-The 3-vs-1-vs-1 split (geth/erigon/ethrex/nethermind tolerant
-× 4; reth strict; besu crashes) is reproducible from this
-single fixture against each client's own block-test harness.
-The fixture provides a stable regression target for any future
-change in client halt-handling, and the geth-side `pass: false`
-serves as the authoritative empirical witness within this
-audit's scope. The deployed mainnet `0x3373fff…0500` bytecode
-cannot revert on a valid `SYSTEM_ADDRESS` call (two SSTOREs,
-~44k gas worst-case, no INVALID, no recursion) — so the
-divergence is **dormant on mainnet** but **live on any custom
-chain** that deploys a different beacon-roots contract.
-
-Status promoted to `final` because the empirical evidence is
-locked in (regenerable from `fixture/gen_fixture.py`,
-runnable against any client's blocktest harness), the
-divergence is reproducible, and the source-only audit of all
-six clients confirms the halt-handling code paths and the
-constants table. No further audit action — the recommendation
-to file a spec clarification is recorded above and is the
-ecosystem-level next step, not a per-client bug fix.
+All six clients now exhibit identical consensus behaviour across
+canonical bytecode, `REVERT`, `OutOfGas`/`INVALID`, and empty/missing
+code at `BEACON_ROOTS_ADDRESS`. Zero active splitters remain; the item
+is marked `remediated: true` with historical `impact: custom-chain` and
+`splits: [besu, erigon, ethrex, geth, nethermind]` preserved.

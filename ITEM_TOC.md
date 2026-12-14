@@ -47,10 +47,10 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#41](items/041/) | Besu structured 256-bit ADDMOD/MULMOD matrix | final |
 | [#42](items/042/) | BLAKE2f malformed final-flag gas path | final |
 | [#43](items/043/) | EIP-7702 invalid authorization tuples are skipped, not transaction-invalid | final |
-| [#44](items/044/) | reth/revm raw bytecode decoding reserves the full `0xef01` prefix family | final |
-| [#45](items/045/) | Transaction validation — sender bytecode of the form `0xef01...` (malformed designator) | final |
+| [#44](items/044/) | reth/evm2 raw bytecode decoding reserves the full `0xef01` prefix family | source-code-reviewed |
+| [#45](items/045/) | Transaction validation — sender bytecode of the form `0xef01...` (malformed designator) | source-code-reviewed |
 | [#45a](items/045a/) | Intrinsic gas vs EIP-7623 floor cost — admission ordering | final |
-| [#45b](items/045b/) | Blob tx (type-3) base-fee interaction — `fake_exponential` u128 overflow | final |
+| [#45b](items/045b/) | Blob tx (type-3) base-fee interaction — `fake_exponential` u128 overflow | source-code-reviewed |
 | [#45c](items/045c/) | Chain-ID mismatch and type-4 tx validation ordering | final |
 | [#46](items/046/) | Besu `UInt256.mulMod` Knuth-divisor corner cases | final |
 | [#47](items/047/) | Besu `UInt256.addMod` overflow edge cases | final |
@@ -67,7 +67,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#58](items/058/) | EIP-1153 TLOAD/TSTORE transient storage — REVERT rollback and tx-end clearing | final |
 | [#59](items/059/) | Prague/Osaka system contracts — system-call mechanism + EIP-7685 requests-hash | final |
 | [#60](items/060/) | EIP-4895 beacon-chain push withdrawals — cross-client audit | final |
-| [#61](items/061/) | EIP-4844 + EIP-7691 + EIP-7918 + EIP-7594 — blob mechanics across Prague→Osaka | final |
+| [#61](items/061/) | EIP-4844 + EIP-7691 + EIP-7918 + EIP-7594 — blob mechanics across Prague→Osaka→BPO1/BPO2 | source-code-reviewed |
 | [#62](items/062/) | CREATE / CREATE2 contract-creation pipeline — EIP-7610 retirement flip | source-code-reviewed |
 | [#63](items/063/) | CALL / CALLCODE / DELEGATECALL / STATICCALL at Prague/Osaka | final |
 | [#64](items/064/) | Transaction validation pipeline + intrinsic gas at Prague/Osaka | final |
@@ -92,11 +92,11 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#83](items/083/) | EIP-7702 executing-account identity preservation across all identity-reading opcodes at Prague/Osaka | final |
 | [#84](items/084/) | EIP-1153 transient storage nested-revert replay at Prague/Osaka | final |
 | [#85](items/085/) | ECRECOVER 127-byte input padding and v-byte validation at Prague/Osaka | final |
-| [#86](items/086/) | EIP-4788 beacon-root system-call halt-handling divergence at Prague/Osaka | final |
+| [#86](items/086/) | EIP-4788 beacon-root system-call halt-handling divergence at Prague/Osaka | source-code-reviewed |
 | [#87](items/087/) | MODEXP precompile with `mod_length == 0` at Prague/Osaka | final |
 | [#88](items/088/) | SELFDESTRUCT with `beneficiary == self` under EIP-6780 at Prague/Osaka | final |
 | [#89](items/089/) | `fake_exponential` early-exit / loop-bound / arithmetic-overflow regimes at Prague/Osaka | final |
-| [#90](items/090/) | EIP-2935 history-storage population pattern at Prague/Osaka — EVM-call vs EVM-bypass divergence | final |
+| [#90](items/090/) | EIP-2935 history-storage population pattern at Prague/Osaka and Amsterdam — EVM-call vs EVM-bypass divergence | source-code-reviewed |
 | [#91](items/091/) | CREATE / CREATE2 at sender `nonce == 2^64 - 1` (EIP-2681 boundary) at Prague/Osaka | final |
 | [#92](items/092/) | TSTORE under STATICCALL through EIP-7702 delegation at Prague/Osaka | final |
 | [#93](items/093/) | EIP-7623 floor cost on type-4 (EIP-7702) auth list at Prague/Osaka | final |
