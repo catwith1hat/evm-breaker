@@ -1,142 +1,251 @@
-// items/171/probe/check_post_exec_index.go — empirical anchor for
-// item #171 (reth post-execution BAL index bump missing).
+//go:build ignore
+
+// items/171/probe/check_post_exec_index.go — live geth probe for item #171
+// (EIP-7928 post-execution BAL index assignment: pre=0, txs=1..n, post=n+1).
 //
-// EIP-7928 §"BlockAccessIndex Assignment":
+// Updated 2026-12-13 for go-ethereum v1.17.11-40-gd8087aba2 (replacing the
+// removed May 2026 ConstructionBlockAccessList.Add*Mutations API with real
+// core.PreExecution, core.ApplyTransactionWithEVM, and core.PostExecution
+// execution covering EIP-4788, EIP-2935, EIP-4895 withdrawals, EIP-7002,
+// EIP-7251, and EIP-8282 builder deposit/exit system calls).
 //
-//   * 0 for pre-execution system contract calls.
-//   * 1 … n for transactions (in block order).
-//   * n + 1 for post-execution system contract calls.
+// EIP-7928 §"BlockAccessIndex Assignment" & §"Edge Cases (Normative)":
 //
-// Source-level audit (item #171 §Findings) verified the canonical
-// 5 (geth, besu, erigon, nethermind, ethrex) all assign
-// `block_access_index = n + 1` to post-execution system call
-// entries; reth omits the bump after
-// `apply_post_execution_changes()` at `execute.rs:618` (and at
-// the eth_blockAccessList RPC helper at `bal.rs:58`), so post-exec
-// entries get `n` instead of `n + 1`.
+//   * 0       for pre-execution system contract calls (EIP-4788, EIP-2935).
+//   * 1 ... n for transactions (in block order).
+//   * n + 1   for post-execution withdrawals & system contract calls
+//             (EIP-4895, EIP-7002, EIP-7251, EIP-8282).
 //
-// In geth, the index assignment lives in `bal.go:176-186`:
+// Cases:
 //
-//   func (c *ConstructionBlockAccessList) AddBlockInitMutations(muts) {
-//       c.addMutations(muts, 0)            // pre-exec  → index 0
-//   }
-//   func (c *ConstructionBlockAccessList) AddTransactionMutations(muts, txIdx) {
-//       c.transactionCount = max(c.transactionCount, txIdx+1)
-//       c.addMutations(muts, c.transactionCount)  // tx i  → index i+1
-//   }
-//   func (c *ConstructionBlockAccessList) AddBlockFinalizeMutations(muts) {
-//       c.addMutations(muts, c.transactionCount+1) // post-exec → index n+1
-//   }
-//
-// This probe drives the public construction API directly — no
-// EVM execution required, since the index assignment is purely
-// API-level. Synthetic mutations on distinct addresses for each
-// phase make the phase-to-index mapping observable in the
-// resulting JSON.
-//
-// Three cases:
-//
-//   C1  n=1 user tx + 1 pre-exec + 1 post-exec
-//        → pre at index 0, tx at index 1, post at index 2.
-//   C2  n=0 user txs + 1 pre-exec + 1 post-exec  (F2: most divergent vs reth)
-//        → pre at index 0, post at index 1 (NOT 0; clearly distinct from
-//          pre-exec).
-//   C3  n=5 user txs + 1 post-exec
-//        → post-exec at index 6.
-//
-// Combined with the source-level matrix in §Findings, this closes
-// #171 as final. The 1-vs-5 reth deviation (post-exec index = n
-// instead of n+1) is documented at the source level; reproducing
-// it requires running reth, which is the future-enhancement
-// multi-client extension.
+//   C1  n=1 user tx + pre-exec + post-exec (F1):
+//        pre=0, tx0=1, withdrawal & EIP-7002/7251/8282 = 2 (= n+1).
+//   C2  n=0 user txs + pre-exec + post-exec (F2 minimum reproducer):
+//        pre=0, withdrawal & EIP-7002/7251/8282 = 1 (= 0+1; distinct from 0).
+//   C3  n=5 user txs + pre-exec + post-exec (F4 sweep):
+//        pre=0, txs=1..5, withdrawal & EIP-7002/7251/8282 = 6 (= 5+1).
 //
 // Run from the geth vendor dir:
 //
-//   cd vendor/go-ethereum && go run \
+//   cd vendor/go-ethereum && GOCACHE=/tmp/gocache go run \
 //     ../../items/171/probe/check_post_exec_index.go
 package main
 
 import (
+	"context"
+	"crypto/ecdsa"
 	"fmt"
+	"math/big"
 	"os"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core"
+	"github.com/ethereum/go-ethereum/core/rawdb"
+	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/holiman/uint256"
 )
 
-// addrFor returns a deterministic address from a label.
+const senderHexKey = "850643a0224065ecce3882673c21f56bcf6eef86274cc21cadff15930b59fc8c"
+
+// Minimal system-contract stub: PUSH1 0x42; PUSH1 0x00; SSTORE; STOP.
+// Writes slot 0 = 0x42 and returns empty output so PostExecution succeeds
+// while producing a deterministic storage change observable in the BAL.
+var stubSystemContractCode = []byte{0x60, 0x42, 0x60, 0x00, 0x55, 0x00}
+
 func addrFor(suffix byte) common.Address {
-	a := common.Address{}
+	var a common.Address
 	a[19] = suffix
 	return a
 }
 
-// balanceMutation returns a StateMutations setting a single address
-// to the given balance.
-func balanceMutation(addr common.Address, balance uint64) *bal.StateMutations {
-	muts := bal.NewStateMutations()
-	muts.Set(addr, &bal.AccountMutations{
-		Balance: uint256.NewInt(balance),
-	})
-	return muts
+func makeChainConfig() *params.ChainConfig {
+	cfg := *params.MergedTestChainConfig
+	now := uint64(1700000000)
+	cfg.ShanghaiTime = &now
+	cfg.CancunTime = &now
+	cfg.PragueTime = &now
+	cfg.OsakaTime = &now
+	cfg.AmsterdamTime = &now
+	cfg.BogotaTime = nil
+	return &cfg
 }
 
-// extractTxIndices returns the substring for `addr` and a list of
-// all `txIndex` values referenced inside it.
-func extractTxIndices(json string, addr common.Address) (substring string, indices []string) {
-	hex := strings.ToLower(addr.Hex())
-	jsonLower := strings.ToLower(json)
-	idx := strings.Index(jsonLower, hex)
-	if idx < 0 {
-		return "", nil
+func makeState(cfg *params.ChainConfig, sender common.Address) *state.StateDB {
+	mem := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(mem, nil)
+	codedb := state.NewCodeDB(mem)
+	db := state.NewDatabase(tdb, codedb)
+	sdb, err := state.New(types.EmptyRootHash, db)
+	if err != nil {
+		panic(err)
 	}
-	rest := json[idx+len(hex):]
-	nextAddr := strings.Index(strings.ToLower(rest), "\"address\":")
-	end := len(json) - idx
-	if nextAddr >= 0 {
-		end = len(hex) + nextAddr
-	}
-	substring = json[idx : idx+end]
+	bigBalance, _ := uint256.FromBig(new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
+	sdb.AddBalance(sender, bigBalance, tracing.BalanceChangeUnspecified)
 
-	// Pull every `"txIndex": "0xN"` value.
-	for {
-		i := strings.Index(substring, "\"txIndex\":")
-		if i < 0 {
-			break
-		}
-		start := i + len("\"txIndex\":")
-		// Skip whitespace.
-		for start < len(substring) && substring[start] == ' ' {
-			start++
-		}
-		// Quote-delimited string value.
-		if start >= len(substring) || substring[start] != '"' {
-			substring = substring[i+1:]
-			continue
-		}
-		start++
-		valEnd := strings.Index(substring[start:], "\"")
-		if valEnd < 0 {
-			break
-		}
-		indices = append(indices, substring[start:start+valEnd])
-		substring = substring[start+valEnd+1:]
+	// Deploy stub bytecode at all Amsterdam pre- and post-execution system contracts.
+	sysAddrs := []common.Address{
+		params.BeaconRootsAddress,
+		params.HistoryStorageAddress,
+		params.WithdrawalQueueAddress,
+		params.ConsolidationQueueAddress,
+		params.BuilderDepositAddress,
+		params.BuilderExitAddress,
 	}
-	// Re-extract the substring (we mutated it during scanning).
-	idx = strings.Index(jsonLower, hex)
-	rest = json[idx+len(hex):]
-	nextAddr = strings.Index(strings.ToLower(rest), "\"address\":")
-	end = len(json) - idx
-	if nextAddr >= 0 {
-		end = len(hex) + nextAddr
+	for _, addr := range sysAddrs {
+		sdb.SetCode(addr, stubSystemContractCode, tracing.CodeChangeUnspecified)
+		sdb.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
 	}
-	substring = json[idx : idx+end]
-	return
+
+	rules := cfg.Rules(big.NewInt(0), true, 1700000000)
+	sdb.Finalise(rules)
+	root, err := sdb.Commit(rules, 0)
+	if err != nil {
+		panic(err)
+	}
+	sdb2, err := state.New(root, db)
+	if err != nil {
+		panic(err)
+	}
+	return sdb2
+}
+
+func runScenario(
+	cfg *params.ChainConfig,
+	key *ecdsa.PrivateKey,
+	sender common.Address,
+	txRecipients []common.Address,
+	withdrawalAddr common.Address,
+) (*bal.BlockAccessList, error) {
+	now := uint64(1700000000)
+	blockNum := big.NewInt(1)
+	gasLimit := uint64(30_000_000)
+	sdb := makeState(cfg, sender)
+
+	blockCtx := vm.BlockContext{
+		CanTransfer:      core.CanTransfer,
+		Transfer:         core.Transfer,
+		GetHash:          func(uint64) common.Hash { return common.Hash{} },
+		Coinbase:         addrFor(0xc0),
+		BlockNumber:      blockNum,
+		Time:             now,
+		Difficulty:       new(big.Int),
+		GasLimit:         gasLimit,
+		BaseFee:          big.NewInt(7),
+		Random:           &common.Hash{},
+		BlobBaseFee:      big.NewInt(1),
+		CostPerStateByte: params.CostPerStateByte,
+	}
+	evm := vm.NewEVM(blockCtx, sdb, cfg, vm.Config{})
+	defer evm.Release()
+
+	blockBAL := bal.NewConstructionBlockAccessList()
+
+	// 1. Pre-execution system calls (EIP-4788 + EIP-2935) -> index 0.
+	beaconRoot := common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	parent := &types.Header{Number: big.NewInt(0)}
+	blockBAL.Merge(core.PreExecution(context.Background(), &beaconRoot, parent, cfg, evm, blockNum, now))
+
+	// 2. User transactions 0..n-1 -> indices 1..n.
+	signer := types.MakeSigner(cfg, blockNum, now)
+	gp := core.NewGasPool(gasLimit)
+	var allLogs []*types.Log
+	for i, to := range txRecipients {
+		tx, err := types.SignNewTx(key, signer, &types.DynamicFeeTx{
+			ChainID:   cfg.ChainID,
+			Nonce:     uint64(i),
+			GasTipCap: big.NewInt(1),
+			GasFeeCap: big.NewInt(20),
+			Gas:       500_000,
+			To:        &to,
+			Value:     big.NewInt(100),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("sign tx %d: %w", i, err)
+		}
+		msg, err := core.TransactionToMessage(tx, signer, blockCtx.BaseFee)
+		if err != nil {
+			return nil, fmt.Errorf("tx %d to msg: %w", i, err)
+		}
+		sdb.SetTxContext(tx.Hash(), i, uint32(i+1))
+		receipt, txBAL, err := core.ApplyTransactionWithEVM(context.Background(), msg, gp, sdb, blockNum, common.Hash{}, now, tx, evm)
+		if err != nil {
+			return nil, fmt.Errorf("apply tx %d: %w", i, err)
+		}
+		if receipt.Status != types.ReceiptStatusSuccessful {
+			return nil, fmt.Errorf("tx %d reverted (gasUsed=%d)", i, receipt.GasUsed)
+		}
+		allLogs = append(allLogs, receipt.Logs...)
+		blockBAL.Merge(txBAL)
+	}
+
+	// 3. Post-execution (EIP-4895 withdrawals + EIP-7002 + EIP-7251 + EIP-8282) -> index n+1.
+	withdrawals := types.Withdrawals{
+		&types.Withdrawal{Index: 0, Validator: 1, Address: withdrawalAddr, Amount: 100},
+	}
+	postIndex := uint32(len(txRecipients) + 1)
+	_, postBAL, err := core.PostExecution(context.Background(), cfg, blockNum, now, allLogs, withdrawals, evm, postIndex)
+	if err != nil {
+		return nil, fmt.Errorf("post-execution: %w", err)
+	}
+	blockBAL.Merge(postBAL)
+
+	enc := blockBAL.ToEncodingObj()
+	if err := enc.Validate(gasLimit, len(txRecipients)); err != nil {
+		return nil, fmt.Errorf("BAL validate: %w", err)
+	}
+	return enc, nil
+}
+
+func findAccount(list *bal.BlockAccessList, addr common.Address) *bal.AccountAccess {
+	for i := range *list {
+		if (*list)[i].Address == addr {
+			return &(*list)[i]
+		}
+	}
+	return nil
+}
+
+func storageWriteIndicesForSlot0(aa *bal.AccountAccess) []uint32 {
+	if aa == nil {
+		return nil
+	}
+	var out []uint32
+	for _, sc := range aa.StorageChanges {
+		if sc.Slot.IsZero() {
+			for _, w := range sc.SlotChanges {
+				out = append(out, w.BlockAccessIndex)
+			}
+		}
+	}
+	return out
+}
+
+func balanceChangeIndices(aa *bal.AccountAccess) []uint32 {
+	if aa == nil {
+		return nil
+	}
+	out := make([]uint32, 0, len(aa.BalanceChanges))
+	for _, bc := range aa.BalanceChanges {
+		out = append(out, bc.BlockAccessIndex)
+	}
+	return out
 }
 
 func main() {
+	key, err := crypto.HexToECDSA(senderHexKey)
+	if err != nil {
+		panic(err)
+	}
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	cfg := makeChainConfig()
+
 	failures := 0
 	checks := 0
 	check := func(name string, ok bool) {
@@ -149,104 +258,67 @@ func main() {
 		}
 	}
 
-	// Distinct address per phase to make indexing observable.
-	preAddr := addrFor(0xa1)
-	tx0Addr := addrFor(0xb0)
-	tx1Addr := addrFor(0xb1)
-	tx2Addr := addrFor(0xb2)
-	tx3Addr := addrFor(0xb3)
-	tx4Addr := addrFor(0xb4)
-	postAddr := addrFor(0xff)
-
-	// ── C1: n=1 user tx + 1 pre-exec + 1 post-exec ──
-	fmt.Println("=== C1: n=1 user tx + pre-exec + post-exec ===")
-	{
-		cbal := bal.NewConstructionBlockAccessList()
-		cbal.AddBlockInitMutations(balanceMutation(preAddr, 100))
-		cbal.AddTransactionMutations(balanceMutation(tx0Addr, 200), 0)
-		cbal.AddBlockFinalizeMutations(balanceMutation(postAddr, 300))
-
-		json := cbal.ToEncodingObj().JSONString()
-		fmt.Println(json)
-
-		_, preIdx := extractTxIndices(json, preAddr)
-		_, txIdx := extractTxIndices(json, tx0Addr)
-		_, postIdx := extractTxIndices(json, postAddr)
-
-		check("pre-exec address has txIndex 0x0",
-			len(preIdx) == 1 && preIdx[0] == "0x0")
-		check("tx0 address has txIndex 0x1",
-			len(txIdx) == 1 && txIdx[0] == "0x1")
-		check("post-exec address has txIndex 0x2 (= n+1 = 1+1)",
-			len(postIdx) == 1 && postIdx[0] == "0x2")
-	}
-	fmt.Println()
-
-	// ── C2: n=0 user txs + 1 pre-exec + 1 post-exec (F2 — most divergent vs reth) ──
-	fmt.Println("=== C2: n=0 user txs + pre-exec + post-exec (F2 minimum reproducer) ===")
-	{
-		cbal := bal.NewConstructionBlockAccessList()
-		cbal.AddBlockInitMutations(balanceMutation(preAddr, 100))
-		// No AddTransactionMutations calls.
-		cbal.AddBlockFinalizeMutations(balanceMutation(postAddr, 300))
-
-		json := cbal.ToEncodingObj().JSONString()
-		fmt.Println(json)
-
-		_, preIdx := extractTxIndices(json, preAddr)
-		_, postIdx := extractTxIndices(json, postAddr)
-
-		check("pre-exec address has txIndex 0x0",
-			len(preIdx) == 1 && preIdx[0] == "0x0")
-		check("post-exec address has txIndex 0x1 "+
-			"(= n+1 = 0+1; clearly distinct from pre-exec at 0x0)",
-			len(postIdx) == 1 && postIdx[0] == "0x1")
-	}
-	fmt.Println()
-
-	// ── C3: n=5 user txs + 1 post-exec ──
-	fmt.Println("=== C3: n=5 user txs + post-exec ===")
-	{
-		cbal := bal.NewConstructionBlockAccessList()
-		txs := []common.Address{tx0Addr, tx1Addr, tx2Addr, tx3Addr, tx4Addr}
-		for i, addr := range txs {
-			cbal.AddTransactionMutations(balanceMutation(addr, uint64(100*(i+1))), i)
+	verifyPhaseIndices := func(label string, txRecipients []common.Address) {
+		fmt.Printf("=== %s ===\n", label)
+		withdrawalAddr := addrFor(0xff)
+		enc, err := runScenario(cfg, key, sender, txRecipients, withdrawalAddr)
+		if err != nil {
+			fmt.Printf("    FAIL  scenario execution error: %v\n", err)
+			failures++
+			checks++
+			return
 		}
-		cbal.AddBlockFinalizeMutations(balanceMutation(postAddr, 999))
+		n := uint32(len(txRecipients))
+		expectedPost := n + 1
 
-		json := cbal.ToEncodingObj().JSONString()
-		fmt.Println(json)
-
-		for i, addr := range txs {
-			_, indices := extractTxIndices(json, addr)
-			expected := fmt.Sprintf("0x%x", i+1)
-			check(fmt.Sprintf("tx %d (1-indexed) address has txIndex %s",
-				i, expected),
-				len(indices) == 1 && indices[0] == expected)
+		// Pre-execution contracts: EIP-4788 & EIP-2935 must write slot 0 at index 0.
+		for _, pair := range []struct {
+			name string
+			addr common.Address
+		}{
+			{"EIP-4788 beacon roots", params.BeaconRootsAddress},
+			{"EIP-2935 history storage", params.HistoryStorageAddress},
+		} {
+			got := storageWriteIndicesForSlot0(findAccount(enc, pair.addr))
+			check(fmt.Sprintf("%s slot 0 written at index 0 (got %v)", pair.name, got),
+				len(got) == 1 && got[0] == 0)
 		}
-		_, postIdx := extractTxIndices(json, postAddr)
-		check("post-exec address has txIndex 0x6 (= n+1 = 5+1)",
-			len(postIdx) == 1 && postIdx[0] == "0x6")
-	}
-	fmt.Println()
 
-	fmt.Println("Summary:")
-	fmt.Println("  C1 n=1: pre=0, tx=1, post=2 ✓")
-	fmt.Println("  C2 n=0: pre=0, post=1     ✓  (F2 minimum reproducer)")
-	fmt.Println("  C3 n=5: txs=1..5, post=6  ✓")
-	fmt.Println()
-	fmt.Println("Witnesses geth's spec-aligned assignment via the")
-	fmt.Println("AddBlockFinalizeMutations API (bal.go:176-177):")
-	fmt.Println("    c.addMutations(muts, c.transactionCount+1)")
-	fmt.Println()
-	fmt.Println("Per #171 §Findings, reth/revm omits the bump after")
-	fmt.Println("apply_post_execution_changes() at execute.rs:618 and at the")
-	fmt.Println("eth_blockAccessList RPC helper at bal.rs:58, so post-exec")
-	fmt.Println("entries get index = n instead of n+1. The 1-vs-5 split fires")
-	fmt.Println("on every Glamsterdam block with non-empty EIP-7002 / EIP-7251")
-	fmt.Println("dequeue queues. Reproducing it end-to-end against reth")
-	fmt.Println("requires the reth test harness; future-enhancement.")
-	fmt.Println()
+		// User transaction recipients: tx i (0-indexed) must record balance change at i+1.
+		for i, to := range txRecipients {
+			expected := uint32(i + 1)
+			got := balanceChangeIndices(findAccount(enc, to))
+			check(fmt.Sprintf("tx %d recipient balanceChange at index %d (got %v)", i, expected, got),
+				len(got) == 1 && got[0] == expected)
+		}
+
+		// Post-execution EIP-4895 withdrawal must record balance change at n+1.
+		gotW := balanceChangeIndices(findAccount(enc, withdrawalAddr))
+		check(fmt.Sprintf("EIP-4895 withdrawal balanceChange at index %d (= n+1) (got %v)", expectedPost, gotW),
+			len(gotW) == 1 && gotW[0] == expectedPost)
+
+		// Post-execution system contracts: EIP-7002, EIP-7251, EIP-8282 deposit & exit must write slot 0 at n+1.
+		for _, pair := range []struct {
+			name string
+			addr common.Address
+		}{
+			{"EIP-7002 withdrawal queue", params.WithdrawalQueueAddress},
+			{"EIP-7251 consolidation queue", params.ConsolidationQueueAddress},
+			{"EIP-8282 builder deposit queue", params.BuilderDepositAddress},
+			{"EIP-8282 builder exit queue", params.BuilderExitAddress},
+		} {
+			got := storageWriteIndicesForSlot0(findAccount(enc, pair.addr))
+			check(fmt.Sprintf("%s slot 0 written at index %d (= n+1) (got %v)", pair.name, expectedPost, got),
+				len(got) == 1 && got[0] == expectedPost)
+		}
+		fmt.Println()
+	}
+
+	verifyPhaseIndices("C1: n=1 user tx + pre-exec + post-exec (F1)", []common.Address{addrFor(0xb0)})
+	verifyPhaseIndices("C2: n=0 user txs + pre-exec + post-exec (F2 minimum reproducer)", nil)
+	verifyPhaseIndices("C3: n=5 user txs + pre-exec + post-exec (F4 sweep)", []common.Address{
+		addrFor(0xb0), addrFor(0xb1), addrFor(0xb2), addrFor(0xb3), addrFor(0xb4),
+	})
 
 	fmt.Printf("Done. Checks: %d  Failures: %d\n", checks, failures)
 	if failures != 0 {

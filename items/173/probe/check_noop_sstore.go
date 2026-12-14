@@ -3,12 +3,18 @@
 // of the same value already in the slot — must demote to
 // `storage_reads`, not `storage_changes`).
 //
-// Source-level audit (item #173 §Findings) found geth, besu,
-// erigon, ethrex spec-aligned (demote to storage_reads); nethermind
-// keeps the slot in storage_changes (per-index dedup ignores pre-tx
-// baseline at `BlockAccessList.cs:478-517`); reth/revm omits the
-// slot entirely (no `EvmState` entry for unchanged value, then
-// `update_reads()` is never called by `commit()`).
+// Source-level audit (item #173 §Findings, 2026-05-09) originally found
+// geth, besu, erigon, ethrex spec-aligned (demote to storage_reads),
+// while nethermind kept the slot in storage_changes and reth/revm omitted
+// the slot entirely. On the 2026-12-13 pins, both nethermind (rewritten
+// BlockAccessListAtIndex / AccountChangesAtIndex) and reth (migrated from
+// revm to alloy-rs/evm2 v1.0.0) were remediated upstream; all six clients
+// are now source-level aligned.
+//
+// Updated 2026-12-13 for go-ethereum v1.17.11-40-gd8087aba2 API changes
+// (StateDB.Finalise(rules), StateDB.Commit(rules, block), SetTxContext
+// taking blockAccessIndex, and ApplyTransactionWithEVM returning
+// (*types.Receipt, *bal.ConstructionBlockAccessList, error) directly).
 //
 // This probe drives geth (the canonical reference implementation)
 // to witness the spec-aligned behaviour:
@@ -38,7 +44,9 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"os"
@@ -49,7 +57,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -64,7 +71,7 @@ const senderHexKey = "850643a0224065ecce3882673c21f56bcf6eef86274cc21cadff15930b
 // then loc: `60 05` (PUSH1 5) `60 00` (PUSH1 0) `55` (SSTORE) `00` (STOP).
 var contractBytecode = common.Hex2Bytes("6005600055" + "00")
 
-func mkState(sender common.Address, contract common.Address, slot common.Hash, slotValue common.Hash) *state.StateDB {
+func mkState(cfg *params.ChainConfig, now uint64, sender common.Address, contract common.Address, slot common.Hash, slotValue common.Hash) *state.StateDB {
 	mem := rawdb.NewMemoryDatabase()
 	tdb := triedb.NewDatabase(mem, nil)
 	codedb := state.NewCodeDB(mem)
@@ -82,8 +89,9 @@ func mkState(sender common.Address, contract common.Address, slot common.Hash, s
 	sdb.SetState(contract, slot, slotValue)
 	// Commit the seeded slot so it becomes part of the "pre-tx" state
 	// the BAL recorder reads from.
-	sdb.Finalise(true)
-	root, err := sdb.Commit(0, true, false)
+	rules := cfg.Rules(big.NewInt(0), true, now)
+	sdb.Finalise(rules)
+	root, err := sdb.Commit(rules, 0)
 	if err != nil {
 		panic(err)
 	}
@@ -166,20 +174,20 @@ func main() {
 	preValue := common.BigToHash(big.NewInt(5))
 
 	// ── C1: SSTORE 5 to a slot already storing 5 (no-op) ──
-	sdb := mkState(sender, contract, slot, preValue)
+	now := uint64(1700000000)
+	sdb := mkState(cfg, now, sender, contract, slot, preValue)
 	evm := makeEVM(sdb, cfg)
 
 	tx := signTx(key, chainID, 0, contract)
 	gp := core.NewGasPool(30_000_000)
-	now := uint64(1700000000)
 	signer := types.MakeSigner(cfg, big.NewInt(1), now)
 	msg, err := core.TransactionToMessage(tx, signer, big.NewInt(7))
 	if err != nil {
 		panic(err)
 	}
-	sdb.SetTxContext(tx.Hash(), 0)
-	accesses, mutations, _, err := core.ApplyTransactionWithEVM(
-		msg, gp, sdb,
+	sdb.SetTxContext(tx.Hash(), 0, 1)
+	_, cbal, err := core.ApplyTransactionWithEVM(
+		context.Background(), msg, gp, sdb,
 		big.NewInt(1), common.Hash{}, now,
 		tx, evm,
 	)
@@ -187,41 +195,31 @@ func main() {
 		panic(fmt.Errorf("apply error: %w", err))
 	}
 
-	cbal := bal.NewConstructionBlockAccessList()
-	cbal.AddTransactionMutations(mutations, 0)
-	cbal.AddAccesses(accesses)
-	json := cbal.ToEncodingObj().JSONString()
+	enc := cbal.ToEncodingObj()
+	rawJSON, err := json.MarshalIndent(enc, "", "    ")
+	if err != nil {
+		panic(err)
+	}
+	balJSON := string(rawJSON)
 
 	fmt.Println("=== C1: SSTORE 5 to slot already 5 (no-op write) ===")
-	fmt.Println(json)
+	fmt.Println(balJSON)
 	fmt.Println()
 
-	// Locate the contract's JSON object.
-	addrLower := strings.ToLower(contract.Hex())
-	idx := strings.Index(strings.ToLower(json), addrLower)
-	if idx < 0 {
-		fmt.Printf("  FAIL  Contract %s not found in BAL — unexpected\n",
-			contract.Hex())
-		os.Exit(1)
+	// Locate the contract's AccountAccess entry directly.
+	var found bool
+	var hasStorageChanges, hasStorageReads bool
+	for _, acc := range *enc {
+		if acc.Address == contract {
+			found = true
+			hasStorageChanges = len(acc.StorageChanges) > 0
+			hasStorageReads = len(acc.StorageReads) > 0
+			break
+		}
 	}
-
-	// Find the JSON object boundaries for this account.
-	// JSON object format:
-	//   {"address": "0x...", ...storageChanges|storageReads|... }
-	// We scan from idx forward to the closing brace `}`.
-	end := strings.Index(json[idx:], "\n        }")
-	if end < 0 {
-		end = len(json) - idx
-	}
-	contractObj := json[idx : idx+end]
-
-	hasStorageChanges := strings.Contains(contractObj, "\"storageChanges\"") ||
-		strings.Contains(contractObj, "\"storage_changes\"")
-	hasStorageReads := strings.Contains(contractObj, "\"storageReads\"") ||
-		strings.Contains(contractObj, "\"storage_reads\"")
 
 	check(fmt.Sprintf("C1: contract %s present in BAL", contract.Hex()),
-		idx >= 0)
+		found)
 	check("C1: no-op SSTORE slot in storageReads (spec-aligned demote)",
 		hasStorageReads)
 	check("C1: no-op SSTORE slot NOT in storageChanges (spec-violation if true)",
@@ -238,20 +236,15 @@ func main() {
 		fmt.Println()
 		fmt.Println("  Empirical: geth correctly demotes the no-op SSTORE to")
 		fmt.Println("  storageReads, not storageChanges. Source: state_object.go's")
-		fmt.Println("  finalise() compares pre-tx value against post-tx and only")
-		fmt.Println("  emits a write entry when they differ.")
+		fmt.Println("  SetState()/finalise() keeps only dirtyStorage slots whose")
+		fmt.Println("  post-tx value differs from pre-tx GetCommittedState().")
 		fmt.Println()
-		fmt.Println("  Other clients per the source-level audit:")
+		fmt.Println("  Other clients per the 2026-12-13 source-level re-audit:")
 		fmt.Println("    * besu, erigon, ethrex — same demote semantics ✓")
-		fmt.Println("    * nethermind — keeps slot in storageChanges (BlockAccessList.cs:478-517)")
-		fmt.Println("    * reth/revm — omits slot entirely (no EvmState entry for unchanged value;")
-		fmt.Println("      update_reads never called by commit())")
-		fmt.Println()
-		fmt.Println("  This probe witnesses the canonical reference. The divergent")
-		fmt.Println("  observables on nethermind/reth are documented at the source")
-		fmt.Println("  level; a multi-client cross-check fixture would witness the")
-		fmt.Println("  resulting block_access_list_hash divergence on every block")
-		fmt.Println("  with any no-op SSTORE.")
+		fmt.Println("    * nethermind — REMEDIATED upstream (BlockAccessListAtIndex /")
+		fmt.Println("      AccountChangesAtIndex tracks per-slot PreTx and demotes)")
+		fmt.Println("    * reth/evm2 — REMEDIATED upstream (alloy-rs/evm2 v1.0.0")
+		fmt.Println("      AccountChanges::visit emits storage_read for unchanged loaded slots)")
 	}
 
 	fmt.Printf("\nDone. Checks: %d  Failures: %d\n", checks, failures)

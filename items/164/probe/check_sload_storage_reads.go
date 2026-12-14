@@ -1,49 +1,40 @@
-// items/164/probe/check_sload_storage_reads.go — empirical anchor
-// for item #164 (revm/reth omits SLOAD-only storage reads from BAL).
+//go:build ignore
+
+// items/164/probe/check_sload_storage_reads.go — live geth probe
+// for item #164 (EIP-7928 BAL recording model: SLOAD-only storage reads
+// and accessed-but-unchanged accounts).
+//
+// Updated 2026-12-13 for go-ethereum v1.17.11-40-gd8087aba2 (StateDB
+// Finalise/Commit take params.Rules, SetTxContext takes blockAccessIndex,
+// ApplyTransactionWithEVM returns (*types.Receipt, *bal.ConstructionBlockAccessList, error)).
 //
 // EIP-7928 §"Recording Semantics by Change Type / Storage":
 //
-//   Reads include … slots accessed via SLOAD that are not written.
+//   Reads include:
+//     - Slots accessed via SLOAD that are not written.
+//     - Slots written with unchanged values (no-op SSTORE).
 //
-// EIP-7928 §"Scope and Inclusion" also mandates account-level
-// inclusion of accessed-but-unchanged accounts (BALANCE /
-// EXTCODE* / CALL targets, etc.).
+// EIP-7928 §"Edge Cases (Normative)" / "Exceptional halts":
+//   State changes from a reverted call are discarded, but accessed
+//   addresses and read storage keys MUST remain in the BAL.
 //
-// Source-level audit (item #164 §Findings) verified:
-//
-//   * geth, besu, erigon, nethermind, ethrex all populate
-//     `storage_reads` from explicit SLOAD recorder hooks. revm/reth
-//     is the deviating client: `update_reads()` exists at
-//     `vendor/revm/crates/state/src/bal/account.rs:353` but is
-//     never invoked by `commit()` — storage_reads is always
-//     empty in revm-produced BALs.
-//
-//   * Account-level (BALANCE / EXTCODE* / CALL): revm IS spec-
-//     aligned via the empty-`BalWrites` mechanism. Original
-//     account-level hypothesis refuted.
-//
-// This probe drives geth through three scenarios and witnesses
-// the spec-aligned behaviour:
+// Scenarios:
 //
 //   C1  Minimum SLOAD probe (F1):
 //        Contract C bytecode = PUSH1 0; SLOAD; POP; STOP
-//        Tx calls C. Expected: C in BAL with slot 0 in
-//        storageReads.
+//        Expected: C in BAL with storageReads=[0x0], storageChanges=[].
 //   C2  Multi-slot SLOAD probe (F3-shrunk):
-//        Contract C bytecode reads slots 0, 1, 2 via successive
-//        SLOADs. Expected: C in BAL with slots 0/1/2 in
-//        storageReads.
+//        Contract C reads slots 0, 1, 2 via SLOAD.
+//        Expected: C in BAL with storageReads=[0x0, 0x1, 0x2], storageChanges=[].
 //   C3  Account-level negative control (F5):
 //        Contract C bytecode = PUSH20 B; BALANCE; POP; STOP.
-//        B has no code, no storage. Expected: B in BAL with
-//        empty change set (refutation control: revm IS spec-
-//        aligned on account-level inclusion).
-//
-// Combined with the source-level matrix in §Findings, this
-// closes #164 as final. The 1-vs-5 reth/revm split for
-// storage_reads is documented at the source level; reproducing
-// it requires running reth, which is the future-enhancement
-// multi-client extension.
+//        Expected: B in BAL with empty storageReads/storageChanges/balance/nonce/code.
+//   C4  No-op SSTORE (F2):
+//        Contract C bytecode = PUSH1 0; PUSH1 0; SSTORE; STOP (slot 0 starts 0).
+//        Expected: C in BAL with storageReads=[0x0], storageChanges=[].
+//   C5  Reverted SSTORE (Question #4):
+//        Contract C bytecode = PUSH1 1; PUSH1 0; SSTORE; PUSH1 0; PUSH1 0; REVERT.
+//        Expected: tx reverts; C in BAL with storageReads=[0x0], storageChanges=[].
 //
 // Run from the geth vendor dir:
 //
@@ -52,7 +43,9 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
+	"encoding/json"
 	"fmt"
 	"math/big"
 	"os"
@@ -88,6 +81,15 @@ var bytecodeSloadThree = []byte{
 	0x00,
 }
 
+// PUSH1 0; PUSH1 0; SSTORE; STOP — 6 bytes (no-op write on zero slot 0).
+var bytecodeSstoreNoop = []byte{0x60, 0x00, 0x60, 0x00, 0x55, 0x00}
+
+// PUSH1 1; PUSH1 0; SSTORE; PUSH1 0; PUSH1 0; REVERT — 10 bytes.
+var bytecodeSstoreRevert = []byte{
+	0x60, 0x01, 0x60, 0x00, 0x55,
+	0x60, 0x00, 0x60, 0x00, 0xfd,
+}
+
 // PUSH20 <target>; BALANCE; POP; STOP — 24 bytes.
 func bytecodeBalanceProbe(target common.Address) []byte {
 	out := []byte{0x73}
@@ -96,7 +98,7 @@ func bytecodeBalanceProbe(target common.Address) []byte {
 	return out
 }
 
-func mkState(sender common.Address, contracts map[common.Address][]byte, extras []common.Address) *state.StateDB {
+func mkState(cfg *params.ChainConfig, sender common.Address, contracts map[common.Address][]byte, extras []common.Address) *state.StateDB {
 	mem := rawdb.NewMemoryDatabase()
 	tdb := triedb.NewDatabase(mem, nil)
 	codedb := state.NewCodeDB(mem)
@@ -106,19 +108,19 @@ func mkState(sender common.Address, contracts map[common.Address][]byte, extras 
 		panic(err)
 	}
 	bigBalance, _ := uint256.FromBig(new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
-	sdb.AddBalance(sender, bigBalance, 0)
+	sdb.AddBalance(sender, bigBalance, tracing.BalanceChangeUnspecified)
 
 	for addr, code := range contracts {
 		sdb.SetCode(addr, code, tracing.CodeChangeUnspecified)
 		sdb.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
 	}
 	for _, addr := range extras {
-		// Touch to make sure they exist in state with default values.
-		sdb.AddBalance(addr, uint256.NewInt(0), 0)
+		sdb.AddBalance(addr, uint256.NewInt(0), tracing.BalanceChangeUnspecified)
 	}
 
-	sdb.Finalise(true)
-	root, err := sdb.Commit(0, true, false)
+	rules := cfg.Rules(big.NewInt(0), true, 1700000000)
+	sdb.Finalise(rules)
+	root, err := sdb.Commit(rules, 0)
 	if err != nil {
 		panic(err)
 	}
@@ -137,22 +139,25 @@ func makeChainConfig() *params.ChainConfig {
 	cfg.PragueTime = &now
 	cfg.CancunTime = &now
 	cfg.ShanghaiTime = &now
+	cfg.BogotaTime = nil
 	return &cfg
 }
 
 func makeEVM(sdb *state.StateDB, cfg *params.ChainConfig) *vm.EVM {
 	now := uint64(1700000000)
 	blockCtx := vm.BlockContext{
-		CanTransfer: core.CanTransfer,
-		Transfer:    core.Transfer,
-		Coinbase:    common.HexToAddress("0x" + strings.Repeat("00", 19) + "01"),
-		BlockNumber: new(big.Int).SetUint64(1),
-		Time:        now,
-		Difficulty:  new(big.Int),
-		GasLimit:    30_000_000,
-		BaseFee:     new(big.Int).SetUint64(7),
-		Random:      &common.Hash{},
-		BlobBaseFee: new(big.Int).SetUint64(1),
+		CanTransfer:      core.CanTransfer,
+		Transfer:         core.Transfer,
+		GetHash:          func(uint64) common.Hash { return common.Hash{} },
+		Coinbase:         common.HexToAddress("0x" + strings.Repeat("00", 19) + "01"),
+		BlockNumber:      new(big.Int).SetUint64(1),
+		Time:             now,
+		Difficulty:       new(big.Int),
+		GasLimit:         30_000_000,
+		BaseFee:          new(big.Int).SetUint64(7),
+		Random:           &common.Hash{},
+		BlobBaseFee:      new(big.Int).SetUint64(1),
+		CostPerStateByte: params.CostPerStateByte,
 	}
 	return vm.NewEVM(blockCtx, sdb, cfg, vm.Config{})
 }
@@ -163,7 +168,7 @@ func signCallTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, to common
 		Nonce:     nonce,
 		GasTipCap: big.NewInt(1),
 		GasFeeCap: big.NewInt(8),
-		Gas:       100_000,
+		Gas:       500_000,
 		To:        &to,
 		Value:     big.NewInt(0),
 		Data:      nil,
@@ -176,7 +181,7 @@ func signCallTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, to common
 	return signed
 }
 
-func runTx(sdb *state.StateDB, cfg *params.ChainConfig, tx *types.Transaction) string {
+func runTx(sdb *state.StateDB, cfg *params.ChainConfig, tx *types.Transaction) (*types.Receipt, *bal.BlockAccessList, string) {
 	evm := makeEVM(sdb, cfg)
 	gp := core.NewGasPool(30_000_000)
 	now := uint64(1700000000)
@@ -185,36 +190,43 @@ func runTx(sdb *state.StateDB, cfg *params.ChainConfig, tx *types.Transaction) s
 	if err != nil {
 		panic(err)
 	}
-	sdb.SetTxContext(tx.Hash(), 0)
-	accesses, mutations, _, err := core.ApplyTransactionWithEVM(
-		msg, gp, sdb,
+	sdb.SetTxContext(tx.Hash(), 0, 1)
+	receipt, cbal, err := core.ApplyTransactionWithEVM(
+		context.Background(), msg, gp, sdb,
 		big.NewInt(1), common.Hash{}, now,
 		tx, evm,
 	)
 	if err != nil {
 		panic(fmt.Errorf("apply error: %w", err))
 	}
-	cbal := bal.NewConstructionBlockAccessList()
-	cbal.AddTransactionMutations(mutations, 0)
-	cbal.AddAccesses(accesses)
-	return cbal.ToEncodingObj().JSONString()
+	enc := cbal.ToEncodingObj()
+	raw, err := json.MarshalIndent(enc, "", "  ")
+	if err != nil {
+		panic(err)
+	}
+	return receipt, enc, string(raw)
 }
 
-// extractObj returns the JSON-object substring for `addr`, bounded
-// by next `"address":` or end-of-string.
-func extractObj(json string, addr common.Address) string {
-	hex := strings.ToLower(addr.Hex())
-	jsonLower := strings.ToLower(json)
-	idx := strings.Index(jsonLower, hex)
-	if idx < 0 {
-		return ""
+func findAccount(enc *bal.BlockAccessList, addr common.Address) *bal.AccountAccess {
+	for i := range *enc {
+		if (*enc)[i].Address == addr {
+			return &(*enc)[i]
+		}
 	}
-	rest := json[idx+len(hex):]
-	nextAddr := strings.Index(strings.ToLower(rest), "\"address\":")
-	if nextAddr < 0 {
-		return json[idx:]
+	return nil
+}
+
+func hasReadSlot(acc *bal.AccountAccess, slot uint64) bool {
+	if acc == nil {
+		return false
 	}
-	return json[idx : idx+len(hex)+nextAddr]
+	want := uint256.NewInt(slot)
+	for _, s := range acc.StorageReads {
+		if s.Eq(want) {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {
@@ -240,95 +252,101 @@ func main() {
 	contractC := common.HexToAddress("0x000000000000000000000000000000000000c0de")
 	contractB := common.HexToAddress("0x000000000000000000000000000000000000beef")
 
-	fmt.Printf("Setup:\n  sender    = %s\n  contract C= %s\n  account B = %s\n\n",
+	fmt.Printf("Setup:\n  sender     = %s\n  contract C = %s\n  account B  = %s\n\n",
 		sender.Hex(), contractC.Hex(), contractB.Hex())
 
 	// ── C1: minimum SLOAD probe (F1). ──
-	fmt.Println("=== C1: SLOAD slot 0 (minimum reproducer) ===")
+	fmt.Println("=== C1: SLOAD slot 0 (minimum reproducer, F1) ===")
 	{
-		sdb := mkState(sender, map[common.Address][]byte{
+		sdb := mkState(cfg, sender, map[common.Address][]byte{
 			contractC: bytecodeSloadOne,
 		}, nil)
 		tx := signCallTx(key, chainID, 0, contractC)
-		json := runTx(sdb, cfg, tx)
-		fmt.Println(json)
-		obj := extractObj(json, contractC)
-		check("C in BAL", obj != "")
-		check("C has storageReads",
-			strings.Contains(obj, "\"storageReads\""))
-		check("C storageReads contains slot 0 (`\"0x0\"`)",
-			strings.Contains(obj, "\"storageReads\"") &&
-				strings.Contains(obj, "\"0x0\""))
-		check("C has NO storageChanges (no SSTORE)",
-			!strings.Contains(obj, "\"storageChanges\""))
+		receipt, enc, js := runTx(sdb, cfg, tx)
+		fmt.Println(js)
+		acc := findAccount(enc, contractC)
+		check("tx succeeded", receipt.Status == types.ReceiptStatusSuccessful)
+		check("C in BAL", acc != nil)
+		check("C has 1 storageRead", acc != nil && len(acc.StorageReads) == 1)
+		check("C storageReads contains slot 0", hasReadSlot(acc, 0))
+		check("C has NO storageChanges", acc != nil && len(acc.StorageChanges) == 0)
 	}
 	fmt.Println()
 
 	// ── C2: multi-slot SLOAD probe (F3-shrunk). ──
-	fmt.Println("=== C2: SLOAD slots 0, 1, 2 (multi-slot) ===")
+	fmt.Println("=== C2: SLOAD slots 0, 1, 2 (multi-slot, F3) ===")
 	{
-		sdb := mkState(sender, map[common.Address][]byte{
+		sdb := mkState(cfg, sender, map[common.Address][]byte{
 			contractC: bytecodeSloadThree,
 		}, nil)
 		tx := signCallTx(key, chainID, 0, contractC)
-		json := runTx(sdb, cfg, tx)
-		fmt.Println(json)
-		obj := extractObj(json, contractC)
-		check("C in BAL", obj != "")
-		check("C has storageReads", strings.Contains(obj, "\"storageReads\""))
-		check("C storageReads contains slot 0 (`\"0x0\"`)",
-			strings.Contains(obj, "\"0x0\""))
-		check("C storageReads contains slot 1 (`\"0x1\"`)",
-			strings.Contains(obj, "\"0x1\""))
-		check("C storageReads contains slot 2 (`\"0x2\"`)",
-			strings.Contains(obj, "\"0x2\""))
-		check("C has NO storageChanges (no SSTORE)",
-			!strings.Contains(obj, "\"storageChanges\""))
+		receipt, enc, js := runTx(sdb, cfg, tx)
+		fmt.Println(js)
+		acc := findAccount(enc, contractC)
+		check("tx succeeded", receipt.Status == types.ReceiptStatusSuccessful)
+		check("C in BAL", acc != nil)
+		check("C has 3 storageReads", acc != nil && len(acc.StorageReads) == 3)
+		check("C storageReads contains slot 0", hasReadSlot(acc, 0))
+		check("C storageReads contains slot 1", hasReadSlot(acc, 1))
+		check("C storageReads contains slot 2", hasReadSlot(acc, 2))
+		check("C has NO storageChanges", acc != nil && len(acc.StorageChanges) == 0)
 	}
 	fmt.Println()
 
 	// ── C3: account-level negative control (F5). ──
-	fmt.Println("=== C3: BALANCE on account B (account-level inclusion control) ===")
+	fmt.Println("=== C3: BALANCE on account B (account-level inclusion control, F5) ===")
 	{
-		sdb := mkState(sender, map[common.Address][]byte{
+		sdb := mkState(cfg, sender, map[common.Address][]byte{
 			contractC: bytecodeBalanceProbe(contractB),
 		}, []common.Address{contractB})
 		tx := signCallTx(key, chainID, 0, contractC)
-		json := runTx(sdb, cfg, tx)
-		fmt.Println(json)
-		objB := extractObj(json, contractB)
-		check("B in BAL (account-level inclusion required)",
-			objB != "")
-		check("B has NO storageReads (no SLOAD on B)",
-			!strings.Contains(objB, "\"storageReads\""))
-		check("B has NO storageChanges (no SSTORE on B)",
-			!strings.Contains(objB, "\"storageChanges\""))
-		check("B has NO balanceChanges (BALANCE is a read, not a mutation)",
-			!strings.Contains(objB, "\"balanceChanges\""))
-		check("B has NO nonceChanges",
-			!strings.Contains(objB, "\"nonceChanges\""))
-		check("B has NO codeChanges/code field",
-			!strings.Contains(objB, "\"codeChanges\"") &&
-				!strings.Contains(objB, "\"code\":"))
+		receipt, enc, js := runTx(sdb, cfg, tx)
+		fmt.Println(js)
+		accB := findAccount(enc, contractB)
+		check("tx succeeded", receipt.Status == types.ReceiptStatusSuccessful)
+		check("B in BAL (account-level inclusion required)", accB != nil)
+		check("B has NO storageReads", accB != nil && len(accB.StorageReads) == 0)
+		check("B has NO storageChanges", accB != nil && len(accB.StorageChanges) == 0)
+		check("B has NO balanceChanges", accB != nil && len(accB.BalanceChanges) == 0)
+		check("B has NO nonceChanges", accB != nil && len(accB.NonceChanges) == 0)
+		check("B has NO codeChanges", accB != nil && len(accB.CodeChanges) == 0)
 	}
 	fmt.Println()
 
-	fmt.Println("Summary:")
-	fmt.Println("  C1 SLOAD slot 0:                 storageReads=[0x0] ✓")
-	fmt.Println("  C2 SLOAD slots 0/1/2:            storageReads=[0x0,0x1,0x2] ✓")
-	fmt.Println("  C3 BALANCE on B (no state change): B in BAL with empty change set ✓")
+	// ── C4: no-op SSTORE (F2). ──
+	fmt.Println("=== C4: No-op SSTORE 0->0 on slot 0 (F2) ===")
+	{
+		sdb := mkState(cfg, sender, map[common.Address][]byte{
+			contractC: bytecodeSstoreNoop,
+		}, nil)
+		tx := signCallTx(key, chainID, 0, contractC)
+		receipt, enc, js := runTx(sdb, cfg, tx)
+		fmt.Println(js)
+		acc := findAccount(enc, contractC)
+		check("tx succeeded", receipt.Status == types.ReceiptStatusSuccessful)
+		check("C in BAL", acc != nil)
+		check("C has 1 storageRead (demoted no-op SSTORE)", acc != nil && len(acc.StorageReads) == 1)
+		check("C storageReads contains slot 0", hasReadSlot(acc, 0))
+		check("C has NO storageChanges", acc != nil && len(acc.StorageChanges) == 0)
+	}
 	fmt.Println()
-	fmt.Println("Witnesses geth's spec-aligned recording. The 1-vs-5 reth/revm")
-	fmt.Println("deviation — `update_reads()` at bal/account.rs:353 never invoked")
-	fmt.Println("by `commit()`, so revm-produced BALs always have storage_reads=[]")
-	fmt.Println("for every account — is documented at the source level.")
-	fmt.Println("Reproducing it requires running reth; future-enhancement")
-	fmt.Println("multi-client extension.")
-	fmt.Println()
-	fmt.Println("C3 also confirms the audit's account-level finding: BALANCE")
-	fmt.Println("on B (no state change) leaves B in BAL with empty change set —")
-	fmt.Println("matching the canonical behaviour and refuting the original")
-	fmt.Println("account-level hypothesis about revm.")
+
+	// ── C5: reverted SSTORE (Question #4). ──
+	fmt.Println("=== C5: SSTORE 0->1 then REVERT on slot 0 (Question #4) ===")
+	{
+		sdb := mkState(cfg, sender, map[common.Address][]byte{
+			contractC: bytecodeSstoreRevert,
+		}, nil)
+		tx := signCallTx(key, chainID, 0, contractC)
+		receipt, enc, js := runTx(sdb, cfg, tx)
+		fmt.Println(js)
+		acc := findAccount(enc, contractC)
+		check("tx reverted", receipt.Status == types.ReceiptStatusFailed)
+		check("C in BAL", acc != nil)
+		check("C has 1 storageRead (reverted SSTORE preserved as read)", acc != nil && len(acc.StorageReads) == 1)
+		check("C storageReads contains slot 0", hasReadSlot(acc, 0))
+		check("C has NO storageChanges", acc != nil && len(acc.StorageChanges) == 0)
+	}
 	fmt.Println()
 
 	fmt.Printf("Done. Checks: %d  Failures: %d\n", checks, failures)

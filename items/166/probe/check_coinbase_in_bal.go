@@ -1,51 +1,40 @@
-// items/166/probe/check_coinbase_in_bal.go — empirical anchor for
-// item #166 (geth's BAL recorder includes the coinbase address even
-// on transactions where the priority-fee-per-gas is zero, in
-// violation of EIP-7928 §"Edge Cases / COINBASE": "A zero-value
-// block reward MUST NOT trigger a balance change in the block
-// access list and MUST NOT, by itself, cause the recipient
-// address to be included.").
+//go:build ignore
+
+// items/166/probe/check_coinbase_in_bal.go — live geth probe for item #166
+// (EIP-7928 Last Call coinbase inclusion semantics on Amsterdam).
 //
-// The source-level audit (item #166) flagged the offending line at
-// `vendor/go-ethereum/core/state_transition.go:719-727`:
+// Updated 2026-12-13 for go-ethereum v1.17.11-40-gd8087aba2 and EIP-7928 Last
+// Call (`vendor/EIPs/EIPS/eip-7928.md:242, 261`):
 //
-//     // always read the coinbase account to include it in the BAL
-//     // (TODO check this is actually part of the spec)
-//     st.state.GetBalance(st.evm.Context.Coinbase)
-//     st.state.AddBalance(st.evm.Context.Coinbase, fee, ...)
+//   * Every block with >= 1 user transaction MUST include the coinbase address
+//     in `AccountChanges`, even when `priority_fee == 0` or `gas_price == 0`,
+//     with NO `balance_changes` entry for zero-tip indices.
+//   * Empty blocks (0 user transactions, pre/post system calls only) MUST NOT,
+//     by themselves, include the coinbase address.
 //
-// The unconditional `GetBalance(coinbase)` at line 720 marks the
-// coinbase as accessed in the journal regardless of whether the
-// fee is zero, surfacing it in the BAL.
-//
-// This probe drives geth's `core.ApplyTransactionWithEVM` with two
-// transactions and inspects the returned StateAccessList:
-//
-//   * C1: priority_fee_per_gas = 0 → coinbase still in BAL (bug)
-//   * C2: priority_fee_per_gas = 1 → coinbase in BAL (legitimate;
-//                                    has balance change)
-//
-// C1 is the witness of the spec violation: same code path that's
-// supposed to skip-on-zero-fee per EIP-7928 actually records the
-// coinbase regardless.
+// Cases:
+//   C1: Single user tx with priority_fee = 0 (base_fee = 7) -> coinbase IN BAL, 0 balance changes.
+//   C2: Single user tx with gas_price = 0 (base_fee = 0) -> coinbase IN BAL, 0 balance changes.
+//   C3: Single user tx with priority_fee = 1 (base_fee = 7) -> coinbase IN BAL, 1 balance change at index 1.
+//   C4: Empty block (0 user txs, PreExecution + PostExecution) -> coinbase NOT in BAL.
 //
 // Run from the geth vendor dir:
 //
-//   cd vendor/go-ethereum && go run \
-//     ../../items/166/probe/check_coinbase_in_bal.go
+//   cd vendor/go-ethereum && go run ../../items/166/probe/check_coinbase_in_bal.go
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
 	"os"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/types/bal"
 	"github.com/ethereum/go-ethereum/core/vm"
@@ -57,7 +46,19 @@ import (
 
 const senderHexKey = "850643a0224065ecce3882673c21f56bcf6eef86274cc21cadff15930b59fc8c"
 
-func mkState(sender common.Address) *state.StateDB {
+func makeChainConfig() *params.ChainConfig {
+	cfg := *params.MergedTestChainConfig
+	now := uint64(1700000000)
+	cfg.ShanghaiTime = &now
+	cfg.CancunTime = &now
+	cfg.PragueTime = &now
+	cfg.OsakaTime = &now
+	cfg.AmsterdamTime = &now
+	cfg.BogotaTime = nil
+	return &cfg
+}
+
+func makeState(cfg *params.ChainConfig, sender common.Address) *state.StateDB {
 	mem := rawdb.NewMemoryDatabase()
 	tdb := triedb.NewDatabase(mem, nil)
 	codedb := state.NewCodeDB(mem)
@@ -66,65 +67,105 @@ func mkState(sender common.Address) *state.StateDB {
 	if err != nil {
 		panic(err)
 	}
-	// Pre-fund sender with a generous balance so the tx can pay base fee.
 	balance, _ := uint256.FromBig(new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
-	sdb.AddBalance(sender, balance, 0)
-	return sdb
+	sdb.AddBalance(sender, balance, tracing.BalanceChangeUnspecified)
+	// Minimal STOP code at system contracts so PostExecution succeeds on empty block.
+	for _, addr := range []common.Address{
+		params.BeaconRootsAddress,
+		params.HistoryStorageAddress,
+		params.WithdrawalQueueAddress,
+		params.ConsolidationQueueAddress,
+		params.BuilderDepositAddress,
+		params.BuilderExitAddress,
+	} {
+		sdb.SetCode(addr, []byte{0x00}, tracing.CodeChangeUnspecified)
+		sdb.SetNonce(addr, 1, tracing.NonceChangeUnspecified)
+	}
+	rules := cfg.Rules(big.NewInt(0), true, 1700000000)
+	sdb.Finalise(rules)
+	root, err := sdb.Commit(rules, 0)
+	if err != nil {
+		panic(err)
+	}
+	sdb2, err := state.New(root, db)
+	if err != nil {
+		panic(err)
+	}
+	return sdb2
 }
 
-func makeChainConfig() *params.ChainConfig {
-	cfg := *params.MergedTestChainConfig
-	now := uint64(1700000000)
-	cfg.AmsterdamTime = &now
-	cfg.OsakaTime = &now
-	cfg.PragueTime = &now
-	cfg.CancunTime = &now
-	cfg.ShanghaiTime = &now
-	return &cfg
-}
-
-func makeEVM(sdb *state.StateDB, cfg *params.ChainConfig, coinbase common.Address) *vm.EVM {
+func makeEVM(sdb *state.StateDB, cfg *params.ChainConfig, coinbase common.Address, baseFee *big.Int) *vm.EVM {
 	now := uint64(1700000000)
 	blockCtx := vm.BlockContext{
-		CanTransfer: core.CanTransfer,
-		Transfer:    core.Transfer,
-		Coinbase:    coinbase,
-		BlockNumber: new(big.Int).SetUint64(1),
-		Time:        now,
-		Difficulty:  new(big.Int),
-		GasLimit:    30_000_000,
-		BaseFee:     new(big.Int).SetUint64(7),
-		Random:      &common.Hash{},
-		BlobBaseFee: new(big.Int).SetUint64(1),
+		CanTransfer:      core.CanTransfer,
+		Transfer:         core.Transfer,
+		GetHash:          func(uint64) common.Hash { return common.Hash{} },
+		Coinbase:         coinbase,
+		BlockNumber:      big.NewInt(1),
+		Time:             now,
+		Difficulty:       new(big.Int),
+		GasLimit:         30_000_000,
+		BaseFee:          baseFee,
+		Random:           &common.Hash{},
+		BlobBaseFee:      big.NewInt(1),
+		CostPerStateByte: params.CostPerStateByte,
 	}
 	return vm.NewEVM(blockCtx, sdb, cfg, vm.Config{})
 }
 
-func signTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, tipCap, feeCap *big.Int) *types.Transaction {
-	to := common.HexToAddress("0x" + strings.Repeat("00", 19) + "ff")
-	tx := types.NewTx(&types.DynamicFeeTx{
-		ChainID:   chainID,
+func signTx(key *ecdsa.PrivateKey, cfg *params.ChainConfig, nonce uint64, tipCap, feeCap *big.Int) *types.Transaction {
+	to := common.HexToAddress("0x00000000000000000000000000000000000000ff")
+	signer := types.MakeSigner(cfg, big.NewInt(1), 1700000000)
+	signed, err := types.SignNewTx(key, signer, &types.DynamicFeeTx{
+		ChainID:   cfg.ChainID,
 		Nonce:     nonce,
 		GasTipCap: tipCap,
 		GasFeeCap: feeCap,
-		Gas:       21_000,
+		Gas:       50_000,
 		To:        &to,
 		Value:     big.NewInt(0),
-		Data:      nil,
 	})
-	signer := types.LatestSignerForChainID(chainID)
-	signed, err := types.SignTx(tx, signer, key)
 	if err != nil {
 		panic(err)
 	}
 	return signed
 }
 
-func balContainsAddress(bjson string, addr common.Address) bool {
-	hexLower := strings.ToLower(addr.Hex())
-	plainLower := strings.ToLower(strings.TrimPrefix(addr.Hex(), "0x"))
-	js := strings.ToLower(bjson)
-	return strings.Contains(js, hexLower) || strings.Contains(js, plainLower)
+func findAccount(list *bal.BlockAccessList, addr common.Address) *bal.AccountAccess {
+	for i := range *list {
+		if (*list)[i].Address == addr {
+			return &(*list)[i]
+		}
+	}
+	return nil
+}
+
+func runSingleTx(cfg *params.ChainConfig, key *ecdsa.PrivateKey, sender, coinbase common.Address, baseFee, tipCap, feeCap *big.Int) *bal.BlockAccessList {
+	now := uint64(1700000000)
+	blockNum := big.NewInt(1)
+	sdb := makeState(cfg, sender)
+	evm := makeEVM(sdb, cfg, coinbase, baseFee)
+	defer evm.Release()
+
+	tx := signTx(key, cfg, 0, tipCap, feeCap)
+	signer := types.MakeSigner(cfg, blockNum, now)
+	msg, err := core.TransactionToMessage(tx, signer, baseFee)
+	if err != nil {
+		panic(err)
+	}
+	gp := core.NewGasPool(30_000_000)
+	sdb.SetTxContext(tx.Hash(), 0, 1)
+	_, txBAL, err := core.ApplyTransactionWithEVM(context.Background(), msg, gp, sdb, blockNum, common.Hash{}, now, tx, evm)
+	if err != nil {
+		panic(err)
+	}
+	blockBAL := bal.NewConstructionBlockAccessList()
+	blockBAL.Merge(txBAL)
+	enc := blockBAL.ToEncodingObj()
+	if err := enc.Validate(30_000_000, 1); err != nil {
+		panic(err)
+	}
+	return enc
 }
 
 func main() {
@@ -141,103 +182,54 @@ func main() {
 	}
 
 	cfg := makeChainConfig()
-	chainID := cfg.ChainID
 	key, err := crypto.HexToECDSA(senderHexKey)
 	if err != nil {
 		panic(err)
 	}
 	sender := crypto.PubkeyToAddress(key.PublicKey)
-	coinbase := common.HexToAddress("0x" + strings.Repeat("00", 19) + "01")
+	coinbase := common.HexToAddress("0x0000000000000000000000000000000000000001")
 
-	// ── Scenario C1: priority_fee_per_gas = 0 ──
-	sdb := mkState(sender)
-	evm := makeEVM(sdb, cfg, coinbase)
+	// C1: priority_fee = 0, base_fee = 7
+	bal1 := runSingleTx(cfg, key, sender, coinbase, big.NewInt(7), big.NewInt(0), big.NewInt(7))
+	cb1 := findAccount(bal1, coinbase)
+	check("C1: sender in BAL", findAccount(bal1, sender) != nil)
+	check("C1: coinbase in BAL on priority_fee=0 (EIP-7928 Last Call)", cb1 != nil)
+	check("C1: coinbase has 0 balanceChanges", cb1 != nil && len(cb1.BalanceChanges) == 0)
+	check("C1: coinbase has 0 nonce/code/storage entries",
+		cb1 != nil && len(cb1.NonceChanges) == 0 && len(cb1.CodeChanges) == 0 && len(cb1.StorageChanges) == 0 && len(cb1.StorageReads) == 0)
 
-	// GasFeeCap = base fee, GasTipCap = 0 → priority fee = 0.
-	tx0 := signTx(key, chainID, 0, big.NewInt(0), big.NewInt(7))
-	gp := core.NewGasPool(30_000_000)
+	// C2: gas_price = 0, base_fee = 0
+	bal2 := runSingleTx(cfg, key, sender, coinbase, big.NewInt(0), big.NewInt(0), big.NewInt(0))
+	cb2 := findAccount(bal2, coinbase)
+	check("C2: coinbase in BAL on gas_price=0 / base_fee=0", cb2 != nil)
+	check("C2: coinbase has 0 balanceChanges on gas_price=0", cb2 != nil && len(cb2.BalanceChanges) == 0)
+
+	// C3: priority_fee = 1, base_fee = 7
+	bal3 := runSingleTx(cfg, key, sender, coinbase, big.NewInt(7), big.NewInt(1), big.NewInt(8))
+	cb3 := findAccount(bal3, coinbase)
+	check("C3: coinbase in BAL on priority_fee=1", cb3 != nil)
+	check("C3: coinbase has 1 balanceChange at index 1",
+		cb3 != nil && len(cb3.BalanceChanges) == 1 && cb3.BalanceChanges[0].BlockAccessIndex == 1)
+
+	// C4: Empty block (0 user txs, PreExecution + PostExecution only)
 	now := uint64(1700000000)
-	signer := types.MakeSigner(cfg, big.NewInt(1), now)
-	msg, err := core.TransactionToMessage(tx0, signer, big.NewInt(7))
+	blockNum := big.NewInt(1)
+	sdb4 := makeState(cfg, sender)
+	evm4 := makeEVM(sdb4, cfg, coinbase, big.NewInt(7))
+	defer evm4.Release()
+	blockBAL4 := bal.NewConstructionBlockAccessList()
+	beaconRoot := common.HexToHash("0x1111111111111111111111111111111111111111111111111111111111111111")
+	blockBAL4.Merge(core.PreExecution(context.Background(), &beaconRoot, &types.Header{Number: big.NewInt(0)}, cfg, evm4, blockNum, now))
+	_, postBAL4, err := core.PostExecution(context.Background(), cfg, blockNum, now, nil, nil, evm4, 1)
 	if err != nil {
 		panic(err)
 	}
-	sdb.SetTxContext(tx0.Hash(), 0)
-	accesses0, mutations0, _, err := core.ApplyTransactionWithEVM(
-		msg, gp, sdb,
-		big.NewInt(1), common.Hash{}, now,
-		tx0, evm,
-	)
-	if err != nil {
-		panic(fmt.Errorf("C1 apply error: %w", err))
+	blockBAL4.Merge(postBAL4)
+	enc4 := blockBAL4.ToEncodingObj()
+	if err := enc4.Validate(30_000_000, 0); err != nil {
+		panic(err)
 	}
-
-	cbal0 := bal.NewConstructionBlockAccessList()
-	cbal0.AddTransactionMutations(mutations0, 0)
-	cbal0.AddAccesses(accesses0)
-	json0 := cbal0.ToEncodingObj().JSONString()
-
-	fmt.Println("=== C1: priority_fee_per_gas = 0 ===")
-	fmt.Println(json0)
-	fmt.Println()
-
-	hasCoinbase0 := balContainsAddress(json0, coinbase)
-	hasSender0 := balContainsAddress(json0, sender)
-	check(fmt.Sprintf("C1: sender %s in BAL (always; baseline)",
-		sender.Hex()), hasSender0)
-	check(fmt.Sprintf("C1: coinbase %s in BAL on zero-priority-fee — empirically witnesses item #166 spec violation",
-		coinbase.Hex()), hasCoinbase0)
-
-	// ── Scenario C2: priority_fee_per_gas = 1 (positive control) ──
-	sdb2 := mkState(sender)
-	evm2 := makeEVM(sdb2, cfg, coinbase)
-	tx1 := signTx(key, chainID, 0, big.NewInt(1), big.NewInt(8))
-	gp2 := core.NewGasPool(30_000_000)
-	msg2, _ := core.TransactionToMessage(tx1, signer, big.NewInt(7))
-	sdb2.SetTxContext(tx1.Hash(), 0)
-	accesses2, mutations2, _, err := core.ApplyTransactionWithEVM(
-		msg2, gp2, sdb2,
-		big.NewInt(1), common.Hash{}, now,
-		tx1, evm2,
-	)
-	if err != nil {
-		panic(fmt.Errorf("C2 apply error: %w", err))
-	}
-	cbal2 := bal.NewConstructionBlockAccessList()
-	cbal2.AddTransactionMutations(mutations2, 0)
-	cbal2.AddAccesses(accesses2)
-	json2 := cbal2.ToEncodingObj().JSONString()
-
-	fmt.Println("=== C2: priority_fee_per_gas = 1 (positive control) ===")
-	fmt.Println(json2)
-	fmt.Println()
-
-	hasCoinbase2 := balContainsAddress(json2, coinbase)
-	check(fmt.Sprintf("C2: coinbase %s in BAL with priority_fee > 0 (legitimate; spec-required)",
-		coinbase.Hex()), hasCoinbase2)
-
-	if hasCoinbase0 {
-		fmt.Println()
-		fmt.Println("  Empirical: coinbase is in the BAL on a zero-priority-fee tx.")
-		fmt.Println("  EIP-7928 §\"Edge Cases / COINBASE\" forbids this:")
-		fmt.Println("    \"A zero-value block reward MUST NOT trigger a balance change")
-		fmt.Println("    in the block access list and MUST NOT, by itself, cause the")
-		fmt.Println("    recipient address to be included.\"")
-		fmt.Println("  Source: vendor/go-ethereum/core/state_transition.go:720")
-		fmt.Println("    `st.state.GetBalance(st.evm.Context.Coinbase)`")
-		fmt.Println("    The unconditional read marks the coinbase as accessed in the journal,")
-		fmt.Println("    regardless of fee. The TODO comment at line 719 acknowledges spec")
-		fmt.Println("    uncertainty.")
-		fmt.Println()
-		fmt.Println("  Spec violation confirmed. Item #166 splits=[geth, besu, reth].")
-	} else {
-		fmt.Println()
-		fmt.Println("  Empirical: coinbase is NOT in the BAL on a zero-priority-fee tx.")
-		fmt.Println("  This refutes the source-level hypothesis; geth's BAL recorder")
-		fmt.Println("  filters the coinbase by some mechanism (e.g., the access-list")
-		fmt.Println("  add-then-remove dance, or the read not actually reaching the")
-		fmt.Println("  recorder). Re-check the source.")
-	}
+	check("C4: empty block excludes coinbase from BAL", findAccount(enc4, coinbase) == nil)
 
 	fmt.Printf("\nDone. Checks: %d  Failures: %d\n", checks, failures)
 	if failures != 0 {

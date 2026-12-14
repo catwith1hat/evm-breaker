@@ -1,16 +1,16 @@
 ---
-status: final
+status: source-code-reviewed
 impact: none
-last_update: 2026-05-10
+last_update: 2026-12-13
 builds_on: [67, 79, 82, 83, 88, 103, 114, 147, 150, 152]
-eips: [EIP-2929, EIP-6780, EIP-7702, EIP-7928]
-go_ethereum_version: v1.17.2-116-g73944e329
-ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
-besu_version: 26.4.0-27-ga2f3330170
-reth_version: v2.1.0-105-g8ebfaff13
-revm_version: v106-84-gab63aab0
-erigon_version: v3.0.0-beta1-3695-gdf1a3b2601
-nethermind_version: 1.14.1-4180-g2b8b649217
+eips: [EIP-2929, EIP-6780, EIP-7702, EIP-7928, EIP-8246, EIP-8282]
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 160: EIP-7928 Block Access List — root mapping & canonicalization audit
@@ -214,43 +214,18 @@ real state access (`versionedio.go:1166–1175`); aggressive
 net-zero balance / storage filtering (`versionedio.go:1351–1383,
 1327–1336`).
 
-### revm
+### evm2
 
-(reth uses revm as its EVM crate; together they are the sixth
-"client". revm hosts the recorder; reth hosts the validation,
-hash, and engine-API wiring.)
+*(2026-12-13 update: `reth` replaced `bluealloy/revm` with `alloy-rs/evm2` v1.0.0. All historical May 2026 `revm` architectural gaps are closed upstream.)*
 
-`vendor/revm/crates/state/src/bal.rs` — `Bal { accounts:
-AddressIndexMap<AccountBal> }` (lines 30–33).
-`AccountInfoBal` (lines 180–187): nonce/balance/code each as
-`BalWrites<T>` (lines 11–13: `Vec<(BlockAccessIndex, T)>`).
-`StorageBal` (lines 276–279): `BTreeMap<StorageKey,
-BalWrites<StorageValue>>`.
+* **BAL builder & recording (`vendor/evm2/crates/evm2/src/evm/bal/`):** `BalContext`, `BalWriter`, `Bal`, `AccountBal`, and `StorageBal`. Unlike legacy `revm v106` (which omitted `update_reads()` during `commit()`), `evm2` records accessed accounts and loaded storage slots directly in the transaction overlay, preserves them across `State::rollback`, and streams unchanged accounts via `AccountChanges::visit` -> `BalWriter::account_read` and unchanged loaded slots via `BalWriter::storage_read` into sorted `storage_reads` across regular transactions and system calls (`#164`, `#170`, `#173`, `#176` remediated).
+* **Pre/post-exec index assignment (`vendor/evm2/crates/evm2/src/block/ethereum/mod.rs` & `execution.rs`):** `enable_block_access_list_builder` sets `BlockAccessIndex::PRE_EXECUTION` (`0`), per-tx indices `1..n`, and `EthBlockExecutor::apply_post_execution_changes()` sets `block_access_index = receipts.len() + 1 = n + 1` before EIP-4895 withdrawals and EIP-7002/7251/8282 system calls across block execution, payload building, parallel validation, and `eth_blockAccessList` RPC (`#171` remediated).
+* **SELFDESTRUCT & EIP-8246 (`vendor/evm2/crates/evm2/src/evm/state/mod.rs`):** `State::finalize_transaction` resolves EIP-8246 balance-only survivors/deletions and wipes/zeroes storage before `BalWriter` diffs pre-tx vs post-finalization state (`#165` remediated).
+* **Validation & size cap (`vendor/reth/crates/ethereum/consensus/src/validation.rs` & `vendor/evm2/crates/evm2/src/block/ethereum/bal/`):** Enforces both `compute_block_access_list_hash(bal)` against header `block_access_list_hash` and full EIP-7928 structural + `gas_limit / 2000` item-cap validation across sequential and parallel BAL paths (see item `#209`).
+* **`BlockAccessIndex` width:** `uint32` (alloy `BlockAccessIndex`).
+* **Empty-BAL hash:** computed via `compute_block_access_list_hash(BlockAccessList::default())` (`0x1dcc4de8…49347`).
 
-`vendor/revm/crates/database/interface/src/bal.rs:198–212` —
-`commit()` iterates `EvmState`, calls
-`bal_builder.update_account()` for each changed account.
-**No per-opcode instrumentation in revm**; recording is
-post-hoc state-delta. (See item #164 for the divergence
-surface this creates.)
-
-`vendor/reth/crates/ethereum/consensus/src/validation.rs:86–99`
-— `validate_block_post_execution` checks
-`compute_block_access_list_hash(bal)` against header
-`block_access_list_hash`. **Hash-only validation; no per-entry
-ordering / uniqueness re-validation.**
-
-`vendor/reth/crates/evm/evm/src/execute.rs:472–615` — BAL index
-bumps on pre-exec and per-tx; post-exec bump after
-`apply_post_execution_changes()` is **not explicitly visible in
-the agent's mapping** and warrants verification (potential gap).
-
-**`BlockAccessIndex` width:** `uint32` (alloy `BlockAccessIndex`
-type imported at `bal.rs:20`).
-
-**Empty-BAL hash:** computed via
-`compute_block_access_list_hash(BlockAccessList::default())`. No
-hard-coded constant.
+*(Historical May 2026 `revm v106` mapping: post-hoc `EvmState` iteration at `vendor/revm/crates/database/interface/src/bal.rs:198–212` never called `update_reads()`, `reth` lacked a post-exec BAL index bump at `execute.rs:618` and `bal.rs:58`, and validation was hash-only. All resolved by the `evm2` migration.)*
 
 ### ethrex
 
@@ -323,48 +298,45 @@ post-exec `(uint)block.Transactions.Length + 1`
 
 ## Cross-reference table
 
-| Surface | geth | besu | erigon | nethermind | ethrex | reth/revm |
+| Surface | geth | besu | erigon | nethermind | ethrex | evm2 (reth) |
 |---|---|---|---|---|---|---|
 | `BlockAccessIndex` width | `uint32` | `long` (64-bit) → `uint32` on wire | `uint32` | `uint` (32-bit) | `u32` | `uint32` (alloy) |
 | Empty-BAL hash constant | `EmptyBlockAccessListHash` | computed | `BlockAccessListHash` | `Keccak.OfAnEmptySequenceRlp` | `EMPTY_BLOCK_ACCESS_LIST_HASH` | computed |
 | Pre-exec index | 0 | 0 | 0 | 0 | 0 | 0 |
-| Post-exec index | n+1 | n+1 | n+1 | n+1 | n+1 | **gap flagged** |
-| Lex order: addresses | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ via `IndexMap` |
-| Lex order: slots | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ via `BTreeMap` |
-| Index order: per change list | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ via `sort_unstable_by_key` |
+| Post-exec index | n+1 | n+1 | n+1 | n+1 | n+1 | **n+1 ✓** *(fixed in evm2)* |
+| Lex order: addresses | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ via `Bal::to_alloy_bal` |
+| Lex order: slots | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ via `StorageBal::into_vecs` |
+| Index order: per change list | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Uniqueness: address-once | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| Uniqueness: storage_reads ∩ changes = ∅ | ✓ | ✓ | ✓ | ✓ | ✓ | implicit |
-| Uniqueness: index-once-per-list | ✓ | ✓ | ✓ | ✓ | ✓ | implicit |
-| Size cap (`gas_limit / 2000`) | ✓ | ✓ | ✓ | partial | ✓ | **gap flagged** |
-| Validation strictness | post-decode + hash | post-decode + hash | post-decode + hash | **incremental row-by-row + early reject** | post-decode + hash | **hash-only** |
+| Uniqueness: storage_reads ∩ changes = ∅ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Uniqueness: index-once-per-list | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Size cap (`gas_limit / 2000`) | ✓ | ✓ | ✓ | ✓ | ✓ | **✓** *(see #209)* |
+| Validation strictness | structural + hash | structural + hash | structural + hash | structural + incremental + hash | structural + hash | **structural + hash ✓** *(see #209)* |
 
 ## Spawned items
 
-All 17 items below are `final` as of 2026-05-10. Each carries
-its own empirical anchor (Go probe against geth, plus one
-Rust probe against ethrex's LEVM for #158-style EIP-8037
-surfaces). The "Confirmed splits" column shows the final
-verdict after source-level audit + empirical witness.
+All 17 original May 2026 BAL items (#164–#180) were audited on `bal-devnet-6`, and all 8 originally split BAL items (plus #161 from EIP-8037) were re-audited on the **2026-12-13** Glamsterdam/Amsterdam pins alongside new Glamsterdam surfaces (#205–#210).
 
-| # | Title | Confirmed splits |
-|---|---|---|
-| #164 | EIP-7928 BAL recording model: post-hoc state-delta vs per-opcode | **reth** (storage_reads omitted) |
-| #165 | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | **nethermind, reth** (rules 2/3) |
-| #166 | EIP-7928 coinbase zero-reward inclusion in BAL | **geth, besu, reth** |
-| #167 | EIP-7928 EIP-7702 authority recording on failed delegation | **besu** (preemptive) |
-| #168 | EIP-7928 SYSTEM_ADDRESS filtering in BAL | none — empirically refuted (geth filters via state-delta) |
-| #169 | EIP-7928 withdrawal recipient amount=0 in BAL | none on BAL hash (composes with #60 state-side) |
-| #170 | EIP-7928 system-contract storage reads (EIP-7002/7251) | **nethermind, reth** |
-| #171 | EIP-7928 reth post-execution index bump | **reth** |
-| #172 | EIP-7928 size-cap enforcement | none — all 6 spec-aligned |
-| #173 | EIP-7928 net-zero filtering (no-op SSTORE) | **nethermind, reth** |
-| #174 | EIP-7928 EIP-7702 delegation target inclusion in BAL | none — all 6 spec-aligned (defer to dispatch) |
-| #175 | EIP-7928 Engine API integration | none on consensus (operational JsonRequired difference) |
-| #176 | EIP-7928 BAL recording for EIP-2935 / EIP-4788 pre-exec system calls | **reth** (per #164 root cause) |
-| #177 | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | none — all 6 spec-aligned |
-| #178 | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | none — all 6 spec-aligned |
-| #179 | EIP-7928 CREATE / CREATE2 collision BAL recording | none — all 6 spec-aligned |
-| #180 | EIP-7928 long EIP-7702 delegation chains in BAL | none — all 6 spec-aligned |
+| # | Title | May 2026 splits | 2026-12-13 re-audit verdict |
+|---|---|---|---|
+| #164 | EIP-7928 BAL recording model: post-hoc state-delta vs per-opcode | **reth** (storage_reads omitted) | **remediated** (`evm2` v1.0.0 `BalWriter::storage_read`; 0 open splits) |
+| #165 | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | **nethermind, reth** (rules 2/3) | **remediated** (`evm2` + Nethermind `BlockAccessListAtIndex.DeleteAccount`; 0 open splits) |
+| #166 | EIP-7928 coinbase zero-reward inclusion in BAL | **geth, besu, reth** | **none** — EIP-7928 Last Call flipped spec to require coinbase on every user tx; 6/6 aligned |
+| #167 | EIP-7928 EIP-7702 authority recording on failed delegation | **besu** (preemptive) | **remediated** (Besu `CodeDelegationProcessor` post-ecrecover refactor; 0 open splits) |
+| #168 | EIP-7928 SYSTEM_ADDRESS filtering in BAL | none — empirically refuted | unchanged (none; note #194 synthetic-state `BALANCE(SYSTEM_ADDRESS)` suppression in ethrex) |
+| #169 | EIP-7928 withdrawal recipient amount=0 in BAL | none on BAL hash (composes with #60) | unchanged (`synthetic-state`, `splits: [ethrex]` state-side) |
+| #170 | EIP-7928 system-contract storage reads (EIP-7002/7251/8282) | **nethermind, reth** | **remediated** (`evm2` fixes `reth`; May `nethermind` split retracted — spurious-read budget only) |
+| #171 | EIP-7928 reth post-execution index bump | **reth** | **remediated** (`evm2` `apply_post_execution_changes` sets `n+1`; 0 open splits) |
+| #172 | EIP-7928 size-cap enforcement | none — all 6 spec-aligned | unchanged (re-verified in #209, including 10 MiB removal & u16 lift) |
+| #173 | EIP-7928 net-zero filtering (no-op SSTORE) | **nethermind, reth** | **remediated** (Nethermind `BlockAccessListAtIndex` + `evm2`; 0 open splits) |
+| #174 | EIP-7928 EIP-7702 delegation target inclusion in BAL | none — all 6 spec-aligned | unchanged (re-verified in #205/#209) |
+| #175 | EIP-7928 Engine API integration | none on consensus | unchanged (`contained`; extended in #209 for `newPayloadV5` INVALID vs -32602) |
+| #176 | EIP-7928 BAL recording for EIP-2935 / EIP-4788 pre-exec system calls | **reth** (per #164 root cause) | **remediated** (`evm2` `pre_execution_system_call_state_changes` at index 0; 0 open splits) |
+| #177 | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | none — all 6 spec-aligned | unchanged |
+| #178 | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | none — all 6 spec-aligned | unchanged (see #209 for parallel-BAL EIP-161 empty-account skip) |
+| #179 | EIP-7928 CREATE / CREATE2 collision BAL recording | none — all 6 spec-aligned | unchanged |
+| #180 | EIP-7928 long EIP-7702 delegation chains in BAL | none — all 6 spec-aligned | unchanged |
+| **#209** | **EIP-7928 strict validation, u16 lift & no-fallback parallel BAL (2026-12-13)** | *(new)* | **`synthetic-state`**: `[geth, besu, ethrex, nethermind]` skip change-free EIP-161 empty accounts on parallel BAL applier; `[geth]` fails same-index `A->B->A` cancellation across `Finalise+Merge` |
 
 ## Empirical tests
 
@@ -391,6 +363,27 @@ format. They are tracked here; the per-surface behavioural
 vectors live in items #164–#168.
 
 ## Conclusion
+
+**2026-12-13 re-audit (`status: source-code-reviewed`):** Every single one of the 8 May-2026 `mainnet-glamsterdam` BAL splits (`#164`, `#165`, `#166`, `#167`, `#170`, `#171`, `#173`, `#176`) — as well as `#161` from EIP-8037 — is now **closed on canonical Glamsterdam mainnet traffic**:
+
+* **7 BAL items remediated upstream (`remediated: true`):** `#164`, `#165`, `#167`, `#170`, `#171`, `#173`, `#176` (plus `#161` in EIP-8037). Replacing `revm` with `alloy-rs/evm2 v1.0.0` closed all 6 of `reth`'s May-2026 BAL splits simultaneously; Nethermind's `BlockAccessListAtIndex` rewrite closed `#165` and `#173` (while `#170`'s May-2026 `nethermind` attribution was retracted upon verifying `IsFreeStorageReadAccount` only scoped the mid-block spurious-read budget); Besu's `CodeDelegationProcessor` refactor closed `#167`.
+* **1 BAL item closed via spec flip (`impact: none`):** `#166` — EIP-7928 Last Call explicitly required coinbase inclusion on every user transaction (even 0-fee), and all 6 clients align 6-of-6.
+* **Remaining 2026-12-13 BAL splits are `synthetic-state` or `contained`, not `mainnet-glamsterdam`:** `#209` (no-fallback parallel BAL state-root appliers skipping change-free EIP-161 empty accounts in `[geth, besu, ethrex, nethermind]` vs `erigon`/`reth`, plus `geth` failing same-index `A->B->A` cancellation across `Finalise+Merge`), `#194` (`nethermind` parallel-BAL transient-storage leak across same-index system calls and `ethrex` `BALANCE(SYSTEM_ADDRESS)` suppression), and `#169` (`ethrex` state-side withdrawal skip composing with `#60`).
+
+**Updated divergence scoreboard (May 2026 vs 2026-12-13):**
+
+| Client | May 2026 `mainnet-glamsterdam` BAL bugs | 2026-12-13 `mainnet-glamsterdam` BAL bugs | 2026-12-13 `synthetic-state` / `contained` BAL splits |
+|---|---|---|---|
+| **reth (evm2)** | **7** (#164, #165, #166, #170, #171, #173, #176) | **0** *(all remediated / closed)* | #189 (contained CacheDB RPC) |
+| **nethermind** | **3** (#165, #170*, #173) | **0** *(2 remediated, #170 retracted)* | #194 (parallel-BAL TSTORE leak), #209 (parallel-BAL EIP-161 skip) |
+| **besu** | **2** (#166, #167) | **0** *(remediated / spec flip)* | #209 (parallel-BAL EIP-161 skip) |
+| **geth** | **1** (#166) | **0** *(spec flip)* | #209 (parallel-BAL EIP-161 skip & `Finalise+Merge` A->B->A) |
+| **ethrex** | **0** on BAL hash (1 state-side: #169) | **0** | #169 (state-side), #194 (`SYSTEM_ADDRESS`), #209 (parallel-BAL EIP-161 skip) |
+| **erigon** | **0** | **0** | #209 (contained unfork-gated 3-elem EIP-8298 RLP) |
+
+---
+
+*(Historical May 2026 snapshot preserved below.)*
 
 **Cross-client mapping + 17 spawned items finalised 2026-05-10.**
 All structural surfaces (index width, empty hash, lex/index

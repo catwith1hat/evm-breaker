@@ -1,47 +1,49 @@
 // items/165/probe/check_selfdestruct_bal.go — empirical anchor for
-// item #165 (EIP-7928 SELFDESTRUCT-in-tx BAL semantics).
+// item #165 (EIP-7928 + EIP-8246 SELFDESTRUCT-in-tx BAL semantics).
 //
-// EIP-7928 §"Edge Cases / SELFDESTRUCT (in-transaction)":
+// Updated 2026-12-13 for go-ethereum v1.17.11-40-gd8087aba2 (Amsterdam
+// with EIP-7928 + EIP-8037 + EIP-8246). Preserves original C1–C3 checks
+// from 2026-05-09 and adds C4–C6 covering EIP-8246 balance preservation
+// and deployed-runtime-code same-tx destruction.
 //
-//   Accounts destroyed within a transaction MUST be included in
-//   `AccountChanges` without nonce or code changes. However, if
-//   the account had a positive balance pre-transaction, the
-//   balance change to zero MUST be recorded. Storage keys within
-//   the self-destructed contracts that were modified or read
-//   MUST be included as a `storage_reads` entry.
+// EIP-7928 §"Edge Cases / SELFDESTRUCT (in-transaction)" (Dec 2026):
 //
-// EIP-6780 (Cancun) interaction: SELFDESTRUCT on a pre-existing
-// contract is a no-op delete — only the same-tx CREATE-then-
-// SELFDESTRUCT case actually destroys the account. Geth's
-// `core/vm/instructions.go:920` opSelfdestruct6780 only calls
-// `evm.StateDB.SelfDestruct(this)` when `newContract == true`.
-// So the spec rules 2-5 above only fire for the CREATE-and-
-// destroy case. Pre-existing contracts that issue SELFDESTRUCT
-// have their balance moved but their `selfDestructed` flag is
-// NEVER set, so the standard `obj.finalise()` runs and storage
-// writes / balance / nonce / code are recorded normally.
+//   Accounts created within a transaction whose SELFDESTRUCT in that
+//   same transaction is not reverted MUST be included in
+//   `AccountChanges`. Their balance, nonce and code after transaction
+//   finalization are compared with their pre-transaction values. Fields
+//   that differ MUST be recorded, and unchanged fields MUST NOT be
+//   recorded. Storage keys read or modified in those accounts count as
+//   reads for the transaction and MUST be included in `storage_reads`,
+//   unless the key has a recorded storage change at any index, in which
+//   case it appears only in `storage_changes`.
 //
-// This probe drives geth through the same-tx CREATE-then-
-// SELFDESTRUCT case (the only one for which the spec rules
-// apply) and verifies geth's behaviour against rules 2, 3, 4, 5:
+// EIP-8246 (Amsterdam):
 //
-//   C1  CREATE-then-SELFDESTRUCT, no value, no SSTORE
-//        → New contract in BAL. No nonceChanges (rule 2).
-//          No codeChanges (rule 3). No balanceChanges since
-//          pre-tx balance was 0 (rule 4).
-//   C2  CREATE-then-SELFDESTRUCT, no value, with SSTORE
-//        → As C1 + slot 0 in storageReads (rule 5: writes
-//          demoted to reads via stateReadList path).
-//   C3  Pre-existing contract calls SELFDESTRUCT (control)
-//        → Spec rules 2-5 do NOT apply per EIP-6780. Witness
-//          standard balance/storage recording.
+//   Same-tx SELFDESTRUCT no longer burns ETH: balance is preserved at
+//   tx finalization while nonce is reset to 0, code is cleared, and
+//   all storage is cleared. Accounts left with zero balance are still
+//   deleted via EIP-161.
 //
-// Combined with the source-level matrix in §Findings, this
-// closes #165 as final. The 4-vs-2 nethermind/reth deviations
-// on rules 2 and 3 (those clients DO record nonce_changes and
-// code_changes for the CREATE-and-destroy case) are documented
-// at the source level; reproducing them requires running each,
-// which is the future-enhancement multi-client extension.
+// Cases verified against geth:
+//
+//   C1  CREATE-then-SELFDESTRUCT (initcode), 0 value, no SSTORE
+//        → C in BAL; no nonce/code/balance/storage changes.
+//   C2  CREATE-then-SSTORE-then-SELFDESTRUCT (initcode), 0 value
+//        → As C1 + slot 0 in storageReads (not storageChanges).
+//   C3  Pre-existing contract calls SELFDESTRUCT (EIP-6780 control)
+//        → No destruction; normal balance transfer (balanceChanges=[0]).
+//   C4  EIP-8246: CREATE with value=100 + SELFDESTRUCT(self)
+//        → Balance preserved (100 != pre-tx 0): balanceChanges=[100],
+//          no nonceChanges, no codeChanges.
+//   C5  EIP-8246: Pre-funded (77 wei) CREATE (value=0) + SELFDESTRUCT(self)
+//        → Balance preserved (77 == pre-tx 77): C in BAL with NO
+//          balanceChanges, NO nonceChanges, NO codeChanges.
+//   C6  Factory CREATE deploys runtime code R, then same-tx CALLs C
+//       which executes SSTORE(0,1) + SELFDESTRUCT(beneficiary)
+//        → SetNonce + SetCode both ran, then cleared at finalization:
+//          C in BAL, NO nonceChanges, NO codeChanges, NO storageChanges,
+//          slot 0 in storageReads.
 //
 // Run from the geth vendor dir:
 //
@@ -50,6 +52,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
@@ -73,9 +76,6 @@ import (
 const senderHexKey = "850643a0224065ecce3882673c21f56bcf6eef86274cc21cadff15930b59fc8c"
 
 // initCodeSelfdestruct: PUSH20 <beneficiary>; SELFDESTRUCT.
-// Used as deployment init code — runs at deploy time, never
-// returns runtime bytecode, marks the new contract as
-// selfDestructed for finalise to skip.
 func initCodeSelfdestruct(beneficiary common.Address) []byte {
 	out := []byte{0x73}
 	out = append(out, beneficiary.Bytes()...)
@@ -83,9 +83,13 @@ func initCodeSelfdestruct(beneficiary common.Address) []byte {
 	return out
 }
 
+// initCodeSelfdestructToSelf: ADDRESS; SELFDESTRUCT.
+func initCodeSelfdestructToSelf() []byte {
+	return []byte{0x30, 0xff}
+}
+
 // initCodeSstoreThenSelfdestruct: PUSH1 1; PUSH1 0; SSTORE;
-// PUSH20 <beneficiary>; SELFDESTRUCT. Same as above but writes
-// slot 0 = 1 first.
+// PUSH20 <beneficiary>; SELFDESTRUCT.
 func initCodeSstoreThenSelfdestruct(beneficiary common.Address) []byte {
 	out := []byte{0x60, 0x01, 0x60, 0x00, 0x55, 0x73}
 	out = append(out, beneficiary.Bytes()...)
@@ -93,44 +97,49 @@ func initCodeSstoreThenSelfdestruct(beneficiary common.Address) []byte {
 	return out
 }
 
-// runtimeBytecodeSelfdestruct: same as initCodeSelfdestruct
-// (runtime SELFDESTRUCT). Used by C3 to pre-deploy a contract
-// that issues SELFDESTRUCT when called.
-func runtimeBytecodeSelfdestruct(beneficiary common.Address) []byte {
-	return initCodeSelfdestruct(beneficiary)
+// initCodeDeployRuntime wraps runtimeCode (<= 32 bytes) in initcode that
+// deploys runtimeCode as contract bytecode.
+func initCodeDeployRuntime(runtimeCode []byte) []byte {
+	n := len(runtimeCode)
+	if n == 0 || n > 32 {
+		panic("runtimeCode must be 1..32 bytes")
+	}
+	pushOp := byte(0x5f + n) // PUSH1..PUSH32
+	offset := byte(32 - n)
+	out := []byte{pushOp}
+	out = append(out, runtimeCode...)
+	out = append(out,
+		0x60, 0x00, // PUSH1 0
+		0x52,       // MSTORE
+		0x60, byte(n), // PUSH1 len
+		0x60, offset,  // PUSH1 offset
+		0xf3,       // RETURN
+	)
+	return out
 }
 
-func mkState(sender, beneficiary common.Address, preDeployed common.Address, preDeployedCode []byte, preDeployedBalance *uint256.Int) *state.StateDB {
-	mem := rawdb.NewMemoryDatabase()
-	tdb := triedb.NewDatabase(mem, nil)
-	codedb := state.NewCodeDB(mem)
-	db := state.NewDatabase(tdb, codedb)
-	sdb, err := state.New(types.EmptyRootHash, db)
-	if err != nil {
-		panic(err)
+// factoryCreateAndCallCode copies calldata to memory, executes CREATE(0, 0, calldatasize),
+// then CALLs the created address with 0 value and empty input.
+func factoryCreateAndCallCode() []byte {
+	return []byte{
+		0x36,       // CALLDATASIZE
+		0x60, 0x00, // PUSH1 0
+		0x60, 0x00, // PUSH1 0
+		0x37,       // CALLDATACOPY
+		0x36,       // CALLDATASIZE
+		0x60, 0x00, // PUSH1 0
+		0x60, 0x00, // PUSH1 0 (value)
+		0xf0,       // CREATE -> [addrC]
+		0x60, 0x00, // retSize
+		0x60, 0x00, // retOffset
+		0x60, 0x00, // argsSize
+		0x60, 0x00, // argsOffset
+		0x60, 0x00, // value
+		0x85,       // DUP6 (addrC)
+		0x5a,       // GAS
+		0xf1,       // CALL
+		0x00,       // STOP
 	}
-	bigBalance, _ := uint256.FromBig(new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
-	sdb.AddBalance(sender, bigBalance, 0)
-	sdb.AddBalance(beneficiary, uint256.NewInt(0), 0)
-
-	if preDeployedCode != nil && preDeployed != (common.Address{}) {
-		sdb.SetCode(preDeployed, preDeployedCode, tracing.CodeChangeUnspecified)
-		sdb.SetNonce(preDeployed, 1, tracing.NonceChangeUnspecified)
-		if preDeployedBalance != nil && !preDeployedBalance.IsZero() {
-			sdb.AddBalance(preDeployed, preDeployedBalance, 0)
-		}
-	}
-
-	sdb.Finalise(true)
-	root, err := sdb.Commit(0, true, false)
-	if err != nil {
-		panic(err)
-	}
-	sdb2, err := state.New(root, db)
-	if err != nil {
-		panic(err)
-	}
-	return sdb2
 }
 
 func makeChainConfig() *params.ChainConfig {
@@ -144,34 +153,78 @@ func makeChainConfig() *params.ChainConfig {
 	return &cfg
 }
 
+func mkState(
+	cfg *params.ChainConfig,
+	sender, beneficiary common.Address,
+	extraAddr common.Address,
+	extraCode []byte,
+	extraBalance *uint256.Int,
+	extraNonce uint64,
+) *state.StateDB {
+	mem := rawdb.NewMemoryDatabase()
+	tdb := triedb.NewDatabase(mem, nil)
+	codedb := state.NewCodeDB(mem)
+	db := state.NewDatabase(tdb, codedb)
+	sdb, err := state.New(types.EmptyRootHash, db)
+	if err != nil {
+		panic(err)
+	}
+	bigBalance, _ := uint256.FromBig(new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil))
+	sdb.AddBalance(sender, bigBalance, 0)
+	sdb.AddBalance(beneficiary, uint256.NewInt(0), 0)
+
+	if extraAddr != (common.Address{}) {
+		if extraCode != nil {
+			sdb.SetCode(extraAddr, extraCode, tracing.CodeChangeUnspecified)
+		}
+		if extraNonce != 0 {
+			sdb.SetNonce(extraAddr, extraNonce, tracing.NonceChangeUnspecified)
+		}
+		if extraBalance != nil && !extraBalance.IsZero() {
+			sdb.AddBalance(extraAddr, extraBalance, 0)
+		}
+	}
+
+	rules := cfg.Rules(big.NewInt(0), true, 1700000000)
+	sdb.Finalise(rules)
+	root, err := sdb.Commit(rules, 0)
+	if err != nil {
+		panic(err)
+	}
+	sdb2, err := state.New(root, db)
+	if err != nil {
+		panic(err)
+	}
+	return sdb2
+}
+
 func makeEVM(sdb *state.StateDB, cfg *params.ChainConfig) *vm.EVM {
 	now := uint64(1700000000)
 	blockCtx := vm.BlockContext{
-		CanTransfer: core.CanTransfer,
-		Transfer:    core.Transfer,
-		Coinbase:    common.HexToAddress("0x" + strings.Repeat("00", 19) + "01"),
-		BlockNumber: new(big.Int).SetUint64(1),
-		Time:        now,
-		Difficulty:  new(big.Int),
-		GasLimit:    30_000_000,
-		BaseFee:     new(big.Int).SetUint64(7),
-		Random:      &common.Hash{},
-		BlobBaseFee: new(big.Int).SetUint64(1),
+		CanTransfer:      core.CanTransfer,
+		Transfer:         core.Transfer,
+		Coinbase:         common.HexToAddress("0x" + strings.Repeat("00", 19) + "01"),
+		BlockNumber:      new(big.Int).SetUint64(1),
+		Time:             now,
+		Difficulty:       new(big.Int),
+		GasLimit:         30_000_000,
+		BaseFee:          new(big.Int).SetUint64(7),
+		Random:           &common.Hash{},
+		BlobBaseFee:      new(big.Int).SetUint64(1),
+		CostPerStateByte: params.CostPerStateByte,
 	}
 	return vm.NewEVM(blockCtx, sdb, cfg, vm.Config{})
 }
 
-// signCreationTx returns a contract-creation tx (`to == nil`) with
-// the given init code as data.
-func signCreationTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, initCode []byte) *types.Transaction {
+func signCreationTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, value *big.Int, initCode []byte) *types.Transaction {
 	tx := types.NewTx(&types.DynamicFeeTx{
 		ChainID:   chainID,
 		Nonce:     nonce,
 		GasTipCap: big.NewInt(1),
 		GasFeeCap: big.NewInt(8),
-		Gas:       400_000,
+		Gas:       1_000_000,
 		To:        nil,
-		Value:     big.NewInt(0),
+		Value:     value,
 		Data:      initCode,
 	})
 	signer := types.LatestSignerForChainID(chainID)
@@ -182,17 +235,16 @@ func signCreationTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, initC
 	return signed
 }
 
-// signCallTx returns a tx that CALLs `to`.
-func signCallTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, to common.Address) *types.Transaction {
+func signCallTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, to common.Address, data []byte) *types.Transaction {
 	tx := types.NewTx(&types.DynamicFeeTx{
 		ChainID:   chainID,
 		Nonce:     nonce,
 		GasTipCap: big.NewInt(1),
 		GasFeeCap: big.NewInt(8),
-		Gas:       200_000,
+		Gas:       1_000_000,
 		To:        &to,
 		Value:     big.NewInt(0),
-		Data:      nil,
+		Data:      data,
 	})
 	signer := types.LatestSignerForChainID(chainID)
 	signed, err := types.SignTx(tx, signer, key)
@@ -202,7 +254,7 @@ func signCallTx(key *ecdsa.PrivateKey, chainID *big.Int, nonce uint64, to common
 	return signed
 }
 
-func runTx(sdb *state.StateDB, cfg *params.ChainConfig, tx *types.Transaction) string {
+func runTx(sdb *state.StateDB, cfg *params.ChainConfig, tx *types.Transaction) (*bal.BlockAccessList, *types.Receipt) {
 	evm := makeEVM(sdb, cfg)
 	gp := core.NewGasPool(30_000_000)
 	now := uint64(1700000000)
@@ -211,8 +263,9 @@ func runTx(sdb *state.StateDB, cfg *params.ChainConfig, tx *types.Transaction) s
 	if err != nil {
 		panic(err)
 	}
-	sdb.SetTxContext(tx.Hash(), 0)
-	accesses, mutations, _, err := core.ApplyTransactionWithEVM(
+	sdb.SetTxContext(tx.Hash(), 0, 1)
+	receipt, cbal, err := core.ApplyTransactionWithEVM(
+		context.Background(),
 		msg, gp, sdb,
 		big.NewInt(1), common.Hash{}, now,
 		tx, evm,
@@ -220,28 +273,26 @@ func runTx(sdb *state.StateDB, cfg *params.ChainConfig, tx *types.Transaction) s
 	if err != nil {
 		panic(fmt.Errorf("apply error: %w", err))
 	}
-	cbal := bal.NewConstructionBlockAccessList()
-	cbal.AddTransactionMutations(mutations, 0)
-	cbal.AddAccesses(accesses)
-	return cbal.ToEncodingObj().JSONString()
+	return cbal.ToEncodingObj(), receipt
 }
 
-// extractObj returns the JSON-object substring for `addr`, bounded
-// by next `"address":` or end-of-string. Substring includes the
-// current account's content; doesn't try to balance braces.
-func extractObj(json string, addr common.Address) string {
-	hex := strings.ToLower(addr.Hex())
-	jsonLower := strings.ToLower(json)
-	idx := strings.Index(jsonLower, hex)
-	if idx < 0 {
-		return ""
+func findAccount(b *bal.BlockAccessList, addr common.Address) *bal.AccountAccess {
+	for i := range *b {
+		if (*b)[i].Address == addr {
+			return &(*b)[i]
+		}
 	}
-	rest := json[idx+len(hex):]
-	nextAddr := strings.Index(strings.ToLower(rest), "\"address\":")
-	if nextAddr < 0 {
-		return json[idx:]
+	return nil
+}
+
+func hasReadSlot(aa *bal.AccountAccess, slot uint64) bool {
+	target := uint256.NewInt(slot)
+	for _, s := range aa.StorageReads {
+		if s.Cmp(target) == 0 {
+			return true
+		}
 	}
-	return json[idx : idx+len(hex)+nextAddr]
+	return false
 }
 
 func main() {
@@ -265,61 +316,46 @@ func main() {
 	}
 	sender := crypto.PubkeyToAddress(key.PublicKey)
 	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000bEEF")
-
-	// Predicted contract address for a creation tx with sender + nonce 0.
 	createdC1 := crypto.CreateAddress(sender, 0)
-	fmt.Printf("Setup:\n  sender       = %s\n  beneficiary  = %s\n",
-		sender.Hex(), beneficiary.Hex())
-	fmt.Printf("  createC1 (nonce 0) = %s\n\n", createdC1.Hex())
 
-	// ── C1: same-tx CREATE-then-SELFDESTRUCT, no SSTORE, no value. ──
+	fmt.Printf("Setup:\n  sender             = %s\n  beneficiary        = %s\n  createC1 (nonce 0) = %s\n\n",
+		sender.Hex(), beneficiary.Hex(), createdC1.Hex())
+
+	// ── C1: same-tx CREATE-then-SELFDESTRUCT (initcode), no SSTORE, no value. ──
 	fmt.Println("=== C1: CREATE-then-SELFDESTRUCT (no SSTORE, no value) ===")
 	{
-		sdb := mkState(sender, beneficiary, common.Address{}, nil, nil)
-		tx := signCreationTx(key, chainID, 0, initCodeSelfdestruct(beneficiary))
-		json := runTx(sdb, cfg, tx)
-		fmt.Println(json)
-
-		obj := extractObj(json, createdC1)
-		check("Created contract C in BAL", obj != "")
-		check("C has NO nonceChanges (rule 2: destroyed → no nonce)",
-			!strings.Contains(obj, "\"nonceChanges\""))
-		check("C has NO codeChanges/code field (rule 3)",
-			!strings.Contains(obj, "\"codeChanges\"") &&
-				!strings.Contains(obj, "\"code\":"))
-		check("C has NO balanceChanges (rule 4: pre-tx bal was 0)",
-			!strings.Contains(obj, "\"balanceChanges\""))
+		sdb := mkState(cfg, sender, beneficiary, common.Address{}, nil, nil, 0)
+		tx := signCreationTx(key, chainID, 0, big.NewInt(0), initCodeSelfdestruct(beneficiary))
+		b, rcpt := runTx(sdb, cfg, tx)
+		fmt.Print(b.PrettyPrint())
+		aa := findAccount(b, createdC1)
+		check("Tx succeeded", rcpt.Status == types.ReceiptStatusSuccessful)
+		check("Created contract C in BAL", aa != nil)
+		if aa != nil {
+			check("C has NO nonceChanges (rule 2)", len(aa.NonceChanges) == 0)
+			check("C has NO codeChanges (rule 3)", len(aa.CodeChanges) == 0)
+			check("C has NO balanceChanges (rule 4: pre-tx 0 == post-tx 0)", len(aa.BalanceChanges) == 0)
+		}
 	}
 	fmt.Println()
 
-	// ── C2: same-tx CREATE-then-SSTORE-then-SELFDESTRUCT, no value. ──
+	// ── C2: same-tx CREATE-then-SSTORE-then-SELFDESTRUCT (initcode), no value. ──
 	fmt.Println("=== C2: CREATE-then-SSTORE-then-SELFDESTRUCT ===")
 	{
-		sdb := mkState(sender, beneficiary, common.Address{}, nil, nil)
-		tx := signCreationTx(key, chainID, 0,
-			initCodeSstoreThenSelfdestruct(beneficiary))
-		json := runTx(sdb, cfg, tx)
-		fmt.Println(json)
-
-		obj := extractObj(json, createdC1)
-		check("Created contract C in BAL", obj != "")
-		check("C has NO nonceChanges (rule 2)",
-			!strings.Contains(obj, "\"nonceChanges\""))
-		check("C has NO codeChanges/code field (rule 3)",
-			!strings.Contains(obj, "\"codeChanges\"") &&
-				!strings.Contains(obj, "\"code\":"))
-		check("C has NO balanceChanges (rule 4: pre-tx bal was 0)",
-			!strings.Contains(obj, "\"balanceChanges\""))
-		check("C has NO storageChanges (rule 5: writes erased "+
-			"→ NOT storageChanges)",
-			!strings.Contains(obj, "\"storageChanges\""))
-		// The construction-BAL JSON encoder serializes storage
-		// keys without leading zero padding, so slot 0 is rendered
-		// as the literal `"0x0"`.
-		check("C has storageReads with slot 0 (rule 5: writes "+
-			"demoted to reads via stateReadList path)",
-			strings.Contains(obj, "\"storageReads\"") &&
-				strings.Contains(obj, "\"0x0\""))
+		sdb := mkState(cfg, sender, beneficiary, common.Address{}, nil, nil, 0)
+		tx := signCreationTx(key, chainID, 0, big.NewInt(0), initCodeSstoreThenSelfdestruct(beneficiary))
+		b, rcpt := runTx(sdb, cfg, tx)
+		fmt.Print(b.PrettyPrint())
+		aa := findAccount(b, createdC1)
+		check("Tx succeeded", rcpt.Status == types.ReceiptStatusSuccessful)
+		check("Created contract C in BAL", aa != nil)
+		if aa != nil {
+			check("C has NO nonceChanges (rule 2)", len(aa.NonceChanges) == 0)
+			check("C has NO codeChanges (rule 3)", len(aa.CodeChanges) == 0)
+			check("C has NO balanceChanges (rule 4)", len(aa.BalanceChanges) == 0)
+			check("C has NO storageChanges (rule 5)", len(aa.StorageChanges) == 0)
+			check("C has storageReads with slot 0 (rule 5)", hasReadSlot(aa, 0))
+		}
 	}
 	fmt.Println()
 
@@ -327,55 +363,78 @@ func main() {
 	fmt.Println("=== C3: pre-existing contract SELFDESTRUCT (EIP-6780 control) ===")
 	{
 		preExisting := common.HexToAddress("0x000000000000000000000000000000000000c0de")
-		preBal := uint256.NewInt(1_000_000_000_000_000_000) // 1 ETH
-		sdb := mkState(sender, beneficiary, preExisting,
-			runtimeBytecodeSelfdestruct(beneficiary), preBal)
-		tx := signCallTx(key, chainID, 0, preExisting)
-		json := runTx(sdb, cfg, tx)
-
-		obj := extractObj(json, preExisting)
-		check("Pre-existing contract in BAL", obj != "")
-		check("EIP-6780: nonceChanges absent (no actual destruction)",
-			!strings.Contains(obj, "\"nonceChanges\""))
-		check("EIP-6780: codeChanges absent (no actual destruction)",
-			!strings.Contains(obj, "\"codeChanges\"") &&
-				!strings.Contains(obj, "\"code\":"))
-		check("EIP-6780: balanceChanges PRESENT (balance moved to "+
-			"beneficiary; this is normal balance accounting, NOT "+
-			"the rule-4 destroy-zero entry)",
-			strings.Contains(obj, "\"balanceChanges\""))
-		// Witness the delta: balance moved from 1 ETH to 0.
-		check("Pre-existing contract balanceChanges contains 0",
-			strings.Contains(obj, "\"balance\": \"0\""))
+		preBal := uint256.NewInt(1_000_000_000_000_000_000)
+		sdb := mkState(cfg, sender, beneficiary, preExisting, initCodeSelfdestruct(beneficiary), preBal, 1)
+		tx := signCallTx(key, chainID, 0, preExisting, nil)
+		b, rcpt := runTx(sdb, cfg, tx)
+		aa := findAccount(b, preExisting)
+		check("Tx succeeded", rcpt.Status == types.ReceiptStatusSuccessful)
+		check("Pre-existing contract in BAL", aa != nil)
+		if aa != nil {
+			check("EIP-6780: nonceChanges absent", len(aa.NonceChanges) == 0)
+			check("EIP-6780: codeChanges absent", len(aa.CodeChanges) == 0)
+			check("EIP-6780: balanceChanges PRESENT with postBalance=0",
+				len(aa.BalanceChanges) == 1 && aa.BalanceChanges[0].PostBalance.IsZero())
+		}
 	}
 	fmt.Println()
 
-	fmt.Println("Summary:")
-	fmt.Println("  C1 CREATE-then-SELFDESTRUCT:        rules 2/3/4 spec-aligned ✓")
-	fmt.Println("  C2 CREATE-then-SSTORE-then-destroy: rules 2/3/4/5 spec-aligned ✓")
-	fmt.Println("  C3 pre-existing SELFDESTRUCT:       EIP-6780 no-op delete ✓")
+	// ── C4: EIP-8246 CREATE with value=100 + SELFDESTRUCT(self). ──
+	fmt.Println("=== C4: EIP-8246 CREATE(value=100) + SELFDESTRUCT(self) ===")
+	{
+		sdb := mkState(cfg, sender, beneficiary, common.Address{}, nil, nil, 0)
+		tx := signCreationTx(key, chainID, 0, big.NewInt(100), initCodeSelfdestructToSelf())
+		b, rcpt := runTx(sdb, cfg, tx)
+		aa := findAccount(b, createdC1)
+		check("Tx succeeded", rcpt.Status == types.ReceiptStatusSuccessful)
+		check("C4 contract C in BAL", aa != nil)
+		if aa != nil {
+			check("C4 EIP-8246: balanceChanges=[(1, 100)] (balance preserved)",
+				len(aa.BalanceChanges) == 1 && aa.BalanceChanges[0].PostBalance.Uint64() == 100)
+			check("C4 NO nonceChanges", len(aa.NonceChanges) == 0)
+			check("C4 NO codeChanges", len(aa.CodeChanges) == 0)
+		}
+	}
 	fmt.Println()
-	fmt.Println("Empirical findings:")
+
+	// ── C5: EIP-8246 pre-funded (77 wei) CREATE(value=0) + SELFDESTRUCT(self). ──
+	fmt.Println("=== C5: EIP-8246 pre-funded(77) + CREATE(value=0) + SELFDESTRUCT(self) ===")
+	{
+		sdb := mkState(cfg, sender, beneficiary, createdC1, nil, uint256.NewInt(77), 0)
+		tx := signCreationTx(key, chainID, 0, big.NewInt(0), initCodeSelfdestructToSelf())
+		b, rcpt := runTx(sdb, cfg, tx)
+		aa := findAccount(b, createdC1)
+		check("Tx succeeded", rcpt.Status == types.ReceiptStatusSuccessful)
+		check("C5 contract C in BAL", aa != nil)
+		if aa != nil {
+			check("C5 EIP-8246: NO balanceChanges (post 77 == pre 77)", len(aa.BalanceChanges) == 0)
+			check("C5 NO nonceChanges", len(aa.NonceChanges) == 0)
+			check("C5 NO codeChanges", len(aa.CodeChanges) == 0)
+		}
+	}
 	fmt.Println()
-	fmt.Println("  1. Geth's selfDestructed-skip-finalise branch at")
-	fmt.Println("     statedb.go:873-896 fires only for the same-tx CREATE-")
-	fmt.Println("     and-destroy case (per EIP-6780 / opSelfdestruct6780).")
-	fmt.Println("     In that case mutations.StorageWrites is empty (the")
-	fmt.Println("     finalise() path is skipped), but stateReadList still")
-	fmt.Println("     contains the SSTORE'd slot — so AddAccesses promotes")
-	fmt.Println("     the slot to storageReads. **Geth IS spec-aligned on**")
-	fmt.Println("     **rule 5 in this case** — the audit's pessimism about")
-	fmt.Println("     a 'rule 5 gap' was unfounded; the demote happens via")
-	fmt.Println("     the access-list path even without an explicit hook.")
-	fmt.Println()
-	fmt.Println("  2. Pre-existing contract SELFDESTRUCT is NOT subject to")
-	fmt.Println("     spec rules 2-5 because EIP-6780 means no actual")
-	fmt.Println("     destruction; it's a normal balance transfer.")
-	fmt.Println()
-	fmt.Println("Per #165 §Findings, splits=[nethermind, reth] for the")
-	fmt.Println("CREATE-and-destroy case (rules 2/3 violations) are documented")
-	fmt.Println("at the source level. Reproducing them requires running each;")
-	fmt.Println("future-enhancement multi-client extension.")
+
+	// ── C6: Factory CREATE deploys runtime code R, then same-tx CALLs C -> SSTORE(0,1)+SELFDESTRUCT. ──
+	fmt.Println("=== C6: Factory deploys runtime code R, then same-tx SSTORE+SELFDESTRUCT ===")
+	{
+		factory := common.HexToAddress("0x000000000000000000000000000000000000FAC7")
+		deployedC := crypto.CreateAddress(factory, 1)
+		runtimeCode := initCodeSstoreThenSelfdestruct(beneficiary)
+		initCode := initCodeDeployRuntime(runtimeCode)
+		sdb := mkState(cfg, sender, beneficiary, factory, factoryCreateAndCallCode(), nil, 1)
+		tx := signCallTx(key, chainID, 0, factory, initCode)
+		b, rcpt := runTx(sdb, cfg, tx)
+		aa := findAccount(b, deployedC)
+		check("Tx succeeded", rcpt.Status == types.ReceiptStatusSuccessful)
+		check("C6 deployed contract C in BAL", aa != nil)
+		if aa != nil {
+			check("C6 NO nonceChanges (SetNonce(1) cleared to 0)", len(aa.NonceChanges) == 0)
+			check("C6 NO codeChanges (SetCode(R) cleared to empty)", len(aa.CodeChanges) == 0)
+			check("C6 NO balanceChanges", len(aa.BalanceChanges) == 0)
+			check("C6 NO storageChanges (erased write demoted)", len(aa.StorageChanges) == 0)
+			check("C6 slot 0 in storageReads", hasReadSlot(aa, 0))
+		}
+	}
 	fmt.Println()
 
 	fmt.Printf("Done. Checks: %d  Failures: %d\n", checks, failures)

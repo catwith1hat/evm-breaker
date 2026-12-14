@@ -166,23 +166,23 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#157](items/157/) | EIP-8037 state-gas implementation completeness at Amsterdam | final |
 | [#158](items/158/) | EIP-8037 top-level revert state-gas accounting | final |
 | [#159](items/159/) | EIP-7976 and EIP-7981 transaction floor gas at Amsterdam | final |
-| [#160](items/160/) | EIP-7928 Block Access List — root mapping & canonicalization audit | final |
-| [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | final |
+| [#160](items/160/) | EIP-7928 Block Access List — root mapping & canonicalization audit | source-code-reviewed |
+| [#161](items/161/) | EIP-8037 runtime regular-gas cap at Amsterdam | source-code-reviewed |
 | [#162](items/162/) | EIP-8025 execution request encoding and empty request hashes | final |
 | [#163](items/163/) | EIP-7702 cross-tx authority "exists pollution" via reverted touch (ethrex) | final |
-| [#164](items/164/) | EIP-7928 BAL recording model — revm omits SLOAD-only storage reads from BAL | final |
-| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | final |
-| [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | final |
-| [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | final |
+| [#164](items/164/) | EIP-7928 BAL recording model — legacy revm omitted SLOAD-only storage reads (remediated via evm2) | source-code-reviewed |
+| [#165](items/165/) | EIP-7928 SELFDESTRUCT-in-tx BAL semantics | source-code-reviewed |
+| [#166](items/166/) | EIP-7928 coinbase zero-reward inclusion in BAL | source-code-reviewed |
+| [#167](items/167/) | EIP-7928 EIP-7702 authority recording on failed delegation | source-code-reviewed |
 | [#168](items/168/) | EIP-7928 SYSTEM_ADDRESS filtering in BAL | final |
 | [#169](items/169/) | EIP-7928 withdrawal recipient amount=0 inclusion in BAL | final |
-| [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251) inclusion | final |
-| [#171](items/171/) | EIP-7928 reth post-execution BAL index bump | final |
+| [#170](items/170/) | EIP-7928 system-contract storage reads (EIP-7002 / EIP-7251 / EIP-8282) inclusion | source-code-reviewed |
+| [#171](items/171/) | EIP-7928 post-execution BAL index bump (remediated via evm2) | source-code-reviewed |
 | [#172](items/172/) | EIP-7928 BAL size-cap enforcement | final |
-| [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | final |
+| [#173](items/173/) | EIP-7928 net-zero filtering: storage no-op writes, reverted writes, balance unchanged | source-code-reviewed |
 | [#174](items/174/) | EIP-7928 EIP-7702 delegation target inclusion in BAL | final |
 | [#175](items/175/) | EIP-7928 Engine API integration — `engine_newPayloadV5` / `engine_getPayloadV6` | final |
-| [#176](items/176/) | EIP-7928 BAL recording for EIP-2935 and EIP-4788 pre-exec system calls | final |
+| [#176](items/176/) | EIP-7928 BAL recording for EIP-2935 and EIP-4788 pre-exec system calls (remediated via evm2) | source-code-reviewed |
 | [#177](items/177/) | EIP-7928 prewarmed-but-not-accessed access list entries in BAL | final |
 | [#178](items/178/) | EIP-7928 dust-clearing (EIP-161) interaction with BAL inclusion | final |
 | [#179](items/179/) | EIP-7928 CREATE / CREATE2 collision BAL recording | final |
@@ -190,7 +190,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#181](items/181/) | EIP-7843 SLOTNUM opcode (0x4b) | final |
 | [#182](items/182/) | EIP-8024 DUPN / SWAPN / EXCHANGE opcodes | final |
 | [#183](items/183/) | EIP-8246 remove SELFDESTRUCT burn | final |
-| [#184](items/184/) | bal-devnet-7 re-audit harness | final |
+| [#184](items/184/) | bal-devnet-7 re-audit harness | source-code-reviewed |
 | [#185](items/185/) | EIP-7594 6-blob-per-tx limit cross-client enforcement | final |
 | [#186](items/186/) | engine_hasBlobs — partial-blob availability EL API | final |
 | [#187](items/187/) | EIP-7594 cell KZG proofs in EIP-4844 tx-pool wrapper | final |
@@ -211,3 +211,9 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#202](items/202/) | KZG point evaluation precompile (0x0a) — custom blst/fixed-G2 rewrites replacing c-kzg | source-code-reviewed |
 | [#203](items/203/) | BN254 precompiles (0x06/0x07/0x08) — custom G2 psi-endomorphism subgroup checks, affine AddG1, GLV, and ADX assembly | source-code-reviewed |
 | [#204](items/204/) | Precompile result caches, SIMD JUMPDEST / noPushBefore analysis, and custom EXP / u256_div fast paths | source-code-reviewed |
+| [#205](items/205/) | EIP-2780 runtime gas phase, deferred EIP-7702 authorization metering, and ACCOUNT_WRITE deduplication at Amsterdam | source-code-reviewed |
+| [#206](items/206/) | EIP-8037 cross-frame state-gas spill repayment, exceptional-halt credit burning, CALLCODE refund target, and calldata-floor base anchor | source-code-reviewed |
+| [#207](items/207/) | EIP-8038 Amsterdam gas schedule constants and cold SSTORE gas-before-read BAL gate | source-code-reviewed |
+| [#208](items/208/) | EIP-8282 builder execution requests, EIP-7997 removal, and EIP-7954 64 KiB / 128 KiB code size limits at Amsterdam | source-code-reviewed |
+| [#209](items/209/) | EIP-7928 BAL strict RLP validation, byte caps at 200M gas, >65,535 account changes, and no-fallback parallel BAL parity | source-code-reviewed |
+| [#210](items/210/) | EIP-7708 / EIP-8246 destroyed coinbase fee ordering, destroyed sender gas refund, burn-log ordering, and survivor storage wipes | source-code-reviewed |

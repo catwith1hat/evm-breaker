@@ -1,16 +1,16 @@
 ---
-status: final
+status: source-code-reviewed
 impact: none
-last_update: 2026-05-10
-builds_on: [157, 158, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180]
+last_update: 2026-12-13
+builds_on: [157, 158, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 205, 206, 207, 208, 209, 210]
 eips: [EIP-7928, EIP-8037]
-go_ethereum_version: v1.17.2-116-g73944e329
-ethrex_version: v4.0.1-rc.2-740-g1780e4cd5
-besu_version: 26.4.0-27-ga2f3330170
-reth_version: v2.1.0-105-g8ebfaff13
-revm_version: v106-84-gab63aab0
-erigon_version: v3.0.0-beta1-3695-gdf1a3b2601
-nethermind_version: 1.14.1-4180-g2b8b649217
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 184: bal-devnet-7 re-audit harness
@@ -111,7 +111,11 @@ branch. Re-audit pending vendor pin.
 `erigontech/erigon` does not yet have a `bal-devnet-7`
 branch. Re-audit pending vendor pin.
 
-### revm
+### evm2
+
+**2026-12-13 superseding re-audit (`reth v2.12.1-116-g633973fb04` + `alloy-rs/evm2 v1.0.0`):** `bal-devnet-7` was superseded by full Amsterdam/Glamsterdam integration on default tips and `reth`'s complete replacement of `revm` with `alloy-rs/evm2`. All 6 of `reth`'s May-2026 BAL bugs (`#164`, `#165`, `#170`, `#171`, `#173`, `#176`) are **remediated upstream**, and `#166` closed via EIP-7928 Last Call spec clarification (6/6 aligned).
+
+*(Historical May 2026 `revm` `bal-devnet-7` snapshot preserved below.)*
 
 **bal-devnet-7 branch SHIPPED (2026-05-10): commit
 `07bfc212`.** Diff vs bal-devnet-6 is **1 commit only**:
@@ -173,16 +177,17 @@ they trace to by-design behaviours rather than bugs.
 
 ## Cross-reference table
 
-| Item | Splits (pre-bal-devnet-7) | Likely close in bal-devnet-7 | Re-audit probe | bal-devnet-7 status |
+| Item | Splits (May 2026) | Re-audit probe | May 2026 `bal-devnet-7` status | 2026-12-13 Amsterdam re-audit verdict |
 |---|---|---|---|---|
-| #164 | reth | likely (root cause: `update_reads()`) | `items/164/probe/check_sload_storage_reads.go` | revm shipped, fix NOT in |
-| #165 | nethermind, reth | mixed | `items/165/probe/check_selfdestruct_bal.go` | partial ship |
-| #166 | geth, besu, reth | unknown (multi-way TODO) | `items/166/probe/check_coinbase_in_bal.go` | not shipped |
-| #167 | besu | unknown (besu-specific) | `items/167/probe/check_failed_auth_bal.go` | not shipped |
-| #170 | nethermind, reth | reth half **likely**, nethermind half **unlikely** (by-design) | `items/170/probe/check_system_contract_reads.go` | revm shipped, fix NOT in |
-| #171 | reth | likely (one-liner) | `items/171/probe/check_post_exec_index.go` | not shipped (reth missing) |
-| #173 | nethermind, reth | mixed | `items/173/probe/check_noop_sstore.go` | partial ship |
-| #176 | reth | likely (downstream of #164) | `items/176/probe/check_pre_exec_bal.go` | revm shipped, fix NOT in |
+| #161 | geth, ethrex | `items/161/fixture/probe_gas_cap.py` | partial | **remediated** (all 6 align on EIP-8037 2^32-1 & 2^24 exec cap) |
+| #164 | reth | `items/164/probe/check_sload_storage_reads.go` (29/29 PASS) | revm shipped, fix NOT in | **remediated** (`evm2 v1.0.0` `BalWriter::storage_read`) |
+| #165 | nethermind, reth | `items/165/probe/check_selfdestruct_bal.go` (34/34 PASS) | partial ship | **remediated** (`evm2` + Nethermind `BlockAccessListAtIndex.DeleteAccount`) |
+| #166 | geth, besu, reth | `items/166/probe/check_coinbase_in_bal.go` (9/9 PASS) | not shipped | **none** (EIP-7928 Last Call flipped spec; 6/6 aligned) |
+| #167 | besu | `items/167/probe/check_failed_auth_bal.go` (22/22 PASS) | not shipped | **remediated** (Besu post-ecrecover refactor) |
+| #170 | nethermind, reth | `items/170/probe/check_system_contract_reads.go` (48/48 PASS) | revm shipped, fix NOT in | **remediated** (`evm2` fixed `reth`; May `nethermind` split retracted) |
+| #171 | reth | `items/171/probe/check_post_exec_index.go` (27/27 PASS) | not shipped | **remediated** (`evm2` `apply_post_execution_changes` sets `n+1`) |
+| #173 | nethermind, reth | `items/173/probe/check_noop_sstore.go` (3/3 PASS) | partial ship | **remediated** (Nethermind `BlockAccessListAtIndex` + `evm2`) |
+| #176 | reth | `items/176/probe/check_pre_exec_bal.go` (32/32 PASS) | revm shipped, fix NOT in | **remediated** (`evm2` pre-exec index 0) |
 
 The "bal-devnet-7 status" column reflects partial-ship state
 as of 2026-05-10:
@@ -215,6 +220,16 @@ update closed items, refresh #160's scoreboard.
     for each.
 
 ## Conclusion
+
+**2026-12-13 superseding closure (`status: source-code-reviewed`):** All 9 May-2026 `mainnet-glamsterdam` splits (`#161`, `#164`, `#165`, `#166`, `#167`, `#170`, `#171`, `#173`, `#176`) have been re-audited across all six 2026-12-13 default tips (`geth v1.17.11-40`, `besu 26.12.0`, `erigon v3.8.3-1605`, `reth v2.12.1-116` + `evm2 v1.0.0`, `ethrex v33.0.0-149`, `nethermind 2.4.0-preview`) and are now **closed**: 8 marked `remediated: true` and 1 (`#166`) closed as `impact: none` following the EIP-7928 Last Call coinbase clarification. New post-May-2026 Glamsterdam/Amsterdam surfaces are tracked in Wave 3A items `#205`–`#210`, and the refreshed BAL scoreboard is recorded in `#160`.
+
+**2026-12-13 `items/184/probe/replay_bal_cluster.sh` execution against `go-ethereum v1.17.11-40-gd8087aba2`:**
+* All **8 re-audited BAL Go probes** (`#164` 29/29, `#165` 34/34, `#166` 9/9, `#167` 22/22, `#170` 48/48, `#171` 27/27, `#173` 3/3, `#176` 32/32) were updated to `go-ethereum v1.17.11-40` APIs and **PASS** (204/204 checks).
+* The remaining 14 legacy May-2026 probes in `replay_bal_cluster.sh` (`#157`, `#158`, `#159`, `#161`, `#162`, `#168`, `#169`, `#172`, `#174`, `#175`, `#177`–`#180`) fail due to expected May→Dec 2026 API/path drift (`bal.ConstructionBlockAccessList.Add*Mutations` removed, `SetTxContext` 3-arg signature, `vm.GasBudget.RegularGas` renamed, `ethrex` nightly Rust toolchain requirement for `#158`, offline `/tmp/geth-evm` binary absent for `#159`/`#161`, and source-grep regex layout shifts on `#162`/`#172`/`#175`).
+
+---
+
+*(Historical May 2026 snapshot preserved below.)*
 
 **Harness complete and validated against current vendor pins
 on 2026-05-10.** The probe-replay shell script
