@@ -1,169 +1,121 @@
 ---
-status: final
+status: source-code-reviewed
 impact: custom-chain
-last_update: 2026-05-09
+last_update: 2026-12-14
 builds_on: []
 eips: [EIP-161]
 splits: [ethrex]
 # main_md_summary: ethrex `!was_empty` guard: pre-existing empty accounts not deleted by EIP-161
-go_ethereum_version: v1.17.2-107-gefd6cdcff
-ethrex_version: v12.0.0-rc.2-0-gd71b53d68
-besu_version: 26.5.0-20-gf41869ed79
-reth_version: v2.2.0-26-ga60c3ee340
-erigon_version: v3.4.0-646-g2d73b3dcd5
-nethermind_version: 1.38.0-unstable-g1ce5d3101f
+go_ethereum_version: v1.17.11-40-gd8087aba2
+ethrex_version: v33.0.0-149-g7d85e3fe8
+besu_version: main-rel-v26.12.0-1-g2e4ba6ee8a
+reth_version: v2.12.1-116-g633973fb04
+evm2_version: v1.0.0
+erigon_version: v3.8.3-1605-gdc2e58c41e
+nethermind_version: 2.4.0-preview-g73e998f1ba
 ---
 
 # 52: EIP-161 empty-account state-clearing — ethrex misses pre-existing empties
 
 ## Summary
 
-EIP-161 (Spurious Dragon) defines an "empty" account as
-`balance == 0 && nonce == 0 && codeHash == keccak("")`, and requires
-that any such account *touched* by a transaction be deleted at end-of-tx
-(state-clearing). Five clients (geth, besu, erigon, revm, nethermind)
-implement this with a `touched && empty()` predicate that does **not**
-care whether the account was already empty in the pre-state. ethrex
-implements it as `is_empty_now && !was_empty_before` — meaning a
-pre-existing empty account is *never* cleared even when touched. Three
-distinct ethrex code sites share the same broken pattern
-(`gen_db.rs:386–387`, `gen_db.rs:488–489`, `levm/mod.rs:685–690`); a
-single-site fix would still leave the bug reachable via either of the
-other two paths. The bug remains unfixed at ethrex `v10.0.0-9-g274fb64411`.
-Mainnet Prague state contains no empty accounts (pruned at Spurious
-Dragon and again at the Merge), so the divergence is **not** mainnet-
-reachable; it surfaces on custom genesis, devnets, and EF state-test
-fixtures (which is precisely what a CTF harness uses). Empirically
-confirmed via cross-client `evm statetest` runs on two fixtures
-(`items/052/empty_account_touch.json`, `items/052/empty_account_touch_via_call.json`):
-five clients agree on geth's post-state root; ethrex diverges on both.
-Osaka does not modify EIP-161.
+EIP-161 (Spurious Dragon, `vendor/EIPs/EIPS/eip-161.md`) defines an "empty" account as having no code, zero nonce, and zero balance (`balance == 0 && nonce == 0 && codeHash == keccak("")`), and specifies in rule (d): "At the end of the transaction, any account *touched* by the execution of that transaction which is now *empty* SHALL instead become non-existent (i.e. **deleted**)." Five clients (`geth`, `besu`, `erigon`, `reth`/`evm2`, `nethermind`) implement this with a `touched && is_empty()` predicate that does **not** depend on whether the account was already empty in the pre-state. `ethrex` implements it as `is_empty_now && !was_empty` — meaning a pre-existing empty account is *never* marked `removed = true` even when touched, and additionally short-circuits zero-value `transfer` calls without marking the target modified.
+
+Re-verified on the **2026-12-13** client pins (preserving historical May 2026 audit context where `reth` used `revm`): the bug remains **unfixed** across all three emission sites in `vendor/ethrex` (`crates/vm/levm/src/db/gen_db.rs:2142-2145`, `crates/vm/levm/src/db/gen_db.rs:2344-2347`, and `crates/vm/backends/levm/mod.rs:13187-13191`). Meanwhile, `reth` migrated to `alloy-rs/evm2` `v1.0.0` and `erigon` refactored its state layer to `TransactionState`, and both remain spec-compliant alongside `geth`, `besu`, and `nethermind`.
+
+Mainnet Prague/Osaka state contains no empty accounts (pruned at Spurious Dragon and again at the Merge), so the divergence is **not** mainnet-reachable; it surfaces on custom genesis, devnets, and EF state-test fixtures. Historical May 2026 `evm statetest` / runner executions on `items/052/empty_account_touch.json` and `items/052/empty_account_touch_via_call.json` confirmed a 5-vs-1 split with `ethrex` as the sole outlier; on the 2026-12-13 pins the item is re-verified at source level (`status: source-code-reviewed`).
 
 ## Question
 
-For a transaction that *touches* a pre-existing empty account
-(balance=0, nonce=0, code=empty) without otherwise modifying it (zero-
-value send to it; zero-value inner CALL to it; SELFDESTRUCT-to-empty
-beneficiary; etc.):
+For a transaction that *touches* a pre-existing empty account (`balance == 0`, `nonce == 0`, empty code) without otherwise making it non-empty (zero-value tx target, zero-value inner `CALL`, `SELFDESTRUCT`-to-empty beneficiary, zero-fee coinbase touch, etc.):
 
-  1. Does each client mark the empty account for deletion at end-of-tx
-     per EIP-161 state-clearing?
-  2. Does the post-state root reflect the deletion (i.e. the empty
-     account no longer appears in the trie)?
-  3. Does any client implement the predicate as
-     `is_empty_now && !was_empty_before`, accidentally exempting
-     pre-existing empties from cleanup?
+1. Does each client mark the empty account for deletion at end-of-tx per EIP-161 state-clearing?
+2. Does the post-state root reflect the deletion (i.e. the empty account no longer appears in the trie)?
+3. Does any client implement the predicate as `is_empty_now && !was_empty`, accidentally exempting pre-existing empties from cleanup?
 
 ## Hypotheses
 
-- **H1.** geth, besu, erigon, revm, nethermind delete every touched
-  empty account at end-of-tx, regardless of whether it was empty in the
-  pre-state.
-- **H2.** ethrex's `removed = is_empty_now && !was_empty` predicate
-  silently skips pre-existing empties — a client-unique divergence.
-- **H3.** The bug fires on every code path that touches the account
-  (tx-target, inner CALL, etc.), because the offending predicate is in
-  the state-diff *emission* phase, not the touch path.
-- **H4.** Mainnet (post-Merge) state has no pre-existing empty
-  accounts; custom genesis / devnets / EF state-test fixtures can.
-- **H5.** Osaka does not modify EIP-161 state-clearing.
+- **H1.** `geth`, `besu`, `erigon`, `evm2`/`reth`, and `nethermind` delete every touched empty account at end-of-tx, regardless of whether it was empty in the pre-state.
+- **H2.** `ethrex`'s `removed = is_empty_now && !was_empty` predicate (plus zero-value `transfer` skipping `get_account_mut`) silently skips pre-existing empties — a client-unique 5-vs-1 divergence.
+- **H3.** The bug fires on every code path that touches the account (tx-target, inner `CALL`, BAL replay, etc.), because the offending predicate is in the state-diff *emission* phase across all three emission paths.
+- **H4.** Mainnet (post-Merge) state has no pre-existing empty accounts; custom genesis, devnets, and EF state-test fixtures can.
+- **H5.** Neither Osaka nor Amsterdam/EIP-8246 changes EIP-161's rule (d) for touched empty accounts.
 
 ## Findings
 
 ### geth
 
-`core/state/statedb.go:802–828`:
+`vendor/go-ethereum/core/state/statedb.go:831-875` (`Finalise`) and `vendor/go-ethereum/core/state/statedb.go:905-976` (`finaliseAmsterdam`), with `empty()` in `vendor/go-ethereum/core/state/state_object.go:90-92`:
 
 ```go
-// core/state/statedb.go:802–828 (excerpted)
-func (s *StateDB) Finalise(deleteEmptyObjects bool) *bal.StateAccessList {
-    ...
-    for addr := range s.journal.dirties {
-        obj, exist := s.stateObjects[addr]
-        if !exist {
-            // ripeMD special-snowflake bypass
-            continue
-        }
-        if obj.selfDestructed || (deleteEmptyObjects && obj.empty()) {
-            delete(s.stateObjects, obj.address)
-            s.markDelete(addr)
-            ...
-        } else {
-            obj.finalise()
-            s.markUpdate(addr)
-        }
-        ...
-    }
-    ...
-}
+// vendor/go-ethereum/core/state/statedb.go:850-852 (Finalise)
+if obj.selfDestructed || (rules.IsEIP158 && obj.empty()) {
+    delete(s.stateObjects, obj.address)
+    s.markDelete(addr)
 ```
 
-`deleteEmptyObjects` is true post-Spurious Dragon. The `obj.empty()`
-predicate (`statedb.go:321` `so == nil || so.empty()`, with `empty()`
-checking `nonce == 0 && balance.Sign() == 0 && bytes.Equal(codeHash,
-emptyCodeHash)`) does not consider whether the account was previously
-empty — any touched account in `journal.dirties` that is currently
-empty is removed. H1 ✓ for geth.
+In `finaliseAmsterdam` (`statedb.go:946-949`), the same `case rules.IsEIP158 && obj.empty():` branch deletes `s.stateObjects[obj.address]` and calls `s.markDelete(addr)`. `obj.empty()` checks `s.data.Nonce == 0 && s.data.Balance.IsZero() && bytes.Equal(s.data.CodeHash, types.EmptyCodeHash.Bytes())` (`state_object.go:90-92`) without checking whether the account was previously empty. `AddBalance` (`statedb.go:460-465`) touches the account in `s.journal.mutations` even when `amount` is zero. H1 holds for `geth`.
 
 ### besu
 
-`evm/src/main/java/org/hyperledger/besu/evm/worldstate/WorldUpdater.java:148–157`:
+`vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/worldstate/WorldUpdater.java:150-153`, called from `vendor/besu/ethereum/core/src/main/java/org/hyperledger/besu/ethereum/mainnet/MainnetTransactionProcessor.java:669-671`:
 
 ```java
-// WorldUpdater.java:148–157 (canonical EIP-161 cleanup helper)
+// WorldUpdater.java:150-153
 default void clearAccountsThatAreEmpty() {
-  // Filter touched accounts; remove those that are empty.
-  getTouchedAccounts().stream()
-      .filter(Account::isEmpty)
-      .map(Account::getAddress)
-      .collect(toList())
-      .forEach(this::deleteAccount);
+  new ArrayList<>(getTouchedAccounts())
+      .stream().filter(Account::isEmpty).forEach(a -> deleteAccount(a.getAddress()));
 }
 ```
 
-Uses `getTouchedAccounts()` (the universal touch tracker) and filters
-on `Account::isEmpty()` — same semantic as geth, no `was_empty`
-distinction. H1 ✓ for besu.
+`AccountState.isEmpty()` (`vendor/besu/evm/src/main/java/org/hyperledger/besu/evm/account/AccountState.java:142-144`) checks `getNonce() == 0 && getBalance().isZero() && !hasCode()`. Every touched account that is currently empty is deleted regardless of pre-state emptiness. H1 holds for `besu`.
 
 ### erigon
 
-Empirically confirmed via `evm statetest` (item-level harness): produces
-the same post-state root as geth on both `empty_account_touch.json`
-(`0x8c9eb0b4…af47b21`) and `empty_account_touch_via_call.json`
-(`0x0722ed2e…3d813f`). Source-level: `IntraBlockState.FinalizeTx` (and
-its block-level counterpart) iterate dirties and delete on
-`obj.empty()` — same shape as geth (it's the same algorithm port).
-H1 ✓ for erigon.
+Refactored since May 2026 onto `TransactionState` (`vendor/erigon/execution/state/transaction_state.go`). On zero-value balance credits, `AddBalance` (`transaction_state.go:1046-1051`) delegates to `TouchAccount` (`transaction_state.go:1078-1117`), which writes `BalancePath=0` even when the pre-existing account is already empty. At transaction finalization, `FinalizedWrites` (`transaction_state.go:2140-2169`) invokes `withholdCreatedEmptyAccounts` (`2289-2314`) for accounts absent before the tx and `encodeExistingEmptyRemovals` (`2232-2282`) for existing accounts:
 
-### revm
+```go
+// vendor/erigon/execution/state/transaction_state.go:2267-2280
+if !bal.IsZero() || nonce != 0 || !codeHash.IsEmpty() {
+    continue
+}
+if _, sd := realSelfDestruct[addr]; sd {
+    writes.SetContractRemoval(addr, ts.Version())
+} else {
+    writes.SetEmptyRemoval(addr, ts.Version())
+}
+```
 
-`crates/context/src/journal/inner.rs` `touch_account` marks the account
-as touched; the post-execution finalisation pass deletes accounts whose
-post-state is empty:
+`WriteFlushedTo` (`transaction_state.go:2349-2369`) translates `bal.Deletes()` into `stateWriter.DeleteAccount(addr, original)`. There is no `was_empty` exclusion, and `execution/state/created_empty_versioned_test.go:239-274` (`TestFinalizedWritesRemoveTouchedEmptyAccount`) explicitly pins deletion of a pre-existing empty account touched with `AddBalance(addr, 0, 0)`. H1 holds for `erigon`.
 
-  * The empty check is structural: `state_clear_aware_is_empty(spec)`
-    for `SpuriousDragon+` checks `nonce == 0 && balance.is_zero() &&
-    code_hash == KECCAK_EMPTY` — no `was_empty` clause.
-  * The touch + empty + cleanup happens during journal commit; account
-    is removed from the post-state regardless of pre-state emptiness.
+### evm2
 
-H1 ✓ for revm/reth.
+On the 2026-12-13 pin, `reth` uses `alloy-rs/evm2` `v1.0.0` (replacing legacy `revm`). `State::transfer` (`vendor/evm2/crates/evm2/src/evm/state/mod.rs:758-762`) explicitly calls `self.account(to)?.touch()` when `value.is_zero()`. At transaction finalization, `State::finalize_transaction` (`vendor/evm2/crates/evm2/src/evm/state/mod.rs:960-1011`) deletes every touched dead account under `EvmFeatures::EIP161`:
+
+```rust
+// vendor/evm2/crates/evm2/src/evm/state/mod.rs:972-976, 1002-1005
+} else if entry.flags.contains(AccountFlags::TOUCHED)
+    && if eip161 { entry.is_existing_dead() } else { entry.present.is_none() }
+{
+    finalize.push(address);
+}
+...
+if eip161 {
+    self.account(address)?.delete_for_finalization();
+    self.storage(address)?.wipe();
+}
+```
+
+`is_existing_dead()` (`vendor/evm2/crates/evm2/src/evm/state/account.rs:255-257`) checks `self.present.as_ref().is_some_and(AccountInfo::is_empty)` where `AccountInfo::is_empty` (`account.rs:147-151`) checks zero balance, zero nonce, and empty code hash (with no `was_empty` clause). `delete_for_finalization()` sets `self.tracked.present = None` (`account.rs:692-694`), which `reth`'s `state_update_to_hashed_post_state` (`vendor/reth/crates/evm/execution-types/src/compat.rs:10-23`) converts to `hashed_state.accounts.insert(hashed_address, None)` (explicit trie deletion). H1 holds for `evm2`/`reth`.
 
 ### ethrex
 
-Three sites emit AccountUpdates with the same broken predicate.
+Still vulnerable on the 2026-12-13 pin (`v33.0.0-149-g7d85e3fe8`). All three state-transition emission sites retain the `was_empty` / `pre_empty` guard:
 
-`crates/vm/levm/src/db/gen_db.rs:378–404` (block-level
-`get_state_transitions`):
+1. **Block-level `get_state_transitions`** (`vendor/ethrex/crates/vm/levm/src/db/gen_db.rs:2140-2148`):
 
 ```rust
-// crates/vm/levm/src/db/gen_db.rs:378–404 (excerpted)
-let info = if acc_info_updated {
-    Some(new_state_account.info.clone())
-} else {
-    None
-};
-
+// vendor/ethrex/crates/vm/levm/src/db/gen_db.rs:2140-2148
 // "At the end of the transaction, any account touched by the execution of that transaction which is now empty SHALL instead become non-existent (i.e. deleted)."
 // ethrex is a post-Merge client, empty accounts have already been pruned from the trie on Mainnet by the Merge (see EIP-161), so we won't have any empty accounts in the trie.
 let was_empty = initial_state_account.is_empty();
@@ -173,183 +125,82 @@ if !removed && !acc_info_updated && !storage_updated && !removed_storage {
     // Account hasn't been updated
     continue;
 }
-
-let account_update = AccountUpdate {
-    address: *address,
-    removed,
-    info,
-    code: code.cloned(),
-    added_storage,
-    removed_storage,
-};
-
-account_updates.push(account_update);
 ```
 
-The inline comment makes the (incorrect) assumption explicit: "ethrex
-is a post-Merge client, empty accounts have already been pruned from
-the trie on Mainnet by the Merge (see EIP-161), so we won't have any
-empty accounts in the trie." The `&& !was_empty` clause means that
-when the input state already contains an empty account, even
-EIP-161-compliant touching of it does *not* set `removed = true`, so
-no AccountUpdate-with-removal is emitted; the empty account persists in
-the trie.
-
-`crates/vm/levm/src/db/gen_db.rs:489` (per-tx
-`get_state_transitions_tx`) has the identical line:
+2. **Per-tx `get_state_transitions_tx`** (`vendor/ethrex/crates/vm/levm/src/db/gen_db.rs:2344-2347`):
 
 ```rust
-// crates/vm/levm/src/db/gen_db.rs:489
+// vendor/ethrex/crates/vm/levm/src/db/gen_db.rs:2344-2347
+let was_empty = initial_state_account.is_empty();
 let removed = new_state_account.is_empty() && !was_empty;
+
+if !removed && !acc_info_updated && !storage_updated && !removed_storage {
 ```
 
-`crates/vm/backends/levm/mod.rs:685–690` (BAL-replay path) re-implements
-the same pattern:
+3. **BAL-replay `bal_to_account_updates`** (`vendor/ethrex/crates/vm/backends/levm/mod.rs:13186-13191`, and skipping read-only entries at `13132-13139`):
 
 ```rust
-// crates/vm/backends/levm/mod.rs:685–690
+// vendor/ethrex/crates/vm/backends/levm/mod.rs:13186-13191
 // Detect account removal (EIP-161): post-state empty but pre-state existed
-let post_empty = balance.is_zero() && nonce == 0 && code_hash == *EMPTY_KECCACK_HASH;
+let post_empty = balance.is_zero() && nonce == 0 && code_hash == *EMPTY_KECCAK_HASH;
 let pre_empty = prestate.balance.is_zero()
     && prestate.nonce == 0
-    && prestate.code_hash == *EMPTY_KECCACK_HASH;
+    && prestate.code_hash == *EMPTY_KECCAK_HASH;
 let removed = post_empty && !pre_empty;
 ```
 
-All three sites would need to be patched (or unified into a single
-helper that returns the spec-compliant `touched && is_empty_now`
-predicate). H2 ✓, H3 ✓.
-
-Cases that do *not* trigger the bug (confirmed by reading
-`gen_db.rs:326–347`, 389):
-
-  * Empty account + CALL with value > 0 → balance changes →
-    `acc_info_updated = true` → AccountUpdate emitted with
-    `removed = false` (correct: the account is no longer empty).
-  * Non-existent account touched → `initial_accounts_state` synthesises
-    an empty "zero" account; `was_empty == true`; the `continue` at
-    line 391 fires — but since the account was not in the trie to
-    begin with, the absence of emission is *correct* here (no
-    spurious account added). Bug surfaces only when the initial trie
-    actually contains the empty account.
-  * Touching a non-empty account that becomes empty (balance drained
-    to 0) → `was_empty == false`, `is_empty_now == true` →
-    `removed = true` (correct).
+In addition, `GeneralizedDatabase::transfer` (`gen_db.rs:2518-2530`) short-circuits on `value != U256::zero()` without calling `get_account_mut` (leaving `status == AccountStatus::Unmodified`), and `pay_coinbase_fee` (`crates/vm/levm/src/hooks/default_hook.rs:540-551`) only calls `vm.db.get_account(vm.env.coinbase)` when `coinbase_fee.is_zero()`. Even if an account *is* marked modified, `was_empty == true` forces `removed = false` at all three emission sites, so a pre-existing empty account in the trie is never emitted with `removed: true` and persists in the post-state trie. Note that `crates/vm/backends/levm/mod.rs:22211` tests only non-existent (`exists == false`) empty-account touches, not pre-existing empties in the trie. H2 and H3 hold for `ethrex`.
 
 ### nethermind
 
-Empirically confirmed via `nethtest.dll`:
-`emptyAccountTouch_d0g0v0_` PASS with root
-`0x8c9eb0b4…af47b21`; `emptyAccountTouchViaCall_d0g0v0_` PASS with root
-`0x0722ed2e…3d813f`. Both match geth exactly. The source path is in
-`Nethermind.State/StateProvider.cs:544` `change.Account.IsEmpty &&
-!isGenesis → SetState(..., null)` — same semantic, no `was_empty` clause.
-H1 ✓ for nethermind.
+`vendor/nethermind/src/Nethermind/Nethermind.State/StateProvider.cs:302-317` (`SetNewBalance`) pushes a `Touch` change when `balanceChange.IsZero`, `releaseSpec.IsEip158Enabled && !isSubtracting`, and `touched.IsEmpty`. In `Commit` (`StateProvider.cs:676`), `bool removeEmptyAccounts = releaseSpec.IsEip158Enabled && !isGenesis;`, and `CommitChanges` (`StateProvider.cs:843-852`) deletes any touched or updated empty account:
+
+```csharp
+// vendor/nethermind/src/Nethermind/Nethermind.State/StateProvider.cs:843-852
+case ChangeType.Touch:
+case ChangeType.Update:
+    {
+        Account account = change.RequiredAccount;
+        if (removeEmptyAccounts && account.IsEmpty)
+        {
+            if (isTracing) TraceRemoveEmpty(change);
+            SetState(change.Address, null);
+```
+
+`Account.IsEmpty` (`vendor/nethermind/src/Nethermind/Nethermind.Core/Account.cs:85,142`) checks zero balance, zero nonce, and empty code hash with no `was_empty` distinction (`GuestWorldState.cs:474,1124` applies the same rule). H1 holds for `nethermind`.
 
 ## Cross-reference table
 
 | Client | Predicate | Pre-existing empty + touch | Post-state root on `empty_account_touch.json` |
 |---|---|---|---|
-| geth | `(deleteEmptyObjects && obj.empty())` | ✓ deletes | `0x8c9eb0b457d44b7746245dd619f16c11719f9ab463319f9690e03b431af47b21` |
-| besu | `getTouchedAccounts().filter(Account::isEmpty)` | ✓ deletes | source-equiv to geth |
-| erigon | port of geth | ✓ deletes (empirical) | `0x8c9eb0b4…af47b21` (matches geth) |
-| revm | `state_clear_aware_is_empty(spec)` (no `was_empty`) | ✓ deletes | source-equiv to geth |
-| **ethrex** | **`is_empty_now && !was_empty` (3 sites)** | **✗ does NOT delete pre-existing empty** | **`0xc357e0ffec0c4533d3e38de5dc04dc914d3be32ed53546389247941cdb0e2c04`** (diverges) |
-| nethermind | `IsEmpty && !isGenesis` | ✓ deletes | `0x8c9eb0b4…af47b21` (matches geth) |
+| `geth` | `rules.IsEIP158 && obj.empty()` | Deletes | `0x8c9eb0b457d44b7746245dd619f16c11719f9ab463319f9690e03b431af47b21` (May 2026 statetest; source-verified 2026-12-13) |
+| `besu` | `getTouchedAccounts().stream().filter(Account::isEmpty)` | Deletes | Source-equivalent to `geth` (2026-12-13) |
+| `erigon` | `encodeExistingEmptyRemovals`: `bal.IsZero() && nonce == 0 && codeHash.IsEmpty()` | Deletes | `0x8c9eb0b4…af47b21` (May 2026 statetest; `TransactionState` verified 2026-12-13) |
+| `evm2` (`reth`) | `TOUCHED && entry.is_existing_dead()` -> `delete_for_finalization()` | Deletes | Source-equivalent to `geth` (`evm2` v1.0.0 verified 2026-12-13) |
+| **`ethrex`** | **`is_empty_now && !was_empty` (3 sites) + zero-value `transfer` skip** | **Does NOT delete pre-existing empty** | **`0xc357e0ffec0c4533d3e38de5dc04dc914d3be32ed53546389247941cdb0e2c04`** (May 2026 run; bug unfixed 2026-12-13) |
+| `nethermind` | `removeEmptyAccounts && account.IsEmpty` -> `SetState(..., null)` | Deletes | `0x8c9eb0b4…af47b21` (May 2026 `nethtest.dll`; source-verified 2026-12-13) |
 
 ## Empirical tests
 
-Two fixtures in this directory:
+Two EF state-test fixtures live in this directory:
 
-  1. `empty_account_touch.json` — Tx target is the pre-existing empty
-     account `0x1111…1111` (balance=0, nonce=0, code=empty). Sender does
-     a value=0 transfer.
-     - **Expected post-state root** (5 clients):
-       `0x8c9eb0b457d44b7746245dd619f16c11719f9ab463319f9690e03b431af47b21`.
-     - **ethrex post-state root**:
-       `0xc357e0ffec0c4533d3e38de5dc04dc914d3be32ed53546389247941cdb0e2c04`.
+- **F1 (`items/052/empty_account_touch.json`)**:
+  - **Pre-state**: `0x1111111111111111111111111111111111111111` exists in `pre` with `balance: 0`, `nonce: 0`, `code: 0x`, `storage: {}`; sender `0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b` has `balance: 0x0de0b6b3a7640000`, `nonce: 0`.
+  - **Trigger**: Legacy Prague tx from sender to `0x1111…1111` with `value: 0`, `data: 0x`, `gasLimit: 0x7a120`, `gasPrice: 0x0a`.
+  - **Expected outcome**: `geth`, `besu`, `erigon`, `reth`/`evm2`, and `nethermind` delete `0x1111…1111` at end-of-tx (post-state root `0x8c9eb0b457d44b7746245dd619f16c11719f9ab463319f9690e03b431af47b21`); `ethrex` retains `0x1111…1111` in the trie (historical post-state root `0xc357e0ffec0c4533d3e38de5dc04dc914d3be32ed53546389247941cdb0e2c04`).
+  - **Divergence claim**: State root differs (`0x1111…1111` absent vs present in state trie).
 
-  2. `empty_account_touch_via_call.json` — A contract at `0xc0de` has
-     bytecode `6000600060006000600073<addr>612710f15000`
-     (`PUSH1 0; PUSH1 0; PUSH1 0; PUSH1 0; PUSH1 0; PUSH20 <addr>; PUSH2 2710; CALL; POP; STOP`)
-     that does an inner zero-value CALL to `0x1111…1111`.
-     - **Expected post-state root** (5 clients):
-       `0x0722ed2e4b0d0524f990e97b93e142ec6a775ca91a31ea8f9d639cee363d813f`.
-     - **ethrex post-state root**: diverges (test fails — empty account
-       persists).
+- **F2 (`items/052/empty_account_touch_via_call.json`)**:
+  - **Pre-state**: Same empty `0x1111…1111` and funded sender, plus contract `0x000000000000000000000000000000000000c0de` with bytecode `0x60006000600060006000731111111111111111111111111111111111111111612710f15000` (`CALL` with `value = 0` to `0x1111…1111`).
+  - **Trigger**: Legacy Prague tx from sender to `0xc0de` with `value: 0`.
+  - **Expected outcome**: Five clients delete `0x1111…1111` (post-state root `0x0722ed2e4b0d0524f990e97b93e142ec6a775ca91a31ea8f9d639cee363d813f`); `ethrex` retains `0x1111…1111` and diverges on state root.
 
-Empirical results from the original audit (re-validated 2026-04-20):
-
-  * geth `evm statetest --dump`: post-root matches both expected
-    hashes; dump shows only 2 accounts (coinbase + sender) for fixture
-    1, and 3 (coinbase + sender + `0xc0de`) for fixture 2 — `0x1111…`
-    is gone.
-  * nethermind `nethtest.dll`: PASS on both fixtures.
-  * erigon `evm statetest`: PASS on both fixtures.
-  * ethrex via LEVM `all` test runner (with debug-print patch):
-    `levm_account_updates` contained ONLY coinbase + sender — no
-    AccountUpdate for `0x1111…1111` — so the pre-state entry persists
-    in the trie.
-
-Combined with the source-level audit, this is a 5-vs-1 split with
-ethrex as the outlier.
-
-## Mainnet reachability section omitted
-
-`impact: custom-chain` — mainnet Prague/Osaka state has no
-pre-existing empty accounts (pruned by Spurious Dragon and again by
-the Merge), so the bug is **not** mainnet-reachable. It surfaces on:
-
-  * Custom chains whose genesis includes balance-zero pre-funded
-    placeholders that decay to fully empty (no balance, nonce, or code).
-  * Devnets / private networks where deployment tools seed addresses
-    that are later cancelled and left empty.
-  * Any EF state-test fixture — which is precisely what a CTF harness
-    or differential fuzzer would generate.
+**Historical empirical record (2026-04-20 / May 2026 pins)** — not yet re-executed on the 2026-12-13 binaries:
+- `geth evm statetest --dump`: matched both expected roots; dump contained only coinbase + sender (F1) and coinbase + sender + `0xc0de` (F2).
+- `nethermind nethtest.dll`: PASS on both fixtures.
+- `erigon evm statetest`: PASS on both fixtures.
+- `ethrex` LEVM runner: `levm_account_updates` omitted `0x1111…1111`, leaving it in the trie (`0xc357e0ff…2c04` on F1).
 
 ## Conclusion
 
-Confirmed cross-client divergence at ethrex `v10.0.0-9-g274fb64411`.
-Five clients (geth, besu, erigon, revm, nethermind) implement EIP-161
-state-clearing as "delete if touched and currently empty" with no
-`was_empty` distinction; ethrex's three implementation sites all use
-`removed = is_empty_now && !was_empty`, exempting pre-existing empty
-accounts from cleanup. The bug is unreachable on canonical mainnet
-post-Merge but surfaces on any custom-chain / devnet / state-test
-prestate that contains an empty account. Osaka does not change EIP-161.
-Two reproducer state-tests (`empty_account_touch.json`,
-`empty_account_touch_via_call.json`) confirm both the tx-target and
-inner-CALL paths exhibit the same divergence. Logged as divergence D7;
-preserved in the differential seed set; no mainnet action; **fix
-required upstream in ethrex** (all three sites).
-
-## Recheck at ethrex v12.0.0-rc.2 (2026-05-09)
-
-Re-verified against `vendor/ethrex` HEAD = `d71b53d68`
-(tag `v12.0.0-rc.2`). The three offending predicates are
-unchanged:
-
-- `crates/vm/levm/src/db/gen_db.rs:386–387`
-  `let was_empty = initial_state_account.is_empty(); let removed =
-  new_state_account.is_empty() && !was_empty;`
-- `crates/vm/levm/src/db/gen_db.rs:488–489` — same shape.
-- `crates/vm/backends/levm/mod.rs:690`
-  `let removed = post_empty && !pre_empty;` (BAL-replay path).
-
-Two adjacent v12.0.0 commits do not alter the divergence:
-
-- `36da5e14e` "do not mark the account as modified when the
-  increase/decrease is of zero value" adds an early-return at the
-  top of `increase_account_balance` / `decrease_account_balance` in
-  `gen_db.rs:552–554, 582–584`. `transfer` already short-circuited
-  on `value == 0`, so for the canonical zero-value-CALL path
-  exercised by `empty_account_touch*.json` this is a no-op. The
-  `was_empty` predicate above remains the load-bearing reason the
-  empty account survives.
-- `d71b53d68` "fix(levm): restore exists flag on transaction
-  revert" addresses an unrelated cross-tx EIP-7702 / EIP-8037
-  refund-pollution bug (see "New observations" below); it does
-  not touch any of the EIP-161 state-clearing sites.
-
-Bug still reproduces; no change to status / impact / splits.
-Frontmatter `ethrex_version` bumped to `v12.0.0-rc.2-0-gd71b53d68`.
+The EIP-161 pre-existing empty-account state-clearing divergence in `ethrex` remains **active and unfixed** on the **2026-12-13** pins (`ethrex` `v33.0.0-149-g7d85e3fe8`), maintaining a **5-vs-1 split** (`splits: [ethrex]`, `impact: custom-chain`). All three `ethrex` emission sites (`crates/vm/levm/src/db/gen_db.rs:2142-2145`, `gen_db.rs:2344-2347`, and `crates/vm/backends/levm/mod.rs:13187-13191`) still guard `removed` with `!was_empty` / `!pre_empty`, and `GeneralizedDatabase::transfer` (`gen_db.rs:2524`) still skips `get_account_mut` on zero-value transfers. All five other clients — including `reth` on its new `alloy-rs/evm2` `v1.0.0` engine and `erigon` on its refactored `TransactionState` — unconditionally clear touched empty accounts per EIP-161 rule (d). Because post-Merge canonical Ethereum mainnet state contains no empty accounts, impact remains `custom-chain` (custom genesis, devnets, state-test fixtures).

@@ -58,7 +58,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#49](items/049/) | EIP-6780 same-tx CREATE + SELFDESTRUCT, self-beneficiary | final |
 | [#50](items/050/) | BLAKE2F (EIP-152) compression-function divergence closure | final |
 | [#51](items/051/) | EXP opcode gas calculation | final |
-| [#52](items/052/) | EIP-161 empty-account state-clearing — ethrex misses pre-existing empties | final |
+| [#52](items/052/) | EIP-161 empty-account state-clearing — ethrex misses pre-existing empties | source-code-reviewed |
 | [#53](items/053/) | Access list gas + prewarm scope (EIP-2929 / EIP-2930) | final |
 | [#54](items/054/) | Precompile gas on OOG and `Run` errors | final |
 | [#55](items/055/) | EIP-3529 gas-refund cap (post-execution refund application) | final |
@@ -66,7 +66,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#57](items/057/) | EIP-7702 EXTCODESIZE / EXTCODECOPY / EXTCODEHASH on delegated accounts | final |
 | [#58](items/058/) | EIP-1153 TLOAD/TSTORE transient storage — REVERT rollback and tx-end clearing | final |
 | [#59](items/059/) | Prague/Osaka system contracts — system-call mechanism + EIP-7685 requests-hash | final |
-| [#60](items/060/) | EIP-4895 beacon-chain push withdrawals — cross-client audit | final |
+| [#60](items/060/) | EIP-4895 beacon-chain push withdrawals — cross-client audit | source-code-reviewed |
 | [#61](items/061/) | EIP-4844 + EIP-7691 + EIP-7918 + EIP-7594 — blob mechanics across Prague→Osaka→BPO1/BPO2 | source-code-reviewed |
 | [#62](items/062/) | CREATE / CREATE2 contract-creation pipeline — EIP-7610 retirement flip | source-code-reviewed |
 | [#63](items/063/) | CALL / CALLCODE / DELEGATECALL / STATICCALL at Prague/Osaka | final |
@@ -95,14 +95,14 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#86](items/086/) | EIP-4788 beacon-root system-call halt-handling divergence at Prague/Osaka | source-code-reviewed |
 | [#87](items/087/) | MODEXP precompile with `mod_length == 0` at Prague/Osaka | final |
 | [#88](items/088/) | SELFDESTRUCT with `beneficiary == self` under EIP-6780 at Prague/Osaka | final |
-| [#89](items/089/) | `fake_exponential` early-exit / loop-bound / arithmetic-overflow regimes at Prague/Osaka | final |
+| [#89](items/089/) | `fake_exponential` early-exit / loop-bound / arithmetic-overflow regimes at Prague/Osaka | source-code-reviewed |
 | [#90](items/090/) | EIP-2935 history-storage population pattern at Prague/Osaka and Amsterdam — EVM-call vs EVM-bypass divergence | source-code-reviewed |
 | [#91](items/091/) | CREATE / CREATE2 at sender `nonce == 2^64 - 1` (EIP-2681 boundary) at Prague/Osaka | final |
 | [#92](items/092/) | TSTORE under STATICCALL through EIP-7702 delegation at Prague/Osaka | final |
 | [#93](items/093/) | EIP-7623 floor cost on type-4 (EIP-7702) auth list at Prague/Osaka | final |
 | [#94](items/094/) | BLS12-381 MSM with `k == 0` (S6.4) | final |
 | [#95](items/095/) | `tx.to` == SELFDESTRUCT'd contract in same block (S8.7) | final |
-| [#96](items/096/) | Withdrawal to CREATE2'd address in same block (S8.6) | final |
+| [#96](items/096/) | Withdrawal to CREATE2'd address in same block (S8.6) | source-code-reviewed |
 | [#97](items/097/) | BLOBHASH huge-index conversion (S7.1) | final |
 | [#98](items/098/) | BLS12-381 MSM with `k == 1` (S6.3) | final |
 | [#99](items/099/) | `codeHash == 0` in EIP-161 empty-account predicate (S8.2) | final |
@@ -118,7 +118,7 @@ All items in this audit, sorted by number. For only the items that produced a co
 | [#109](items/109/) | EIP-7702 type-4 transaction with empty auth list & CREATE-type-4 | final |
 | [#110](items/110/) | EIP-7702 auth signature low-s rule (EIP-2 enforcement) | final |
 | [#111](items/111/) | EIP-7702 auth signature `y_parity ∈ {0, 1}` enforcement | final |
-| [#112](items/112/) | EIP-2718 typed transaction RLP boundary at Prague | final |
+| [#112](items/112/) | EIP-2718 typed transaction RLP boundary at Prague | source-code-reviewed |
 | [#113](items/113/) | EIP-7702 multi-auth-same-authority "last-valid-wins" semantics | final |
 | [#114](items/114/) | Per-tx `gasUsed` computation with EIP-3529 refund cap + EIP-7623 floor at Prague | final |
 | [#115](items/115/) | Receipt RLP type-prefix encoding for typed transactions at Prague | final |

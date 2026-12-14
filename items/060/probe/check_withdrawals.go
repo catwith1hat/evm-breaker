@@ -155,8 +155,8 @@ func main() {
 		// Apply amount=0 withdrawal: AddBalance with 0 wei (mirrors
 		// consensus/beacon/consensus.go:Finalize for zero amount).
 		s.AddBalance(nonexistent, uint256.NewInt(0), tracing.BalanceIncreaseWithdrawal)
-		// EIP-161 cleanup at end-of-block via Finalise(deleteEmptyObjects=true).
-		s.Finalise(true)
+		// EIP-161 cleanup at end-of-block via Finalise(params.Rules{IsEIP158: true}).
+		s.Finalise(params.Rules{IsEIP158: true})
 		// After finalise, the empty account should be cleaned up.
 		got := s.Empty(nonexistent)
 		if got {
@@ -178,7 +178,7 @@ func main() {
 		// Second withdrawal to same address: amount=42 gwei = 42*10^9 wei.
 		credit := gweiToWei(42)
 		s.AddBalance(addr, credit, tracing.BalanceIncreaseWithdrawal)
-		s.Finalise(true)
+		s.Finalise(params.Rules{IsEIP158: true})
 		// Final balance must equal the non-zero credit (42 gwei).
 		got := s.GetBalance(addr)
 		if got.Cmp(credit) == 0 {
@@ -200,10 +200,9 @@ func main() {
 		s := newState()
 		addr := common.HexToAddress("0xa11ce0000000000000000000000000000000beef")
 		// Make the account exist but empty: nonce=0, balance=0, code=nil.
-		// SetNonce with 0 still creates a state-object entry (touch).
 		s.CreateAccount(addr)
 		s.AddBalance(addr, gweiToWei(1), tracing.BalanceIncreaseWithdrawal)
-		s.Finalise(true)
+		s.Finalise(params.Rules{IsEIP158: true})
 		got := s.GetBalance(addr)
 		if got.Cmp(gweiToWei(1)) == 0 && !s.Empty(addr) {
 			fmt.Printf("  PASS  amount=1 gwei to empty: balance=%s wei, retained\n", got.Hex())
@@ -211,6 +210,49 @@ func main() {
 			failures++
 			fmt.Printf("  FAIL  amount=1 gwei to empty: balance=%s wei, Empty=%v\n",
 				got.Hex(), s.Empty(addr))
+		}
+	}
+
+	// ── F2 (geth reference): amount=0 to pre-existing empty account ─
+	fmt.Println("\n[F2] amount=0 withdrawal to pre-existing empty account — deleted on geth (EIP-161)")
+	{
+		checks++
+		db := state.NewDatabaseForTesting()
+		s1, err := state.New(types.EmptyRootHash, db)
+		if err != nil {
+			panic(err)
+		}
+		addr := common.HexToAddress("0xaaaa00000000000000000000000000000000aaaa")
+		// Seed a pre-existing empty account (committed pre-EIP-158 / custom genesis).
+		s1.CreateAccount(addr)
+		root, err := s1.Commit(params.Rules{IsEIP158: false}, 0)
+		if err != nil {
+			panic(err)
+		}
+		s2, err := state.New(root, db)
+		if err != nil {
+			panic(err)
+		}
+		if !s2.Exist(addr) || !s2.Empty(addr) {
+			failures++
+			fmt.Printf("  FAIL  prestate empty account setup failed: Exist=%v Empty=%v\n", s2.Exist(addr), s2.Empty(addr))
+		} else {
+			s2.AddBalance(addr, uint256.NewInt(0), tracing.BalanceIncreaseWithdrawal)
+			s2.Finalise(params.Rules{IsEIP158: true})
+			root2, err := s2.Commit(params.Rules{IsEIP158: true}, 1)
+			if err != nil {
+				panic(err)
+			}
+			s3, err := state.New(root2, db)
+			if err != nil {
+				panic(err)
+			}
+			if !s3.Exist(addr) && root2 == types.EmptyRootHash {
+				fmt.Printf("  PASS  amount=0 to pre-existing empty: deleted (Exist=false, postRoot=EmptyRootHash)\n")
+			} else {
+				failures++
+				fmt.Printf("  FAIL  amount=0 to pre-existing empty: Exist=%v root=%s\n", s3.Exist(addr), root2.Hex())
+			}
 		}
 	}
 
